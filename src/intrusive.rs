@@ -23,7 +23,7 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{fence, AtomicU32, AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
 
 /// The type identity recorded for a record's field storage.
 pub const TYPE_RECORD: u16 = 1;
@@ -34,19 +34,22 @@ pub const TYPE_HOST: u16 = 0;
 /// The identity recorded for a language heap value (`CycleCell`).
 pub const TYPE_CYCLE: u16 = 3;
 
-/// The high bit of the owner word marks a promoted (shared) header. The next
-/// bit marks that the owning thread is currently performing a local count
-/// update; promotion waits for that bit to clear before doing atomic counts.
-/// The remaining 30 bits hold the token of the thread that created the
-/// allocation while it is still in local mode. Folding mode, handshake and
-/// owner into one 32-bit word keeps the header at 16 bytes.
+/// State bits packed into the high bits of the owner word. The remaining low
+/// 27 bits hold the token of the thread that biased the allocation to its own
+/// non-atomic local counter.
 const OWNER_SHARED_BIT: u32 = 1 << 31;
-const OWNER_INFLIGHT_BIT: u32 = 1 << 30;
+const OWNER_WRITER_BIT: u32 = 1 << 30;
+const OWNER_DETACHED_BIT: u32 = 1 << 29;
+const OWNER_CLAIMED_BIT: u32 = 1 << 28;
+const OWNER_GATE_BIT: u32 = 1 << 27;
+const OWNER_STATE_MASK: u32 =
+    OWNER_SHARED_BIT | OWNER_WRITER_BIT | OWNER_DETACHED_BIT | OWNER_CLAIMED_BIT | OWNER_GATE_BIT;
+const OWNER_TOKEN_MASK: u32 = !OWNER_STATE_MASK;
 
-/// Set in the strong count while one thread holds an exclusive in-place write
-/// borrow of the payload. The low 31 bits are the reference count.
-const WRITER_BIT: u32 = 1 << 31;
-const COUNT_MASK: u32 = !WRITER_BIT;
+/// Upper bound for either half of the biased strong count. Signed shared deltas
+/// can cancel local counts of handles whose ownership moved across threads, so
+/// the magnitude is kept inside a range that cannot overflow `i64` totals.
+const MAX_STRONG: i64 = (1 << 29) - 1;
 
 /// How many tight spin iterations run before a waiting operation yields the
 /// CPU. Waiting for promotion or an in-place writer is normally nanoseconds,
@@ -65,9 +68,9 @@ thread_local! {
 
 static NEXT_THREAD_TOKEN: AtomicU32 = AtomicU32::new(1);
 /// Number of shared-mode reference-count read-modify-write operations observed
-/// process-wide. Local-mode count updates do not touch this counter; the local
-/// fast path still claims its in-flight handshake bit with one atomic swap,
-/// which is a separate cost from a shared-mode count RMW.
+/// process-wide. Local-mode count updates do not touch this counter and do not
+/// issue a read-modify-write instruction; they are plain relaxed loads/stores on
+/// the owner-biased counter.
 static SHARED_RMW_OPS: AtomicUsize = AtomicUsize::new(0);
 /// Number of local-to-shared promotions performed.
 static PROMOTION_OPS: AtomicUsize = AtomicUsize::new(0);
@@ -80,9 +83,9 @@ fn current_thread_token() -> u32 {
             return token;
         }
         let assigned = NEXT_THREAD_TOKEN.fetch_add(1, AtomicOrdering::Relaxed);
-        if assigned == 0 || assigned >= OWNER_INFLIGHT_BIT {
-            // Thread tokens share the owner word with the mode/handshake bits;
-            // no process can create a billion live threads in practice, and
+        if assigned == 0 || assigned > OWNER_TOKEN_MASK {
+            // Thread tokens share the owner word with the state bits; no
+            // process can create that many live threads in practice, and
             // aborting is safer than aliasing a reserved bit if it ever did.
             std::process::abort();
         }
@@ -115,11 +118,6 @@ pub fn reset_local_rc_fast_path_operations() {
 
 /// Shared-mode reference-count atomic read-modify-write operations observed
 /// process-wide.
-///
-/// This counter only records the count updates taken by promoted headers (the
-/// shared branch). The local fast path avoids those shared count RMWs, though
-/// it still claims its in-flight handshake bit with one atomic swap; see
-/// `RcHeader::enter_local`.
 pub fn shared_rc_atomic_operations() -> usize {
     SHARED_RMW_OPS.load(AtomicOrdering::Relaxed)
 }
@@ -139,46 +137,64 @@ fn record_shared_op() {
     SHARED_RMW_OPS.fetch_add(1, AtomicOrdering::Relaxed);
 }
 
+/// What a strong-handle release requires the owning handle's `Drop` to do.
+enum StrongRelease {
+    /// Another strong handle remains.
+    None,
+    /// Drop the payload, then release the implicit weak handle (and the
+    /// temporary weak pin taken by the shared release protocol when asked).
+    DropPayload { temp_pin: bool },
+    /// A temporary weak pin was the last weak count; free the header now.
+    FreeHeader,
+}
+
 /// The intrusive header stored immediately before every shared payload.
+///
+/// The strong count is biased to the creating thread: `local_count` is only
+/// written by that thread with plain relaxed load/store instructions (no
+/// read-modify-write), while `shared_delta` is a signed atomic counter used by
+/// every other thread (and by the owner once the header is promoted). The sum
+/// of the two counters is always the real number of strong owners, even when a
+/// handle moves across threads, which is what makes the biased fast path sound
+/// without a per-operation handshake.
 ///
 /// The layout is C-compatible and 16-byte aligned so the payload that follows
 /// it keeps ordinary alignment. The `type_id`, `flags` and `mark` bytes are the
 /// engine's own metadata; they are never read by ordinary value operations.
 #[repr(C, align(16))]
 pub struct RcHeader {
-    ref_count: AtomicU32,
+    local_count: AtomicU32,
+    shared_delta: AtomicI32,
     weak_count: AtomicU32,
+    owner: AtomicU32,
+    /// Token of the thread currently holding the exclusive write lock, valid
+    /// while the owner word carries `OWNER_WRITER_BIT`. It lets the locking
+    /// thread clone/drop handles without deadlocking while a weak upgrade from
+    /// any thread still observes the write bit and returns `None`.
+    writer_token: AtomicU32,
     type_id: u16,
     flags: AtomicU8,
     mark: AtomicU8,
-    /// The owning thread token while local, with [`OWNER_SHARED_BIT`] marking
-    /// promotion to shared atomic counting and [`OWNER_INFLIGHT_BIT`] marking a
-    /// local in-progress count update. Packing mode, handshake and owner into
-    /// one word lets the local fast path enter with a single swap.
-    owner: AtomicU32,
+    /// One-bit epoch marker: set once when the cycle collector registers this
+    /// allocation so repeated in-place writes do not push duplicate weak
+    /// handles into the thread cycle registry. Cleared automatically when the
+    /// header is freed and a fresh allocation reuses the bytes.
+    cycle_registered: AtomicU8,
 }
 
-/// Guard that clears the local in-flight bit on every exit path, including a
-/// panic while a count is being updated. Without it a panicking local
-/// operation would leave the bit set forever and wedge any promoter.
-struct LocalSection<'a> {
-    header: &'a RcHeader,
-    token: u32,
+/// RAII marker for a local-owner section. Local owner-biased count updates use
+/// plain relaxed loads/stores and no in-flight handshake word, so dropping the
+/// marker has no state to clear; it still models unwind safety for callers that
+/// explicitly pin a local section.
+#[cfg(test)]
+struct LocalSection {
+    _private: (),
 }
 
-impl Drop for LocalSection<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        // Only the owning thread writes the token while the in-flight bit is
-        // set; promotion never modifies the word until the bit clears.
-        self.header.owner.store(self.token, AtomicOrdering::Release);
-    }
-}
-
-/// Guard that clears `WRITER_BIT` on every exit path, including a panic while
-/// an in-place payload mutation runs. Without it a panicking mutation would
-/// leave the write bit set forever and make every weak upgrade or shared count
-/// operation spin indefinitely.
+/// Guard that clears the exclusive write bit on every exit path, including a
+/// panic while an in-place payload mutation runs. Without it a panicking
+/// mutation would leave the write bit set forever and make every weak upgrade
+/// or shared count operation spin indefinitely.
 pub struct ExclusiveWriteGuard<'a> {
     header: &'a RcHeader,
 }
@@ -194,291 +210,498 @@ impl RcHeader {
     /// A header for one owner and the implicit weak handle that owner holds.
     pub const fn new(type_id: u16) -> Self {
         Self {
-            ref_count: AtomicU32::new(1),
+            local_count: AtomicU32::new(1),
+            shared_delta: AtomicI32::new(0),
             weak_count: AtomicU32::new(1),
+            owner: AtomicU32::new(0),
+            writer_token: AtomicU32::new(0),
             type_id,
             flags: AtomicU8::new(0),
             mark: AtomicU8::new(0),
-            owner: AtomicU32::new(0),
+            cycle_registered: AtomicU8::new(0),
         }
     }
 
-    /// Binds a freshly created header to the current thread's local fast path.
+    /// Binds a freshly created header to the current thread's biased fast path.
     #[inline]
     fn bind_current_thread(&self) {
         self.owner
             .store(current_thread_token(), AtomicOrdering::Relaxed);
     }
 
-    /// Promotes a local header to shared atomic counting.
-    ///
-    /// Promotion is idempotent and is performed at explicit Send boundaries
-    /// (channel and parallel transfer) or the first time another thread touches
-    /// the handle. After promotion every count operation is an atomic RMW.
-    ///
-    /// Promotion and the local fast path contend on the same owner word: the
-    /// local path claims the in-flight bit with a swap, and promotion can only
-    /// claim the shared bit while that bit is clear. That single-word handshake
-    /// is the whole protocol, so neither side needs sequentially-consistent
-    /// ordering or a second flag word. Waiting yields after a short spin so a
-    /// descheduled holder cannot pin a core.
+    /// Whether the creating thread may use the non-atomic biased counter for a
+    /// header in the given owner state.
+    #[inline]
+    fn owner_is_biased(owner_word: u32, token: u32) -> bool {
+        owner_word & OWNER_STATE_MASK == 0 && owner_word == token
+    }
+
+    /// Marks an allocation as promoted to shared counting. Promotion only sets
+    /// the shared state bit; it never needs to move counts between the biased
+    /// and shared halves because their signed sum is the authoritative count.
     #[inline]
     pub fn promote(&self) {
-        let mut spins = 0u32;
-        loop {
-            let current = self.owner.load(AtomicOrdering::Acquire);
-            if current & OWNER_SHARED_BIT != 0 {
-                return;
-            }
-            if current & OWNER_INFLIGHT_BIT == 0
-                && self
-                    .owner
-                    .compare_exchange_weak(
-                        current,
-                        current | OWNER_SHARED_BIT,
-                        AtomicOrdering::AcqRel,
-                        AtomicOrdering::Relaxed,
-                    )
-                    .is_ok()
-            {
-                PROMOTION_OPS.fetch_add(1, AtomicOrdering::Relaxed);
-                return;
-            }
-            spin_wait(&mut spins);
-        }
-    }
-
-    /// Enters the local fast path when this thread owns a still-local header.
-    ///
-    /// The relaxed probe keeps promoted or foreign-owned headers off the
-    /// atomic swap entirely. When the probe sees this thread's token, an
-    /// `Acquire` swap claims the in-flight bit. A concurrent promotion may win
-    /// the owner word between probe and swap; the swap then sees the promoted
-    /// state, restores it, and this operation falls back to the atomic path
-    /// without touching a count. Otherwise promotion observes the in-flight bit
-    /// and waits for the exit `Release` store that publishes the finished count
-    /// update.
-    #[inline]
-    fn enter_local(&self) -> Option<LocalSection<'_>> {
-        let token = current_thread_token();
-        if self.owner.load(AtomicOrdering::Relaxed) != token {
-            return None;
-        }
         let previous = self
             .owner
-            .swap(token | OWNER_INFLIGHT_BIT, AtomicOrdering::Acquire);
-        if previous == token {
-            return Some(LocalSection {
-                header: self,
-                token,
-            });
+            .fetch_or(OWNER_SHARED_BIT, AtomicOrdering::SeqCst);
+        if previous & OWNER_SHARED_BIT == 0 {
+            PROMOTION_OPS.fetch_add(1, AtomicOrdering::Relaxed);
         }
-        // A concurrent promoter promoted the header first. Restore its state;
-        // its acquire/release handshake is unaffected because this branch never
-        // touched the reference counts.
-        self.owner.store(previous, AtomicOrdering::Release);
-        None
     }
 
-    /// Promotes if needed and waits for an in-place writer to finish.
+    /// Enters the local fast path when this thread still biases the header and
+    /// no exclusive/detach state is active. Used by tests and diagnostic paths;
+    /// ordinary fast operations inline the same check directly.
+    #[cfg(test)]
     #[inline]
-    fn wait_shared_count(&self) -> u32 {
-        self.promote();
+    fn enter_local(&self) -> Option<LocalSection> {
+        let token = current_thread_token();
+        let w = self.owner.load(AtomicOrdering::Relaxed);
+        if Self::owner_is_biased(w, token) {
+            Some(LocalSection { _private: () })
+        } else {
+            None
+        }
+    }
+
+    /// Total number of strong owners, the sum of the owner-biased counter and
+    /// the signed shared delta. The sum is clamped at zero only for a transient
+    /// torn observation across counters; a quiescent header is never negative.
+    #[inline]
+    fn total_strong(&self) -> i64 {
+        let local = self.local_count.load(AtomicOrdering::Acquire) as i64;
+        let shared = self.shared_delta.load(AtomicOrdering::Acquire) as i64;
+        local + shared
+    }
+
+    /// Reads both counter halves with atomic read-modify-write barriers so a
+    /// slow-path decision observes every concurrent update in modification
+    /// order. Only the shared/promoted/slow paths call this; the owner-biased
+    /// clone/drop fast path never does.
+    #[inline]
+    fn total_strong_ordered(&self) -> i64 {
+        let local = self.local_count.fetch_add(0, AtomicOrdering::SeqCst) as i64;
+        let shared = self.shared_delta.fetch_add(0, AtomicOrdering::SeqCst) as i64;
+        local + shared
+    }
+
+    #[inline]
+    fn check_strong_bound(total: i64) {
+        if !(0..=MAX_STRONG).contains(&total) {
+            std::process::abort();
+        }
+    }
+
+    /// Acquires the short-lived header gate that serialises weak upgrades,
+    /// destruction claims and unique takes. A writer bit or an already claimed
+    /// header makes the gate unavailable; a detached shell is still allowed to
+    /// enter so dropping an unclosed transform can reclaim it.
+    #[inline]
+    fn enter_gate(&self) -> bool {
         let mut spins = 0u32;
         loop {
-            let raw = self.ref_count.load(AtomicOrdering::Acquire);
-            if raw & WRITER_BIT == 0 {
-                return raw;
+            let w = self.owner.load(AtomicOrdering::Acquire);
+            if w & (OWNER_WRITER_BIT | OWNER_CLAIMED_BIT) != 0 {
+                return false;
+            }
+            if w & OWNER_GATE_BIT != 0 {
+                spin_wait(&mut spins);
+                continue;
+            }
+            if self
+                .owner
+                .compare_exchange_weak(
+                    w,
+                    w | OWNER_GATE_BIT,
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                )
+                .is_ok()
+            {
+                return true;
             }
             spin_wait(&mut spins);
+        }
+    }
+
+    #[inline]
+    fn leave_gate(&self) {
+        loop {
+            let w = self.owner.load(AtomicOrdering::Acquire);
+            if w & OWNER_GATE_BIT == 0 {
+                return;
+            }
+            if self
+                .owner
+                .compare_exchange_weak(
+                    w,
+                    w & !OWNER_GATE_BIT,
+                    AtomicOrdering::Release,
+                    AtomicOrdering::Acquire,
+                )
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Sets the claimed bit while the gate is held. Exactly one caller can win.
+    #[inline]
+    fn claim_under_gate(&self) -> bool {
+        loop {
+            let w = self.owner.load(AtomicOrdering::Acquire);
+            if w & OWNER_CLAIMED_BIT != 0 {
+                return false;
+            }
+            if self
+                .owner
+                .compare_exchange_weak(
+                    w,
+                    w | OWNER_CLAIMED_BIT,
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                )
+                .is_ok()
+            {
+                return true;
+            }
         }
     }
 
     #[inline]
     fn add_ref(&self) {
-        if let Some(_local) = self.enter_local() {
+        let token = current_thread_token();
+        let w = self.owner.load(AtomicOrdering::Relaxed);
+        if Self::owner_is_biased(w, token) {
+            // Biased fast path: only this thread writes `local_count`, so a
+            // plain relaxed load/store pair is a data-race-free non-RMW update.
+            let value = self.local_count.load(AtomicOrdering::Relaxed);
+            let next = i64::from(value) + 1;
+            Self::check_strong_bound(next);
+            self.local_count.store(next as u32, AtomicOrdering::Relaxed);
             record_local_op();
-            let raw = self.ref_count.load(AtomicOrdering::Relaxed);
-            let next = (raw & COUNT_MASK) + 1;
-            if next > u32::MAX / 2 {
-                std::process::abort();
+            return;
+        }
+        if w & OWNER_WRITER_BIT != 0 && self.writer_token.load(AtomicOrdering::Relaxed) == token {
+            // The same thread holds the exclusive write guard. Cloning its
+            // handle must not spin on the write bit forever; update the same
+            // counter the lock's owner state uses and return.
+            if w & OWNER_TOKEN_MASK == token && w & OWNER_SHARED_BIT == 0 {
+                let value = self.local_count.load(AtomicOrdering::Relaxed);
+                let next = i64::from(value) + 1;
+                Self::check_strong_bound(next);
+                self.local_count.store(next as u32, AtomicOrdering::Relaxed);
+                record_local_op();
+            } else if w & OWNER_TOKEN_MASK == token {
+                self.local_count.fetch_add(1, AtomicOrdering::AcqRel);
+                record_shared_op();
+            } else {
+                self.shared_delta.fetch_add(1, AtomicOrdering::AcqRel);
+                record_shared_op();
             }
-            self.ref_count
-                .store((raw & WRITER_BIT) | next, AtomicOrdering::Relaxed);
-        } else {
-            self.promote();
-            let mut spins = 0u32;
-            loop {
-                let raw = self.ref_count.load(AtomicOrdering::Acquire);
-                if raw & WRITER_BIT != 0 {
-                    spin_wait(&mut spins);
-                    continue;
-                }
-                if raw > u32::MAX / 2 {
+            return;
+        }
+        // Shared/promoted or non-owner path. Promotion marks the header shared
+        // once; the short gate serialises this increment against an exclusive
+        // lock or a destruction claim so a concurrent writer cannot acquire a
+        // "unique" lock while this add_ref is in flight.
+        self.promote();
+        let mut spins = 0u32;
+        loop {
+            if self.enter_gate() {
+                let state = self.owner.load(AtomicOrdering::Acquire);
+                if state & OWNER_CLAIMED_BIT != 0 {
+                    self.leave_gate();
                     std::process::abort();
                 }
-                if self
-                    .ref_count
-                    .compare_exchange_weak(
-                        raw,
-                        raw + 1,
-                        AtomicOrdering::Relaxed,
-                        AtomicOrdering::Relaxed,
-                    )
-                    .is_ok()
-                {
-                    record_shared_op();
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Releases one strong reference; returns true when the last owner went.
-    #[inline]
-    fn release_ref(&self) -> bool {
-        if let Some(_local) = self.enter_local() {
-            record_local_op();
-            let raw = self.ref_count.load(AtomicOrdering::Relaxed);
-            let count = raw & COUNT_MASK;
-            let next = count.saturating_sub(1);
-            self.ref_count
-                .store((raw & WRITER_BIT) | next, AtomicOrdering::Release);
-            next == 0
-        } else {
-            self.promote();
-            let mut spins = 0u32;
-            loop {
-                let raw = self.ref_count.load(AtomicOrdering::Acquire);
-                if raw & WRITER_BIT != 0 {
+                if state & OWNER_DETACHED_BIT != 0 {
+                    self.leave_gate();
                     spin_wait(&mut spins);
                     continue;
                 }
-                let count = raw & COUNT_MASK;
-                let next = count.saturating_sub(1);
-                if self
-                    .ref_count
-                    .compare_exchange_weak(
-                        raw,
-                        next,
-                        AtomicOrdering::Release,
-                        AtomicOrdering::Acquire,
-                    )
-                    .is_ok()
-                {
-                    record_shared_op();
-                    if next == 0 {
-                        fence(AtomicOrdering::Acquire);
-                        return true;
-                    }
-                    return false;
+                if state & OWNER_TOKEN_MASK == token {
+                    self.local_count.fetch_add(1, AtomicOrdering::AcqRel);
+                } else {
+                    self.shared_delta.fetch_add(1, AtomicOrdering::AcqRel);
                 }
+                record_shared_op();
+                let total = self.total_strong();
+                Self::check_strong_bound(total.max(0));
+                self.leave_gate();
+                return;
             }
+            let current = self.owner.load(AtomicOrdering::Acquire);
+            if current & OWNER_CLAIMED_BIT != 0 {
+                std::process::abort();
+            }
+            spin_wait(&mut spins);
         }
     }
 
-    /// Claims the last strong count for `into_inner`, leaving zero on success.
+    #[inline]
+    fn pin_weak(&self) {
+        let previous = self.weak_count.fetch_add(1, AtomicOrdering::Relaxed);
+        if previous >= u32::MAX / 2 {
+            std::process::abort();
+        }
+    }
+
+    /// Releases one strong reference; returns the work the caller's `Drop` must
+    /// perform. While another local handle remains (`next > 0`) the owner-biased
+    /// fast path consists of a plain relaxed load/store on the single-writer
+    /// `local_count` word: no fence, no atomic read-modify-write, and no state
+    /// reads, because dropping one of several local handles can never destroy
+    /// the payload. Only the last local handle takes the gate, whose
+    /// Acquire/Release CAS publishes the decrement and serialises the
+    /// destruction decision against promotion, shared releases and weak
+    /// upgrades. The shared/gate path handles promotion, moved handles, and
+    /// destruction claims.
+    #[inline]
+    fn release_ref(&self) -> StrongRelease {
+        let token = current_thread_token();
+        let w = self.owner.load(AtomicOrdering::Relaxed);
+        if Self::owner_is_biased(w, token) {
+            let raw = self.local_count.load(AtomicOrdering::Relaxed);
+            let next = raw.saturating_sub(1);
+            self.local_count.store(next, AtomicOrdering::Release);
+            record_local_op();
+            if next > 0 {
+                // Another local strong handle remains, so this drop can never
+                // destroy the payload. Concurrent promotion/shared updates
+                // touch disjoint count words (`shared_delta`) and the gate, and
+                // this thread is the only writer of `local_count`.
+                return StrongRelease::None;
+            }
+            // Last local handle: pin the header and let the gate serialise this
+            // destruction decision with concurrent promotion, shared releases
+            // and weak upgrades. The gate CAS's Release ordering publishes the
+            // local decrement above to every other gate user.
+            self.pin_weak();
+            return self.finish_release_pinned();
+        }
+        if w & OWNER_WRITER_BIT != 0 && self.writer_token.load(AtomicOrdering::Relaxed) == token {
+            // Dropping a clone while the same thread holds the exclusive guard
+            // must not spin or tear down the payload the guard is mutating.
+            if w & OWNER_TOKEN_MASK == token && w & OWNER_SHARED_BIT == 0 {
+                let raw = self.local_count.load(AtomicOrdering::Relaxed);
+                let next = raw.saturating_sub(1);
+                self.local_count.store(next, AtomicOrdering::Release);
+                record_local_op();
+            } else if w & OWNER_TOKEN_MASK == token {
+                self.local_count.fetch_sub(1, AtomicOrdering::AcqRel);
+                record_shared_op();
+            } else {
+                self.shared_delta.fetch_sub(1, AtomicOrdering::AcqRel);
+                record_shared_op();
+            }
+            // The guard's own strong handle keeps the count at least one.
+            return StrongRelease::None;
+        }
+        // Shared/promoted or non-owner path: pin the header with a temporary
+        // weak handle before decrementing, so concurrent last-owner contenders
+        // cannot free the header while this release is deciding.
+        self.pin_weak();
+        self.promote();
+        let mut spins = 0u32;
+        loop {
+            if self.enter_gate() {
+                let state = self.owner.load(AtomicOrdering::Acquire);
+                if state & OWNER_CLAIMED_BIT != 0 {
+                    self.leave_gate();
+                    return if self.release_weak_atomic() {
+                        StrongRelease::FreeHeader
+                    } else {
+                        StrongRelease::None
+                    };
+                }
+                if state & OWNER_TOKEN_MASK == token {
+                    self.local_count.fetch_sub(1, AtomicOrdering::AcqRel);
+                } else {
+                    self.shared_delta.fetch_sub(1, AtomicOrdering::AcqRel);
+                }
+                record_shared_op();
+                let total = self.total_strong_ordered();
+                if total > 0 {
+                    self.leave_gate();
+                    return if self.release_weak_atomic() {
+                        StrongRelease::FreeHeader
+                    } else {
+                        StrongRelease::None
+                    };
+                }
+                let won = self.claim_under_gate();
+                self.leave_gate();
+                if !won {
+                    return if self.release_weak_atomic() {
+                        StrongRelease::FreeHeader
+                    } else {
+                        StrongRelease::None
+                    };
+                }
+                return StrongRelease::DropPayload { temp_pin: true };
+            }
+            let current = self.owner.load(AtomicOrdering::Acquire);
+            if current & OWNER_CLAIMED_BIT != 0 {
+                return if self.release_weak_atomic() {
+                    StrongRelease::FreeHeader
+                } else {
+                    StrongRelease::None
+                };
+            }
+            spin_wait(&mut spins);
+        }
+    }
+
+    /// Completes a strong release that has already decremented its counter and
+    /// holds a temporary weak pin. The gate and ordered counter reads elect one
+    /// destroyer and serialize it with weak upgrades so no upgrade can observe
+    /// a payload being dismantled.
+    fn finish_release_pinned(&self) -> StrongRelease {
+        let mut spins = 0u32;
+        loop {
+            if self.enter_gate() {
+                let total = self.total_strong_ordered();
+                if total > 0 {
+                    self.leave_gate();
+                    return if self.release_weak_atomic() {
+                        StrongRelease::FreeHeader
+                    } else {
+                        StrongRelease::None
+                    };
+                }
+                let won = self.claim_under_gate();
+                self.leave_gate();
+                if !won {
+                    return if self.release_weak_atomic() {
+                        StrongRelease::FreeHeader
+                    } else {
+                        StrongRelease::None
+                    };
+                }
+                return StrongRelease::DropPayload { temp_pin: true };
+            }
+            let current = self.owner.load(AtomicOrdering::Acquire);
+            if current & OWNER_CLAIMED_BIT != 0 {
+                return if self.release_weak_atomic() {
+                    StrongRelease::FreeHeader
+                } else {
+                    StrongRelease::None
+                };
+            }
+            if current & OWNER_WRITER_BIT != 0
+                && self.writer_token.load(AtomicOrdering::Relaxed) == current_thread_token()
+            {
+                // A same-thread guard still owns the payload; the guard's own
+                // handle means this pinned release cannot be the last strong
+                // owner, so there is nothing to dismantle yet.
+                return if self.release_weak_atomic() {
+                    StrongRelease::FreeHeader
+                } else {
+                    StrongRelease::None
+                };
+            }
+            spin_wait(&mut spins);
+        }
+    }
+
+    /// Claims the payload for `into_inner` when exactly one strong owner exists.
     #[inline]
     fn take_unique(&self) -> bool {
-        if let Some(_local) = self.enter_local() {
-            record_local_op();
-            let raw = self.ref_count.load(AtomicOrdering::Relaxed);
-            let unique = (raw & WRITER_BIT) == 0 && (raw & COUNT_MASK) == 1;
-            if unique {
-                self.ref_count.store(0, AtomicOrdering::Release);
-            }
-            unique
-        } else {
-            self.promote();
-            let mut spins = 0u32;
-            loop {
-                let raw = self.ref_count.load(AtomicOrdering::Acquire);
-                if raw != 1 {
-                    return false;
-                }
-                if self
-                    .ref_count
-                    .compare_exchange(1, 0, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
-                    .is_ok()
-                {
-                    record_shared_op();
-                    return true;
-                }
-                spin_wait(&mut spins);
-            }
+        if !self.enter_gate() {
+            return false;
         }
+        let state = self.owner.load(AtomicOrdering::Acquire);
+        if state & OWNER_DETACHED_BIT != 0 {
+            self.leave_gate();
+            return false;
+        }
+        if self.total_strong_ordered() != 1 {
+            self.leave_gate();
+            return false;
+        }
+        self.local_count.store(0, AtomicOrdering::Release);
+        self.shared_delta.store(0, AtomicOrdering::Release);
+        let won = self.claim_under_gate();
+        self.leave_gate();
+        won
     }
 
     #[inline]
     fn add_weak(&self) {
-        if let Some(_local) = self.enter_local() {
-            record_local_op();
-            let next = self.weak_count.load(AtomicOrdering::Relaxed) + 1;
-            if next > u32::MAX / 2 {
-                std::process::abort();
-            }
-            self.weak_count.store(next, AtomicOrdering::Relaxed);
-        } else {
-            self.promote();
-            record_shared_op();
-            self.weak_count.fetch_add(1, AtomicOrdering::Relaxed);
-        }
+        // Weak handles can outlive the creating thread or be cloned from a
+        // second thread, so the weak count is always updated atomically. This
+        // is off the strong clone/drop fast path and cannot race a promotion.
+        self.pin_weak();
     }
 
     /// Releases one weak reference; returns true when the header should free.
     #[inline]
     fn release_weak(&self) -> bool {
-        if let Some(_local) = self.enter_local() {
-            record_local_op();
-            let previous = self.weak_count.load(AtomicOrdering::Relaxed);
-            let next = previous.saturating_sub(1);
-            self.weak_count.store(next, AtomicOrdering::Release);
-            next == 0
-        } else {
-            self.promote();
-            record_shared_op();
-            if self.weak_count.fetch_sub(1, AtomicOrdering::Release) == 1 {
-                fence(AtomicOrdering::Acquire);
-                true
-            } else {
-                false
+        self.release_weak_atomic()
+    }
+
+    /// Atomic weak release used once a header is shared or pinned. Saturates at
+    /// zero instead of underflowing, matching the local path's contract.
+    fn release_weak_atomic(&self) -> bool {
+        loop {
+            let current = self.weak_count.load(AtomicOrdering::Acquire);
+            if current == 0 {
+                return true;
+            }
+            if self
+                .weak_count
+                .compare_exchange_weak(
+                    current,
+                    current - 1,
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                )
+                .is_ok()
+            {
+                return current == 1;
             }
         }
     }
 
     /// Takes the exclusive in-place write bit when this header has exactly one
-    /// strong owner and no external weak observers are mid-upgrade.
+    /// strong owner and is not already detached or claimed.
     #[inline]
     fn try_lock_exclusive(&self) -> bool {
-        if let Some(_local) = self.enter_local() {
-            let raw = self.ref_count.load(AtomicOrdering::Relaxed);
-            let unique = (raw & WRITER_BIT) == 0 && (raw & COUNT_MASK) == 1;
-            if unique {
-                self.ref_count
-                    .store(1 | WRITER_BIT, AtomicOrdering::Relaxed);
-                record_local_op();
+        self.try_lock_exclusive_inner(false)
+    }
+
+    fn try_lock_exclusive_inner(&self, allow_detached: bool) -> bool {
+        let mut spins = 0u32;
+        loop {
+            let w = self.owner.load(AtomicOrdering::Acquire);
+            if w & (OWNER_WRITER_BIT | OWNER_CLAIMED_BIT) != 0 {
+                return false;
             }
-            return unique;
-        }
-        self.promote();
-        let raw = self.ref_count.load(AtomicOrdering::Acquire);
-        if raw != 1 {
+            if !allow_detached && w & OWNER_DETACHED_BIT != 0 {
+                return false;
+            }
+            if w & OWNER_GATE_BIT != 0 {
+                spin_wait(&mut spins);
+                continue;
+            }
+            let next = w | OWNER_WRITER_BIT;
+            if self
+                .owner
+                .compare_exchange_weak(w, next, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            self.writer_token
+                .store(current_thread_token(), AtomicOrdering::Relaxed);
+            // The write bit now excludes weak upgrades and new count updates;
+            // establish uniqueness before handing out the mutable borrow.
+            if self.total_strong_ordered() == 1 {
+                return true;
+            }
+            self.unlock_exclusive();
             return false;
-        }
-        if self
-            .ref_count
-            .compare_exchange(
-                1,
-                1 | WRITER_BIT,
-                AtomicOrdering::Acquire,
-                AtomicOrdering::Relaxed,
-            )
-            .is_ok()
-        {
-            record_shared_op();
-            true
-        } else {
-            false
         }
     }
 
@@ -493,68 +716,78 @@ impl RcHeader {
         }
     }
 
+    /// Locks a header that may carry the detached-bit placeholder for a list
+    /// transform's put-back phase.
+    #[inline]
+    pub(crate) fn lock_detached_guard(&self) -> Option<ExclusiveWriteGuard<'_>> {
+        if self.try_lock_exclusive_inner(true) {
+            Some(ExclusiveWriteGuard { header: self })
+        } else {
+            None
+        }
+    }
+
+    /// Marks this header as detached for an in-place list transform. Called
+    /// while the exclusive write bit is held.
+    #[inline]
+    pub(crate) fn set_detached(&self, detached: bool) {
+        if detached {
+            self.owner
+                .fetch_or(OWNER_DETACHED_BIT, AtomicOrdering::AcqRel);
+        } else {
+            self.owner
+                .fetch_and(!OWNER_DETACHED_BIT, AtomicOrdering::AcqRel);
+        }
+    }
+
     /// Releases the exclusive write bit taken by [`RcHeader::try_lock_exclusive`].
+    ///
+    /// The writer token is cleared before the write bit is released so a stale
+    /// token from a previous holder can never be mistaken for the current
+    /// writer by a same-thread fast path.
     #[inline]
     fn unlock_exclusive(&self) {
-        if let Some(_local) = self.enter_local() {
-            let raw = self.ref_count.load(AtomicOrdering::Relaxed);
-            if raw & WRITER_BIT != 0 {
-                self.ref_count
-                    .store(raw & COUNT_MASK, AtomicOrdering::Release);
-                record_local_op();
-            }
-            return;
-        }
-        self.promote();
-        let mut spins = 0u32;
+        self.writer_token.store(0, AtomicOrdering::Relaxed);
         loop {
-            let raw = self.ref_count.load(AtomicOrdering::Acquire);
-            if raw & WRITER_BIT == 0 {
+            let w = self.owner.load(AtomicOrdering::Acquire);
+            if w & OWNER_WRITER_BIT == 0 {
                 return;
             }
             if self
-                .ref_count
-                .compare_exchange(
-                    raw,
-                    raw & COUNT_MASK,
+                .owner
+                .compare_exchange_weak(
+                    w,
+                    w & !OWNER_WRITER_BIT,
                     AtomicOrdering::Release,
-                    AtomicOrdering::Relaxed,
+                    AtomicOrdering::Acquire,
                 )
                 .is_ok()
             {
-                record_shared_op();
                 return;
             }
-            spin_wait(&mut spins);
         }
     }
 
     /// The number of [`Shared`] handles keeping the payload alive.
     pub fn ref_count(&self) -> u32 {
-        if let Some(_local) = self.enter_local() {
-            let raw = self.ref_count.load(AtomicOrdering::Relaxed);
-            raw & COUNT_MASK
+        let total = self.total_strong();
+        if total <= 0 {
+            0
         } else {
-            let raw = self.wait_shared_count();
-            raw & COUNT_MASK
+            total as u32
         }
     }
 
     /// The number of weak handles, including the implicit weak owned by the
     /// strong handles.
     pub fn weak_ref_count(&self) -> u32 {
-        if let Some(_local) = self.enter_local() {
-            self.weak_count.load(AtomicOrdering::Relaxed)
-        } else {
-            self.promote();
-            self.weak_count.load(AtomicOrdering::Acquire)
-        }
+        self.weak_count.load(AtomicOrdering::Acquire)
     }
 
     /// Whether exactly one [`Shared`] handle owns the payload.
     ///
-    /// This is the zero-overhead reuse query: one atomic load from the header
-    /// already in cache beside the data.
+    /// In the unbiased local case this is one relaxed load from the header
+    /// already in cache beside the data; the biased counter never issues an RMW.
     pub fn is_unique(&self) -> bool {
         self.ref_count() == 1
     }
@@ -568,6 +801,67 @@ impl RcHeader {
     #[cfg(test)]
     pub(crate) fn is_promoted_for_test(&self) -> bool {
         self.owner.load(AtomicOrdering::Relaxed) & OWNER_SHARED_BIT != 0
+    }
+
+    /// Whether the cycle collector has already registered this allocation.
+    pub(crate) fn is_cycle_registered(&self) -> bool {
+        self.cycle_registered.load(AtomicOrdering::Acquire) != 0
+    }
+
+    /// Claims the one-time cycle-collector registration marker. Returns true
+    /// for exactly one caller per allocation lifetime.
+    pub(crate) fn mark_cycle_registered(&self) -> bool {
+        self.cycle_registered
+            .compare_exchange(0, 1, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+            .is_ok()
+    }
+
+    /// Attempts to upgrade a weak handle without ever spinning on an
+    /// exclusive writer or detached transform. Returns false when the payload
+    /// is being mutated/detached/claimed or already has zero strong owners.
+    fn try_upgrade_strong(&self) -> bool {
+        let token = current_thread_token();
+        let w = self.owner.load(AtomicOrdering::Acquire);
+        if w & (OWNER_WRITER_BIT | OWNER_DETACHED_BIT | OWNER_CLAIMED_BIT) != 0 {
+            return false;
+        }
+        if !self.enter_gate() {
+            return false;
+        }
+        let state = self.owner.load(AtomicOrdering::Acquire);
+        if state & (OWNER_WRITER_BIT | OWNER_DETACHED_BIT | OWNER_CLAIMED_BIT) != 0 {
+            self.leave_gate();
+            return false;
+        }
+        let base = state & !OWNER_GATE_BIT;
+        if Self::owner_is_biased(base, token) {
+            let previous = self.local_count.load(AtomicOrdering::Relaxed);
+            if previous == 0 {
+                self.leave_gate();
+                return false;
+            }
+            let next = i64::from(previous) + 1;
+            Self::check_strong_bound(next);
+            self.local_count.store(next as u32, AtomicOrdering::Release);
+            record_local_op();
+            self.leave_gate();
+            return true;
+        }
+        self.promote();
+        let total = self.total_strong_ordered();
+        if total <= 0 {
+            self.leave_gate();
+            return false;
+        }
+        Self::check_strong_bound(total + 1);
+        if base & OWNER_TOKEN_MASK == token {
+            self.local_count.fetch_add(1, AtomicOrdering::AcqRel);
+        } else {
+            self.shared_delta.fetch_add(1, AtomicOrdering::AcqRel);
+        }
+        record_shared_op();
+        self.leave_gate();
+        true
     }
 
     /// The engine's per-allocation flag byte.
@@ -718,10 +1012,17 @@ impl<T> Shared<T> {
     /// A mutable borrow, if this is the only owner and no external weak exists.
     pub fn try_get_mut(this: &mut Self) -> Result<&mut T, SharedBorrowError> {
         let header = this.header();
-        if header.ref_count() == 1 && header.weak_ref_count() == 1 {
-            // SAFETY: one strong handle and only its implicit weak handle, so
-            // no other reference can observe the payload while this borrow
-            // lives.
+        let Some(guard) = header.lock_exclusive_guard() else {
+            return Err(SharedBorrowError);
+        };
+        // The exclusive write bit atomically established uniqueness and blocks
+        // weak upgrades while the weak count is inspected.
+        let borrowable = header.weak_ref_count() == 1;
+        drop(guard);
+        if borrowable {
+            // SAFETY: the lock verified exactly one strong handle, and no
+            // external weak handle exists, while `&mut this` prevents a new
+            // strong or weak handle from being created for this borrow.
             Ok(unsafe { &mut *this.pointer.as_ptr() })
         } else {
             Err(SharedBorrowError)
@@ -742,9 +1043,16 @@ impl<T> Shared<T> {
         // strong handle is not enough to hand out `&mut T`: an external weak
         // must force the copy just as `Arc::make_mut` documents.
         let header = this.header();
-        let borrowable = header.ref_count() == 1 && header.weak_ref_count() == 1;
+        let borrowable = if let Some(guard) = header.lock_exclusive_guard() {
+            let unique_and_unwatched = header.weak_ref_count() == 1;
+            drop(guard);
+            unique_and_unwatched
+        } else {
+            false
+        };
         if !borrowable {
-            *this = Self::new_typed((**this).clone(), this.header().type_id());
+            let type_id = this.header().type_id();
+            *this = Self::new_typed((**this).clone(), type_id);
         }
         // SAFETY: the handle is now unique (or was already unique), and the
         // returned borrow is tied to `this`.
@@ -819,15 +1127,27 @@ impl<T> Clone for Shared<T> {
 impl<T> Drop for Shared<T> {
     fn drop(&mut self) {
         let header = header_of(self.pointer.as_ptr());
-        // SAFETY: the header is valid and owned by the last strong handle.
+        // SAFETY: the header is valid and owned by this strong handle.
         unsafe {
-            if (*header).release_ref() {
-                std::ptr::drop_in_place(self.pointer.as_ptr());
-                // Release the implicit weak handle the strong owner held. If no
-                // external weak remains, this frees the whole allocation.
-                if (*header).release_weak() {
+            match (*header).release_ref() {
+                StrongRelease::None => {}
+                StrongRelease::FreeHeader => {
                     let (layout, _) = allocation_layout::<T>();
                     alloc::dealloc(header as *mut u8, layout);
+                }
+                StrongRelease::DropPayload { temp_pin } => {
+                    std::ptr::drop_in_place(self.pointer.as_ptr());
+                    // Release the implicit weak handle the strong owner held,
+                    // plus the temporary pin taken by the shared release
+                    // protocol when present.
+                    let mut free = (*header).release_weak_atomic();
+                    if temp_pin {
+                        free |= (*header).release_weak_atomic();
+                    }
+                    if free {
+                        let (layout, _) = allocation_layout::<T>();
+                        alloc::dealloc(header as *mut u8, layout);
+                    }
                 }
             }
         }
@@ -905,71 +1225,20 @@ unsafe impl<T: Send + Sync> Sync for SharedWeak<T> {}
 
 impl<T> SharedWeak<T> {
     /// The live owning handle, or `None` once the last owner has dropped.
+    ///
+    /// While an exclusive in-place writer or detached list transform holds the
+    /// header, upgrade returns `None` immediately instead of spinning; the
+    /// caller observes a detached/unavailable allocation and can retry later.
     pub fn upgrade(&self) -> Option<Shared<T>> {
         let header = self.header.as_ptr();
         // SAFETY: the weak handle keeps the header alive.
-        let mut spins = 0u32;
-        loop {
-            if let Some(_local) = unsafe { (*header).enter_local() } {
-                let raw = unsafe { (*header).ref_count.load(AtomicOrdering::Relaxed) };
-                if raw & WRITER_BIT != 0 {
-                    spin_wait(&mut spins);
-                    continue;
-                }
-                let count = raw & COUNT_MASK;
-                if count == 0 {
-                    return None;
-                }
-                if count > u32::MAX / 2 {
-                    std::process::abort();
-                }
-                record_local_op();
-                unsafe {
-                    (*header)
-                        .ref_count
-                        .store(count + 1, AtomicOrdering::Relaxed);
-                    return Some(Shared {
-                        pointer: NonNull::new_unchecked(value_of::<T>(header)),
-                        _owns: PhantomData,
-                    });
-                }
-            }
-            break;
-        }
-        unsafe {
-            (*header).promote();
-        }
-        spins = 0;
-        loop {
-            let raw = unsafe { (*header).ref_count.load(AtomicOrdering::Acquire) };
-            if raw & WRITER_BIT != 0 {
-                spin_wait(&mut spins);
-                continue;
-            }
-            let count = raw & COUNT_MASK;
-            if count == 0 {
-                return None;
-            }
-            if count > u32::MAX / 2 {
-                std::process::abort();
-            }
-            match unsafe {
-                (*header).ref_count.compare_exchange_weak(
-                    raw,
-                    raw + 1,
-                    AtomicOrdering::Acquire,
-                    AtomicOrdering::Acquire,
-                )
-            } {
-                Ok(_) => {
-                    record_shared_op();
-                    return Some(Shared {
-                        pointer: unsafe { NonNull::new_unchecked(value_of::<T>(header)) },
-                        _owns: PhantomData,
-                    });
-                }
-                Err(_) => continue,
-            }
+        if unsafe { (*header).try_upgrade_strong() } {
+            Some(Shared {
+                pointer: unsafe { NonNull::new_unchecked(value_of::<T>(header)) },
+                _owns: PhantomData,
+            })
+        } else {
+            None
         }
     }
 
@@ -1210,11 +1479,22 @@ impl<T> Drop for HeapRc<T> {
         let header = header_of(self.pointer.as_ptr());
         // SAFETY: the header is valid and owned by this handle.
         unsafe {
-            if (*header).release_ref() {
-                std::ptr::drop_in_place(self.pointer.as_ptr());
-                if (*header).release_weak() {
+            match (*header).release_ref() {
+                StrongRelease::None => {}
+                StrongRelease::FreeHeader => {
                     let (layout, _) = allocation_layout::<T>();
                     alloc::dealloc(header as *mut u8, layout);
+                }
+                StrongRelease::DropPayload { temp_pin } => {
+                    std::ptr::drop_in_place(self.pointer.as_ptr());
+                    let mut free = (*header).release_weak_atomic();
+                    if temp_pin {
+                        free |= (*header).release_weak_atomic();
+                    }
+                    if free {
+                        let (layout, _) = allocation_layout::<T>();
+                        alloc::dealloc(header as *mut u8, layout);
+                    }
                 }
             }
         }
@@ -1257,71 +1537,19 @@ unsafe impl<T: Send + Sync> Sync for HeapWeak<T> {}
 
 impl<T> HeapWeak<T> {
     /// The live owning handle, or `None` once the last owner has dropped.
+    ///
+    /// Returns `None` without spinning if a same-thread or cross-thread
+    /// exclusive writer currently holds the header.
     pub fn upgrade(&self) -> Option<HeapRc<T>> {
         let header = self.header.as_ptr();
         // SAFETY: the weak handle keeps the header alive.
-        let mut spins = 0u32;
-        loop {
-            if let Some(_local) = unsafe { (*header).enter_local() } {
-                let raw = unsafe { (*header).ref_count.load(AtomicOrdering::Relaxed) };
-                if raw & WRITER_BIT != 0 {
-                    spin_wait(&mut spins);
-                    continue;
-                }
-                let count = raw & COUNT_MASK;
-                if count == 0 {
-                    return None;
-                }
-                if count > u32::MAX / 2 {
-                    std::process::abort();
-                }
-                record_local_op();
-                unsafe {
-                    (*header)
-                        .ref_count
-                        .store(count + 1, AtomicOrdering::Relaxed);
-                    return Some(HeapRc {
-                        pointer: NonNull::new_unchecked(value_of::<T>(header)),
-                        _owns: PhantomData,
-                    });
-                }
-            }
-            break;
-        }
-        unsafe {
-            (*header).promote();
-        }
-        spins = 0;
-        loop {
-            let raw = unsafe { (*header).ref_count.load(AtomicOrdering::Acquire) };
-            if raw & WRITER_BIT != 0 {
-                spin_wait(&mut spins);
-                continue;
-            }
-            let count = raw & COUNT_MASK;
-            if count == 0 {
-                return None;
-            }
-            if count > u32::MAX / 2 {
-                std::process::abort();
-            }
-            match unsafe {
-                (*header).ref_count.compare_exchange_weak(
-                    raw,
-                    raw + 1,
-                    AtomicOrdering::Acquire,
-                    AtomicOrdering::Acquire,
-                )
-            } {
-                Ok(_) => {
-                    record_shared_op();
-                    return Some(HeapRc {
-                        pointer: unsafe { NonNull::new_unchecked(value_of::<T>(header)) },
-                        _owns: PhantomData,
-                    });
-                }
-                Err(_) => continue,
-            }
+        if unsafe { (*header).try_upgrade_strong() } {
+            Some(HeapRc {
+                pointer: unsafe { NonNull::new_unchecked(value_of::<T>(header)) },
+                _owns: PhantomData,
+            })
+        } else {
+            None
         }
     }
 
@@ -1437,9 +1665,9 @@ mod tests {
         .is_err();
         assert!(panicked, "the simulated local operation should unwind");
         assert_eq!(
-            header.owner.load(AtomicOrdering::SeqCst) & OWNER_INFLIGHT_BIT,
+            header.owner.load(AtomicOrdering::SeqCst) & OWNER_STATE_MASK,
             0,
-            "an unwinding local section must release the inflight flag"
+            "an unwinding local section must leave no state bit set"
         );
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -1470,7 +1698,10 @@ mod tests {
                 for _ in 0..128 {
                     header.add_ref();
                     assert!(
-                        !header.release_ref(),
+                        !matches!(
+                            header.release_ref(),
+                            StrongRelease::DropPayload { .. } | StrongRelease::FreeHeader
+                        ),
                         "a racing promotion must never lose a local count update"
                     );
                 }
@@ -1515,5 +1746,110 @@ mod tests {
             "unique storage is written in place"
         );
         assert_eq!(*shared, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn edge_weak_upgrade_returns_none_while_exclusive_guard_is_held() {
+        let handle = HeapRc::new(vec![1_u8, 2, 3]);
+        let weak = HeapRc::downgrade(&handle);
+        let guard = handle
+            .try_lock_exclusive_guard()
+            .expect("a unique handle grants the exclusive guard");
+        assert!(
+            weak.upgrade().is_none(),
+            "weak upgrade must fail immediately instead of spinning on WRITER_BIT"
+        );
+        assert!(handle.strong_count() == 1);
+        // Cloning and dropping another handle on the lock-holding thread must
+        // not deadlock on WRITER_BIT either.
+        let same_thread_clone = handle.clone();
+        assert_eq!(same_thread_clone[0], 1);
+        drop(same_thread_clone);
+        assert_eq!(handle.strong_count(), 1);
+        assert!(weak.upgrade().is_none());
+        drop(guard);
+        let upgraded = weak
+            .upgrade()
+            .expect("after the guard drops the allocation is upgradable again");
+        assert_eq!(*upgraded, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn edge_shared_weak_upgrade_returns_none_while_exclusive_guard_is_held() {
+        let handle = Shared::new_typed(vec![4_u8, 5, 6], TYPE_LIST);
+        let weak = Shared::downgrade(&handle);
+        let guard = handle
+            .header()
+            .lock_exclusive_guard()
+            .expect("a unique shared handle grants the exclusive guard");
+        assert!(
+            weak.upgrade().is_none(),
+            "SharedWeak::upgrade must return None while the writer bit is held"
+        );
+        let same_thread_clone = handle.clone();
+        assert_eq!(handle.strong_count(), 2);
+        drop(same_thread_clone);
+        assert_eq!(handle.strong_count(), 1);
+        assert!(weak.upgrade().is_none());
+        drop(guard);
+        let upgraded = weak
+            .upgrade()
+            .expect("SharedWeak upgrade must recover after the guard drops");
+        assert_eq!(*upgraded, vec![4, 5, 6]);
+    }
+
+    #[test]
+    fn edge_cross_thread_weak_upgrade_returns_none_while_guard_is_held() {
+        let handle = HeapRc::new(vec![7_u8, 8, 9]);
+        let weak = HeapRc::downgrade(&handle);
+        let guard = handle
+            .try_lock_exclusive_guard()
+            .expect("a unique handle grants the exclusive guard");
+        std::thread::scope(|scope| {
+            let weak = &weak;
+            let worker = scope.spawn(move || weak.upgrade().is_some());
+            assert!(
+                !worker.join().expect("worker joins"),
+                "a cross-thread weak upgrade must fail immediately while WRITER_BIT is held"
+            );
+        });
+        drop(guard);
+        let upgraded = weak
+            .upgrade()
+            .expect("after the guard drops the allocation is upgradable again");
+        assert_eq!(*upgraded, vec![7, 8, 9]);
+    }
+
+    #[test]
+    fn edge_cross_thread_release_with_signed_shared_delta_preserves_count() {
+        for _ in 0..64 {
+            let shared = Shared::new_typed(vec![1_u8, 2, 3], TYPE_LIST);
+            let moved = shared.clone();
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(move || {
+                    let copy = moved.clone();
+                    drop(moved);
+                    copy
+                });
+                for _ in 0..64 {
+                    header_add_drop(&shared);
+                }
+                let returned = worker.join().expect("worker joins");
+                assert_eq!(shared.strong_count(), 2);
+                drop(returned);
+                assert_eq!(shared.strong_count(), 1);
+            });
+            assert_eq!(shared.strong_count(), 1);
+            assert_eq!(*shared, vec![1, 2, 3]);
+        }
+    }
+
+    fn header_add_drop<T>(shared: &Shared<T>) {
+        let header = shared.header();
+        header.add_ref();
+        assert!(!matches!(
+            header.release_ref(),
+            StrongRelease::DropPayload { .. } | StrongRelease::FreeHeader
+        ));
     }
 }

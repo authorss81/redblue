@@ -3556,6 +3556,11 @@ impl Value {
 
     /// Extracts a uniquely owned list's storage, leaving an inline empty list
     /// placeholder in the owning node so the node itself can be reused.
+    ///
+    /// The shell node is marked detached before the exclusive lock is released
+    /// and stays detached until [`Value::put_unique_list_items`] restores the
+    /// list, so a concurrent weak upgrade observes `None` instead of the
+    /// temporary empty placeholder and cannot turn the restore into a copy.
     pub(crate) fn take_unique_list_items(&mut self) -> Option<SmallList> {
         let pointer = self.heap_ptr()?;
         // SAFETY: this value owns one strong handle, so reconstructing the
@@ -3568,6 +3573,9 @@ impl Value {
         let ValueKind::List(items) = kind else {
             return None;
         };
+        // Publish the detached state while the write bit still blocks weak
+        // upgrades, so there is no window where the empty shell is visible.
+        handle.header().set_detached(true);
         let taken = std::mem::replace(items, SmallList::from_values(std::iter::empty()));
         drop(guard);
         Some(taken)
@@ -3585,15 +3593,20 @@ impl Value {
         // SAFETY: this value owns one strong handle, so reconstructing the
         // handle without taking ownership is valid for the lifetime of the lock.
         let handle = unsafe { ManuallyDrop::new(HeapRc::from_raw(pointer)) };
-        let Some(guard) = handle.try_lock_exclusive_guard() else {
+        let Some(guard) = handle.header().lock_detached_guard() else {
             return Err(items);
         };
         // SAFETY: exclusive ownership was just re-established.
         let kind = unsafe { &mut *(*pointer).get() };
         if !matches!(kind, ValueKind::List(_)) {
+            handle.header().set_detached(false);
+            drop(guard);
             return Err(items);
         }
         *kind = ValueKind::List(items);
+        // The write bit still excludes weak upgrades, so clearing the detached
+        // flag here cannot expose a half-restored shell.
+        handle.header().set_detached(false);
         drop(guard);
         let cycle_capable = self.with_kind(is_cycle_node);
         let address = self.heap_address();
@@ -4867,6 +4880,17 @@ fn register_cycle_node(node: &HeapRc<CycleCell>) {
         return;
     }
     buffer_purple_root(node);
+    // One registry entry per live allocation is enough for every collector
+    // pass. Repeated in-place writes to the same node still re-buffer it as a
+    // purple root (the buffer deduplicates live addresses) and arm the next
+    // scan, but they must not push a fresh weak handle into the thread
+    // registry on every write.
+    if node.header().is_cycle_registered() {
+        return;
+    }
+    if !node.header().mark_cycle_registered() {
+        return;
+    }
     let _ = with_thread_registry(|registry| {
         if let Some(full) = &registry.full {
             lock_cycle_registry(&full.nodes).push(HeapRc::downgrade(node));
@@ -7662,6 +7686,112 @@ mod cycle_registry_tests {
         );
     }
 
+    /// Live weak handles registered for this thread, one address per entry.
+    ///
+    /// Repeated weak duplicates for the same live node show up as repeated
+    /// addresses, which is what the dedup regression test pins.
+    fn live_registry_addresses() -> Vec<usize> {
+        with_thread_registry(|registry| {
+            let mut addresses = Vec::new();
+            if let Some(pending) = &registry.pending {
+                if pending.strong_count() > 0 {
+                    addresses.push(pending.as_ptr() as usize);
+                }
+            }
+            if let Some(full) = &registry.full {
+                let nodes = lock_cycle_registry(&full.nodes);
+                for weak in nodes.entries() {
+                    if weak.strong_count() > 0 {
+                        addresses.push(weak.as_ptr() as usize);
+                    }
+                }
+            }
+            addresses
+        })
+        .unwrap_or_default()
+    }
+
+    #[test]
+    fn edge_repeated_unique_mutations_keep_registry_and_purple_buffer_bounded() {
+        let _serial = test_lock();
+        let _ = take_cycle_candidates();
+        let _collection = lock_cycle_collection();
+        collect_cycles_locked();
+        let before = live_registry_addresses();
+
+        let mut record = Value::record(Fields::from([("value".to_string(), Value::Number(0.0))]));
+        let record_address = cycle_node_address(&record);
+        for turn in 0..10_000 {
+            assert!(record.set_field("value", Value::Number(turn as f64)));
+        }
+        let after_record = live_registry_addresses();
+        assert_eq!(
+            after_record
+                .iter()
+                .filter(|&&address| address == record_address)
+                .count(),
+            1,
+            "10,000 in-place writes to one record must register exactly one weak handle"
+        );
+        let mut unique = after_record.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            after_record.len(),
+            "the thread registry must not contain duplicate live weak handles"
+        );
+        assert!(
+            after_record.len() <= before.len() + 2,
+            "repeated writes grew the live registry from {} to {}",
+            before.len(),
+            after_record.len()
+        );
+        assert!(
+            purple_roots_buffered() <= 4,
+            "repeated writes to one live node must not grow the purple buffer linearly, got {}",
+            purple_roots_buffered()
+        );
+
+        let mut list = Value::list(vec![Value::Number(1.0), Value::Number(2.0)]);
+        let list_address = cycle_node_address(&list);
+        for turn in 0..500 {
+            list = list
+                .into_mapped(|value| match value.kind() {
+                    ValueKind::Number(number) => Ok(Value::Number(number + f64::from(turn % 2))),
+                    other => panic!("expected number, got {other:?}"),
+                })
+                .expect("unique list map succeeds");
+        }
+        let after_list = live_registry_addresses();
+        assert_eq!(
+            after_list
+                .iter()
+                .filter(|&&address| address == list_address)
+                .count(),
+            1,
+            "500 transforms of one list must register exactly one weak handle"
+        );
+        assert!(
+            after_list.len() <= before.len() + 3,
+            "repeated list transforms grew the live registry from {} to {}",
+            before.len(),
+            after_list.len()
+        );
+        assert!(
+            purple_roots_buffered() <= 4,
+            "repeated list transforms must not grow the purple buffer linearly, got {}",
+            purple_roots_buffered()
+        );
+        let (_, mutations, _) = mutations_since(0);
+        assert!(
+            mutations.len() <= MUTATION_LOG_CAPACITY,
+            "the mutation journal must stay bounded after large mutation loops"
+        );
+        drop(record);
+        drop(list);
+    }
+
     #[test]
     fn edge_construction_alone_does_not_initialize_the_cycle_registry() {
         let _serial = test_lock();
@@ -9919,6 +10049,74 @@ mod representation_invariants_tests {
             value.heap_identity(),
             Some(identity),
             "the node must be writable in place again after the guard unwinds"
+        );
+    }
+
+    #[test]
+    fn edge_list_take_put_detaches_shell_until_restore() {
+        let mut value = Value::list(vec![Value::Number(1.0), Value::Number(2.0)]);
+        let identity = value.heap_identity().expect("list has a heap node");
+        let weak = cycle_weak(&value).expect("a list has a weak cycle handle");
+
+        let items = value
+            .take_unique_list_items()
+            .expect("a unique list yields its storage");
+        assert_eq!(items.len(), 2);
+        assert!(
+            weak.upgrade().is_none(),
+            "a weak handle must not upgrade onto the detached empty shell"
+        );
+        std::thread::scope(|scope| {
+            let weak = &weak;
+            let upgraded = scope
+                .spawn(move || weak.upgrade().is_some())
+                .join()
+                .expect("the weak-upgrade probe thread should finish");
+            assert!(
+                !upgraded,
+                "another thread must not upgrade a weak handle onto the detached shell"
+            );
+        });
+        value
+            .put_unique_list_items(items)
+            .expect("restoring the detached shell succeeds");
+        assert_eq!(value.heap_identity(), Some(identity));
+        assert!(
+            weak.upgrade().is_some(),
+            "weak upgrades must work again once the shell is restored"
+        );
+
+        let mapped = value
+            .into_mapped(|item| {
+                assert!(
+                    weak.upgrade().is_none(),
+                    "the transform closure runs while the shell is detached"
+                );
+                Ok(item)
+            })
+            .expect("unique map succeeds");
+        assert_eq!(
+            mapped.heap_identity(),
+            Some(identity),
+            "the detached shell must be restored instead of copied"
+        );
+        assert!(
+            weak.upgrade().is_some(),
+            "weak upgrades must work again after the consuming transform completes"
+        );
+
+        let err_value = Value::list(vec![Value::Number(3.0)]);
+        let err_weak = cycle_weak(&err_value).expect("a list has a weak cycle handle");
+        let failed = err_value.into_mapped(|_| {
+            Err(Error::Runtime(
+                "simulated transform failure".to_string(),
+                Span::unknown(),
+            ))
+        });
+        assert!(failed.is_err(), "the simulated transform must fail");
+        assert!(
+            err_weak.upgrade().is_none(),
+            "a failed transform must drop the detached shell cleanly"
         );
     }
 }

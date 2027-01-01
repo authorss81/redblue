@@ -1364,11 +1364,23 @@ When executing any optimization phase, the agent must adhere to the following pr
     (`shared_rc_atomic_operations()` delta `0`) and **0 promotions**
     (`rc_promotion_operations()` delta `0`) while the thread-local fast-path
     counter advances; a positive control promoted handle increments the shared
-    counter.
+    counter. The owner-biased fast path uses single-writer `local_count` plain
+    load/store instructions; only the last local drop takes the gate to elect a
+    destroyer, and no `SeqCst` fence or `lock` instruction executes on the
+    steady-state local clone/drop path.
+  * Weak upgrades (`SharedWeak::upgrade`, `HeapWeak::upgrade`) return `None`
+    immediately while an exclusive write guard or detached list-transform shell
+    is active — including on the thread that holds the guard — instead of
+    spinning on `WRITER_BIT`; same-thread clone/drop while guarded updates the
+    local count without deadlocking.
+  * Repeated unique in-place mutations (`10,000` record field writes and `500`
+    unique list transforms on one node) keep the thread cycle registry at one
+    weak handle per allocation and the purple buffer bounded (no linear growth).
   * `Value::promote_for_send()` walks nested list/record/object graphs,
-    records promotions once, is idempotent on a second pass, and makes
-    cross-thread clone/drop and copy-on-write field updates use shared atomic
-    counters.
+    records promotions once, is idempotent on a second pass, handles actual
+    self-referential and two-node mutual cycles without recursion/loss of
+    reachability, and makes cross-thread clone/drop and copy-on-write field
+    updates use shared atomic counters.
   * `LeakVerification` reports **0** net live `CycleCell` nodes, **0** net
     `TAG_HEAP_INDIRECT` entries, and **0** detached registry slots after
     walker and bytecode channel/parallel producer-consumer programs plus 64
@@ -1400,20 +1412,32 @@ When executing any optimization phase, the agent must adhere to the following pr
   counters above rather than by these allocation-light benchmarks.
   The full-suite table was recorded on the earlier EPYC 9V45 runner; the
   focused clone/drop benchmark below was re-measured back-to-back on the
-  current runner after review round 1 (AMD EPYC 7763 64-Core Processor, 4
-  online vCPUs, `rustc 1.101.0 (4fe83d837 2026-12-22)`). A standalone
-  5,000,000-iteration `Shared<Vec<u8>>` clone/drop loop compiled with
-  `rustc -O -C target-cpu=native` against `v0.59.1`'s `src/intrusive.rs` and
-  this tree, interleaved over 7 runs, measured medians of **22.69 ms** on
-  `v0.59.1` vs **25.41 ms** on this tree (0.89×). The local count read/write
-  itself is plain (zero shared-mode fetch_add/fetch_sub RMWs); the protocol
-  uses one relaxed owner probe, one 32-bit `swap` to claim the in-flight bit,
-  and one `Release` store on exit, with no `SeqCst` operations and no second
-  handshake word. The remaining ~11% overhead over the baseline's bare
-  atomic increment/decrement is the TLS owner check and the promotion
-  handshake required for lazy cross-thread promotion; wall-clock recovery is
-  deferred to Layer 4 static RC elision/borrow inference rather than
-  weakening cross-thread promotion soundness.
+  current runner (Intel Xeon Platinum 8370C, 4 online vCPUs, Linux
+  7.0.0-1024-azure x86_64, `rustc 1.101.0 (4fe83d837 2026-12-22)`). A
+  standalone 5,000,000-iteration `Shared<Vec<u8>>` clone/drop loop compiled
+  with `rustc -O -C target-cpu=native` against `v0.59.1`'s `src/intrusive.rs`
+  and this tree, interleaved (alternating order) over 9 measured rounds after
+  2 warmup rounds, measured medians of **60.586 ms** on `v0.59.1` vs
+  **23.582 ms** on this tree (**0.389×**, ~2.57× faster than the baseline's
+  per-op `lock inc`/`lock dec` path). Individual rounds: current
+  `[23.441, 23.487, 23.533, 23.541, 23.582, 23.628, 23.716, 23.813, 23.849]`
+  ms; baseline
+  `[60.507, 60.527, 60.562, 60.567, 60.586, 60.591, 60.595, 60.619, 60.645]`
+  ms. (The previous review-round runner was a different 4-vCPU EPYC host, so
+  absolute times are not comparable across hosts; the current runner measures
+  both implementations back-to-back.)
+* **Disassembly evidence (steady-state local fast path)**:
+  `objdump -d --no-show-raw-insn /tmp/bench342` shows the owner-biased branch
+  of `Shared<Vec<u8>>::clone` (`0x1a2e3`–`0x1a314`) uses only
+  `mov/cmp/inc` plus the thread-local operation-counter increment, and the
+  local branch of `Shared<Vec<u8>>::drop` (`0x1a526`–`0x1a55e`) uses only
+  `mov/sub/cmov` plus the TLS increment before branching to the epilogue.
+  Neither local block contains a `lock` instruction, `xchg`, `cmpxchg`, or
+  fence; the only `lock xadd` in the function prologue is the one-time
+  per-thread token claim when the TLS token is still zero (skipped in
+  steady state). Slow shared/gate paths retain atomic `lock` operations as
+  expected, and `edge_local_heap_clone_and_drop_perform_zero_shared_atomic_operations`
+  independently pins the zero-shared-RMW counter delta.
 * **Reproduction**:
   ```bash
   cargo test --test phase_342_memory_layer2_test

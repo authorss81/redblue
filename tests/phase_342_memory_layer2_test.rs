@@ -119,6 +119,22 @@ fn number_of(value: Option<Value>) -> f64 {
     }
 }
 
+/// Writes a field through the map a record already owns, the test-only escape
+/// hatch used to build a real cycle on a Value node and register it.
+fn force_insert_field(value: &Value, name: &str, item: Value) {
+    let fields = match value.kind() {
+        ValueKind::Record(fields) => fields,
+        other => panic!("expected a record, got {other:?}"),
+    };
+    let pointer = Shared::as_ptr(&fields) as *mut Fields;
+    // SAFETY: the test owns the only live handle and does not hold a borrow of
+    // the map across the insertion.
+    unsafe {
+        (*pointer).insert(name.to_string(), item);
+    }
+    value.register_cycle_candidate();
+}
+
 /// Runs `source` on the named engine, dropping the VM and returned value before
 /// returning so a leak-verifier window observes the whole run's cleanup.
 fn run_engine(source: &str, engine: &str) -> Result<(), Error> {
@@ -312,6 +328,119 @@ fn edge_send_boundary_promotes_entire_nested_graph_and_is_idempotent() {
         4.0
     );
     drop(outer);
+}
+
+#[test]
+fn edge_promote_for_send_handles_self_and_mutual_cycles_idempotently() {
+    let _guard = serial();
+
+    // One-node self cycle: the record's field holds a strong handle back to the
+    // same node. Promotion must not recurse forever or lose the edge.
+    let record = Value::record(Fields::from([
+        ("label".to_string(), Value::Text("self-cycle")),
+        ("value".to_string(), Value::Number(42.0)),
+    ]));
+    let identity = record.heap_identity().expect("record has a heap node");
+    let fields_watch = match record.kind() {
+        ValueKind::Record(fields) => Shared::downgrade(&fields),
+        other => panic!("expected a record, got {other:?}"),
+    };
+    force_insert_field(&record, "self", record.clone());
+
+    let promotions_before = rc_promotion_operations();
+    record.promote_for_send();
+    assert!(
+        rc_promotion_operations() > promotions_before,
+        "promoting a self cycle must promote its heap node and field storage"
+    );
+    let self_edge = record_field(&record, "self").expect("the self edge must survive promotion");
+    assert_eq!(
+        self_edge.heap_identity(),
+        Some(identity),
+        "promotion must keep the cycle pointing at the same node"
+    );
+    assert_eq!(number_of(record_field(&self_edge, "value")), 42.0);
+    assert_eq!(
+        text_value(
+            &record_field(&self_edge, "label").expect("label survives promotion through the cycle")
+        ),
+        "self-cycle"
+    );
+
+    let second_before = rc_promotion_operations();
+    record.promote_for_send();
+    assert_eq!(
+        rc_promotion_operations(),
+        second_before,
+        "promoting an already-promoted self cycle must be idempotent"
+    );
+    assert!(
+        fields_watch.upgrade().is_some(),
+        "the self cycle must stay live while its outside binding exists"
+    );
+    drop(self_edge);
+    drop(record);
+    collect_cycles();
+    assert!(
+        fields_watch.upgrade().is_none(),
+        "an unreachable promoted self cycle must be reclaimed by collection"
+    );
+
+    // Two-node mutual cycle: A -> B -> A.
+    let a = Value::record(Fields::from([(
+        "name".to_string(),
+        Value::Text("a".to_string()),
+    )]));
+    let b = Value::record(Fields::from([(
+        "name".to_string(),
+        Value::Text("b".to_string()),
+    )]));
+    let a_id = a.heap_identity().expect("a has a heap node");
+    let b_id = b.heap_identity().expect("b has a heap node");
+    let a_watch = match a.kind() {
+        ValueKind::Record(fields) => Shared::downgrade(&fields),
+        other => panic!("expected a record, got {other:?}"),
+    };
+    let b_watch = match b.kind() {
+        ValueKind::Record(fields) => Shared::downgrade(&fields),
+        other => panic!("expected a record, got {other:?}"),
+    };
+    force_insert_field(&a, "peer", b.clone());
+    force_insert_field(&b, "peer", a.clone());
+
+    let mutual_before = rc_promotion_operations();
+    a.promote_for_send();
+    assert!(
+        rc_promotion_operations() - mutual_before >= 2,
+        "mutual-cycle promotion must visit both nodes, promoted {}",
+        rc_promotion_operations() - mutual_before
+    );
+    let b_from_a = record_field(&a, "peer").expect("A -> B survives promotion");
+    let a_from_b = record_field(&b_from_a, "peer").expect("B -> A survives promotion");
+    assert_eq!(b_from_a.heap_identity(), Some(b_id));
+    assert_eq!(a_from_b.heap_identity(), Some(a_id));
+    assert_eq!(
+        text_value(&record_field(&b, "name").expect("B keeps its field")),
+        "b"
+    );
+
+    let mutual_second = rc_promotion_operations();
+    a.promote_for_send();
+    assert_eq!(
+        rc_promotion_operations(),
+        mutual_second,
+        "a second promotion pass over a mutual cycle must be a no-op"
+    );
+    assert!(a_watch.upgrade().is_some() && b_watch.upgrade().is_some());
+    drop(b_from_a);
+    drop(a_from_b);
+    drop(a);
+    drop(b);
+    collect_cycles();
+    assert!(
+        a_watch.upgrade().is_none() && b_watch.upgrade().is_none(),
+        "an unreachable promoted mutual cycle must be reclaimed by collection"
+    );
 }
 
 #[test]
