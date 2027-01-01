@@ -6539,8 +6539,31 @@ fn collect_cycles_locked() {
     COLLECTION_PASSES.with(|passes| passes.set(passes.get() + 1));
     let _late_handles = hold_late_handles();
 
+    // An explicit collection is a full sweep, so gather every buffered root and
+    // any parked change together with the registry into one snapshot. Draining
+    // the purple buffer one component at a time makes a chain of live records
+    // that registered each link quadratic: every root re-walks the suffix below
+    // it. One union snapshot expands each connected component once.
+    let mut seeds = take_all_purple_roots();
+    if let Some(parked) = lock_pending_sweep().take() {
+        seeds.extend(parked.nodes);
+    }
+    // A dropped candidate is still in its thread's registry, so the snapshot
+    // below covers every overflow raised before it. Consuming the flag first
+    // loses nothing and leaves an overflow raised while the sweep runs set, so
+    // the next collection repeats the sweep instead of silently dropping it.
+    let _ = PURPLE_OVERFLOWED.swap(false, Ordering::SeqCst);
+    full_registry_and_roots_sweep_locked(seeds);
+    // A write that ran while the sweep advanced (a concurrent host mutation or
+    // the test's interleaved hook) can have buffered fresh roots after the
+    // union snapshot was taken. Drain those through bounded steps so the
+    // end-of-run pass still leaves the buffer empty and reclaims any cycle
+    // those writes closed.
     let mut stalled_steps = 0usize;
     loop {
+        if purple_roots_buffered() == 0 && lock_pending_sweep().is_none() {
+            break;
+        }
         let report = purple_sweep_step_locked();
         #[cfg(test)]
         run_interleaved_mutation_between_steps();
@@ -6551,9 +6574,6 @@ fn collect_cycles_locked() {
         {
             stalled_steps += 1;
             if stalled_steps >= MAX_STALLED_DRAIN_STEPS {
-                // A carried sweep that never records a node visit cannot make
-                // progress; drop it and let the unconditional registry sweep
-                // below reclaim whatever it was holding.
                 let parked = lock_pending_sweep().take();
                 drop(parked);
                 break;
@@ -6565,15 +6585,21 @@ fn collect_cycles_locked() {
             break;
         }
     }
-    // A dropped candidate is still in its thread's registry, so the snapshot
-    // below covers every overflow raised before it. Consuming the flag first
-    // loses nothing and leaves an overflow raised while the sweep runs set, so
-    // the next collection repeats the sweep instead of silently dropping it.
-    let _ = PURPLE_OVERFLOWED.swap(false, Ordering::SeqCst);
-    full_registry_sweep_locked();
     // The buffer is drained and the registry swept, so any bounded step's
     // deferred work on any thread is finished.
     FULL_DRAIN_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Takes every buffered purple root whose node is still alive and empties the
+/// buffer. Dead roots need no sweep; their storage is already gone.
+fn take_all_purple_roots() -> Vec<HeapRc<CycleCell>> {
+    let mut buffer = lock_purple_buffer();
+    let drained = std::mem::take(&mut *buffer);
+    drained
+        .roots
+        .into_iter()
+        .filter_map(|(_, weak)| weak.upgrade())
+        .collect()
 }
 
 /// Takes one bounded step over the purple buffer.
@@ -6650,10 +6676,25 @@ fn collect_cycles_step_locked() -> PurpleSweepReport {
 /// Sweeps every registered cycle node, the backstop for a candidate set that
 /// could not see the whole graph.
 fn full_registry_sweep_locked() {
+    full_registry_and_roots_sweep_locked(Vec::new());
+}
+
+/// Sweeps every registered cycle node together with `seeds` in one snapshot.
+///
+/// Seeds may also name nodes that were never registered (a constructed member
+/// or a cycle created through the raw-map test escape hatch), so an explicit
+/// collection cannot rely on the registry alone.
+fn full_registry_and_roots_sweep_locked(seeds: Vec<HeapRc<CycleCell>>) {
     #[cfg(test)]
     FULL_REGISTRY_SWEEPS.with(|sweeps| sweeps.set(sweeps.get() + 1));
     let mut seen = HashSet::new();
     let mut nodes: Vec<HeapRc<CycleCell>> = Vec::new();
+    for node in seeds {
+        let address = HeapRc::as_ptr(&node) as *const () as usize;
+        if seen.insert(address) {
+            nodes.push(node);
+        }
+    }
     let registries = live_cycle_registries();
     for registry in registries {
         let snapshot: Vec<HeapWeak<CycleCell>> = {

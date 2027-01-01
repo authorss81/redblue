@@ -117,21 +117,7 @@ fn record_local_op() {
 
 #[inline]
 fn record_shared_op() {
-    let previous = SHARED_RMW_OPS.fetch_add(1, AtomicOrdering::Relaxed);
-    if std::env::var_os("RB_TRACE_SHARED").is_some() {
-        let name = std::thread::current().name().map(|n| n.to_string());
-        eprintln!(
-            "SHARED_OP {} thread={:?} token={}",
-            previous + 1,
-            name,
-            current_thread_token()
-        );
-        if name.as_deref()
-            == Some("edge_local_heap_clone_and_drop_perform_zero_shared_atomic_operations")
-        {
-            eprintln!("{}", std::backtrace::Backtrace::force_capture());
-        }
-    }
+    SHARED_RMW_OPS.fetch_add(1, AtomicOrdering::Relaxed);
 }
 
 /// The intrusive header stored immediately before every shared payload.

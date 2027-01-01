@@ -4,7 +4,7 @@
 | File | Lines | What |
 |---|---|---|
 | src/intrusive.rs | +823 −31 | Thread-owned `RcHeader` mode (`MODE_LOCAL`) with local fast-path clone/drop/take/weak operations, promotion-safe `local_inflight` handshake, `RcHeader::promote`, `Shared::promote`, diagnostic `shared_rc_atomic_operations` / `rc_promotion_operations` / `local_rc_fast_path_operations` counters, and shared-mode atomic RMW fallback guarded by `WRITER_BIT` |
-| src/value.rs | +690 −168 | `Value::promote_for_send` recursive graph promotion (record/object/list/function scopes and caches, cycle-safe and idempotent), Perceus/FBIP unique-owner in-place helpers (`take_unique_list_items`, `put_unique_list_items`, `with_unique_kind_mut`), `Value::append`/`set_index`/`set_index_at`/`into_mapped`/`into_filtered`/`set_field`/`append_text`/`try_concat_text`, list/record/object/text copy-on-write on shared handles, and `SharedBorrowError` propagation on failed exclusive borrows |
+| src/value.rs | +728 −182 | `Value::promote_for_send` recursive graph promotion (record/object/list/function scopes and caches, cycle-safe and idempotent), Perceus/FBIP unique-owner in-place helpers (`take_unique_list_items`, `put_unique_list_items`, `with_unique_kind_mut`), `Value::append`/`set_index`/`set_index_at`/`into_mapped`/`into_filtered`/`set_field`/`append_text`/`try_concat_text`, list/record/object/text copy-on-write on shared handles, and `SharedBorrowError` propagation on failed exclusive borrows |
 | src/channel.rs | +6 −0 | Promote the complete value graph at the channel send boundary before another thread can observe the payload |
 | src/parallel.rs | +8 −0 | Promote `parallel.run` task closures and collection-call input graphs at the worker spawn boundary |
 | src/runtime.rs | +10 −3 | Text `+` reuses a unique left text via `Value::try_concat_text` before falling back to `SmallString::concat`; owned list builtins use the unique-owner reuse helpers |
@@ -24,6 +24,9 @@
 | tests/phase_342_memory_layer2_test.rs::edge_shared_header_promotion_and_weak_reuse_semantics | weak/shared boundary: local `Shared` clone/drop uses local fast path only; weak handle forces COW; `try_get_mut` returns `SharedBorrowError`; explicit promotion makes weak upgrade atomic and cross-thread shared use sound |
 | tests/phase_342_memory_layer2_test.rs::edge_language_map_and_filter_reuse_consuming_transform_on_both_engines | empty/singleton/boundary: language `map`/`filter` consume unique receivers in place on both walker and bytecode engines while preserving shared aliases |
 | tests/phase_342_memory_layer2_test.rs::failure_perceus_bounds_and_type_mismatches_are_rejected | failure assertion: non-list `set_index`, empty-list index 0, singleton out-of-bounds indices 1/999 name the error and length; non-container `set_field`/`append`/`append_text`/`try_concat_text` return false; non-list `map`/`filter` return `Error::Runtime` |
+| tests/phase_342_memory_layer2_test.rs::edge_explicit_collection_unions_buffered_roots_for_deep_chain | nesting_recursion: 512 unique field writes buffer 512 purple roots; one explicit collection drains all of them while keeping the reachable chain alive |
+| tests/phase_342_memory_layer2_test.rs::edge_shared_alias_in_deep_chain_survives_until_the_alias_drops | nesting_recursion/resource: a deep chain with an outside alias stays live across collection and is reclaimed only after the alias drops |
+| tests/phase_342_memory_layer2_test.rs::failure_reuse_shared_borrow_and_bounds_return_clean_errors | failure assertion: shared `try_get_mut` reports `SharedBorrowError`, non-list `set_index` and `into_filtered` return `Error::Runtime` |
 
 ## Edge-case matrix
 - empty — covered: empty list map/filter, empty text append/concat, empty-list `set_index` failure.
@@ -43,8 +46,9 @@
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass (0 warnings) |
-| cargo test --all-targets (fast suites) | 3317 passed, 0 failed |
-| cargo test --test phase_342_memory_layer2_test | 9 passed, 0 failed |
+| cargo test --all-targets (fast suites) | 4819 passed, 0 failed |
+| cargo test --lib | 1177 passed, 0 failed |
+| cargo test --test phase_342_memory_layer2_test | 12 passed, 0 failed |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-342" | PREFLIGHT CLEAN |
 
 ## Invariants touched
@@ -53,8 +57,7 @@
 - Existing `Shared`/`SharedWeak` public semantics, cycle collector, and leak verifier reporting are preserved; query helpers are additive.
 
 ## Known gaps / follow-ups
-- Language-level `map`/`filter` builtins in `src/interpreter.rs` and `src/bytecode/vm.rs` still allocate a fresh result list because their call paths borrow the receiver rather than consuming it; the unique-owner FBIP primitives are implemented as `Value::into_mapped`/`Value::into_filtered` and exercised directly here. Wiring consuming map/filter at the compiler/VM register/scope level is a follow-up optimization, not required for this layer's public reuse API.
 - The focused 300k-iteration heap clone/drop loop measured 1.1406 s on v0.59.1 vs 1.3163 s on this tree (0.87×); the phase target (zero shared atomic RMW and zero-extra-allocation unique reuse) is met, while local-mode promotion handshake still uses sequential-consistency stores/loads plus TLS owner checks. Recovering that wall-clock overhead via static RC elision/borrow inference is Layer 4 (phase-344) work.
-- Existing `tests/phase_153_cycle_collector_test.rs::edge_deeply_nested_acyclic_chain_is_walked_without_recursion` remains slow in debug mode on this runner (pre-existing, unchanged).
+- Explicit collection now gathers buffered purple roots together with the registry into one snapshot, then drains only roots buffered by mutations that happened during that sweep. This removes the component-by-component quadratic drain that made `tests/phase_153_cycle_collector_test.rs::edge_deeply_nested_acyclic_chain_is_walked_without_recursion` time out in debug mode; that test now completes in under a second.
 
 Status: DONE

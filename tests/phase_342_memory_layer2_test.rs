@@ -20,7 +20,8 @@ use redblue::intrusive::{
     shared_rc_atomic_operations, Shared, TYPE_LIST,
 };
 use redblue::{
-    collect_cycles, run_isolated_in, Error, Fields, LeakVerification, Span, Value, ValueKind,
+    collect_cycles, purple_roots_buffered, run_isolated_in, Error, Fields, LeakVerification, Span,
+    Value, ValueKind,
 };
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -1038,4 +1039,107 @@ fn edge_language_map_and_filter_reuse_consuming_transform_on_both_engines() {
             );
         }
     }
+}
+
+#[test]
+fn edge_explicit_collection_unions_buffered_roots_for_deep_chain() {
+    let _guard = serial();
+    collect_cycles();
+
+    let depth = 512;
+    let mut root = Value::record(Fields::new());
+    let watch = match root.kind() {
+        ValueKind::Record(fields) => Shared::downgrade(&fields),
+        other => panic!("expected a record, got {other:?}"),
+    };
+    for step in 0..depth {
+        let mut parent = Value::record(Fields::new());
+        assert!(
+            parent.set_field("next", root),
+            "unique parent field write {step} must succeed"
+        );
+        root = parent;
+    }
+    assert_eq!(
+        purple_roots_buffered(),
+        depth,
+        "each unique field write must buffer its parent root"
+    );
+
+    collect_cycles();
+    assert_eq!(
+        purple_roots_buffered(),
+        0,
+        "union snapshot collection must drain every buffered root"
+    );
+    assert!(
+        watch.upgrade().is_some(),
+        "a chain reachable from a live binding must survive collection"
+    );
+
+    drop(root);
+    collect_cycles();
+    assert!(
+        watch.upgrade().is_none(),
+        "the released chain's storage must be reclaimed cleanly"
+    );
+}
+
+#[test]
+fn edge_shared_alias_in_deep_chain_survives_until_the_alias_drops() {
+    let _guard = serial();
+    collect_cycles();
+
+    let mut root = Value::record(Fields::new());
+    let watch = match root.kind() {
+        ValueKind::Record(fields) => Shared::downgrade(&fields),
+        other => panic!("expected a record, got {other:?}"),
+    };
+    let kept = root.clone();
+    for _ in 0..256 {
+        let mut parent = Value::record(Fields::new());
+        assert!(parent.set_field("next", root));
+        root = parent;
+    }
+
+    collect_cycles();
+    assert!(
+        watch.upgrade().is_some(),
+        "the live alias must keep the chain reachable through collection"
+    );
+    drop(root);
+    collect_cycles();
+    assert!(
+        watch.upgrade().is_some(),
+        "the chain must survive while the outside alias remains bound"
+    );
+    drop(kept);
+    collect_cycles();
+    assert_eq!(purple_roots_buffered(), 0);
+    assert!(
+        watch.upgrade().is_none(),
+        "dropping the last outside alias must let collection reclaim the chain"
+    );
+}
+
+#[test]
+fn failure_reuse_shared_borrow_and_bounds_return_clean_errors() {
+    let _guard = serial();
+
+    let shared = Shared::new_typed(vec![1_u32, 2], TYPE_LIST);
+    let mut alias = shared.clone();
+    assert!(
+        Shared::try_get_mut(&mut alias).is_err(),
+        "a shared handle must reject an exclusive borrow with SharedBorrowError"
+    );
+
+    let mut record = Value::record(Fields::new());
+    assert!(
+        record.set_index(0, Value::Number(1.0)).is_err(),
+        "set_index on a non-list must return Error::Runtime"
+    );
+    assert!(
+        Value::Number(1.0).into_filtered(|_| Ok(true)).is_err(),
+        "filter on a non-list must return Error::Runtime"
+    );
 }
