@@ -31,6 +31,20 @@
 | SPEC.md | +6 | Review round 1: documented refused weak targets, the exclusive-writer `upgrade`/`is_alive` window, and alive/dead truthiness for weak references. |
 | tests/doc_blocks_runs.txt, tests/doc_blocks_fragments.txt, tests/doc_blocks_known_fail.txt | +6-line key rebase | Rebased SPEC.md block line keys after the six added weak-documentation lines. |
 | tests/phase_343_memory_layer3_test.rs | +121 | Review round 1: added weak-of-weak and builtin-target refusal cases plus leaf-kinds/function weak lifecycle and weak display/truthiness/JSON-failure tests on both engines. |
+| src/bytecode/vm.rs | +10 −2 | Review round 2: refused constant-global field writes before either `SET_PROPERTY` mutation path by calling `refuse_constant_rebind` ahead of the `direct_target` branch, so `set c.field to v` on a constant refuses with the same error as the tree-walker independent of fast/slow path selection instead of silently mutating. |
+| src/bytecode/vm.rs | +44 | Review round 2: added `edge_set_property_balances_operand_stack`, a manual-step VM test pinning the existing operand-stack balance of `SET_PROPERTY` (the receiver pop was moved ahead of the mutation so the binding holds the only strong handle; the pre-change code popped it after the write, so this is a balance guard rather than a repair of a new leak). |
+| src/value.rs | +10 −9 | Review round 2: removed the `#[cfg(test)]` early-return from `Drop for ThreadPurpleState` so thread-exit purple handoff is identical in test and release builds. |
+| src/value.rs | +19 −65 | Review round 3: removed the `#[cfg(test)]` early-return from `buffer_purple_root` and the `IN_CYCLE_TEST`/`allow_cycle_test_buffering` latch entirely so production buffering is identical in unit-test and release builds; added `cycle_test_lock` guards to lib unit tests that exercise cycle-capable values and documented the whole-test lock requirement on `cycle_test_lock`. |
+| src/bytecode/vm.rs, src/interpreter.rs, src/channel.rs, src/fiber.rs, src/runtime.rs, src/repl/mod.rs, src/repl/debug_repl.rs, src/repl/render.rs, src/repl/weight.rs | +102 test guards | Review round 3: guarded every lib unit test that creates, mutates, releases, or collects cycle-capable values with `cycle_test_lock` for its whole body, so removing the `cfg(test)` purple-buffer branch cannot let parallel tests perturb shared cycle state or cause flaky exact-count assertions. |
+| src/value.rs | +12 −7 | Review round 2: moved the mutation-journal publication spin/sleep budget from per-slot to one budget for the whole `mutations_since` call, bounding the collector's wait to roughly 128 ms regardless of how many slots appear unpublished. |
+| src/intrusive.rs | +4 −3 | Review round 2: clarified that `HeapWeak::upgrade` delegates its bounded exclusive-writer retry to `RcHeader::try_upgrade_strong` (which loops against `WEAK_UPGRADE_RETRY_WINDOW`), matching SPEC.md and the rustdoc. |
+| SPEC.md | +1 | Review round 2: bound `record` in the weak-reference example (`set record to {a: 1}`) so the block is a runnable, compilable program rather than an unbound fragment; rebased the following SPEC.md block line keys. |
+| tests/doc_blocks_runs.txt, tests/doc_blocks_fragments.txt, tests/doc_blocks_known_fail.txt | +1 / −1 / rebase | Review round 2: moved `SPEC.md:2073` from the fragment bucket into the RUNS bucket and shifted later SPEC.md block keys by one line for the added binding. |
+| tests/phase_343_memory_layer3_test.rs | +45 | Review round 2: added `edge_set_property_preserves_weak_target_identity` (weak target identity survives `set r.f to v` on both engines) and `failure_set_property_on_constant_refuses_on_both_engines` (constant field write refusal parity, extended with a module-body constant declaration case). |
+| phases/phase-343/REPORT.md | updated | Review round 2 and round 3: recorded the fixes and new tests. |
+| src/bytecode/vm.rs, src/interpreter.rs | +26 −10 | Review round 3 findings: field writes to a constant are now refused on both engines whenever no live local scope shadows the name, including inside a module body (matching the tree-walker and bytecode paths instead of shadowing on one engine); the bytecode `SET_PROPERTY` direct local-target path now also declines during an active import so the copy-and-bind rollback path is kept. |
+| src/value.rs | +5 −2 | Review round 3 findings: documented that `cycle_test_lock` is a non-reentrant mutex and that child threads must not call it (or a guarded helper) while the parent guard is live. |
+| tests/phase_343_memory_layer3_test.rs | +42 −26 | Review round 3 findings: extended the constant-field-write refusal parity test with writes placed inside the `module M ... end` body (for both a module-declared and a program-level constant), and replaced the wall-clock-dependent zero-violations assertion in the parallel weak-upgrade test with a deterministic all-rounds-completed no-deadlock assertion, since SPEC.md allows a long-held writer to make `upgrade` answer `nothing` while `is_alive` is still yes. |
 
 ## Tests added
 | Test | Edge class covered |
@@ -57,6 +71,12 @@
 | tests/phase_343_memory_layer3_test.rs::failure_weak_builtins_reject_wrong_arity_and_type (extended) | Failure assertion: `weak(weak(target))` and `weak(to_text)` are clean runtime errors naming `weak` on both engines |
 | src/runtime.rs::tests::edge_json_refuses_a_weak_reference_while_live_and_after_the_target_drops | JSON refusal: live and dead weak host values both return an error naming the weak value |
 | src/value.rs::cycle_registry_tests::edge_mutation_journal_reader_gives_up_after_bounded_spin | Resource bound: a reserved-but-unpublished journal generation makes the reader return a truncated journal promptly instead of spinning indefinitely |
+| tests/phase_343_memory_layer3_test.rs::edge_set_property_preserves_weak_target_identity | Both engines: after `weak(r)` and `set r.f to 2`, `is_alive(w)` stays true, `upgrade(w) is r` keeps the same record node, and the field reads back as 2 |
+| src/bytecode/vm.rs::set_property_stack_tests::edge_set_property_balances_operand_stack | Operand stack balance: a 200-iteration loop of `set r.f to n` keeps the VM operand stack bounded (<= 8) and empty at the end |
+| tests/phase_343_memory_layer3_test.rs::failure_set_property_on_constant_refuses_on_both_engines | Failure assertion: `set c.x to 2` on a `constant c` record produces the matching `Cannot assign to constant 'c'` runtime error on both engines, including when the field write is placed inside a `module M ... end` body (constant declared by the module or by the program) |
+| tests/phase_343_memory_layer3_test.rs::edge_weak_target_stays_alive_attached_across_language_mutations | Both engines: weak targets stay alive and attached across in-place record field writes, aliased copy-on-write writes, `append`, `push` reassignment, and object field writes |
+| tests/phase_343_memory_layer3_test.rs::edge_weak_upgrade_retries_transient_writer_under_parallel_mutation | Concurrency/no-deadlock: a parallel owner repeatedly mutates a record while a reader drives `upgrade(w)` attempts; every round completes without deadlock on both engines without asserting a wall-clock-dependent count of transient `nothing` answers |
+| tests/phase_343_memory_layer3_test.rs::edge_weak_downgrade_predicate_debug_and_grouping_order | Weak predicate/Debug/grouping: host `downgrade` accepts records and rejects builtins, weak handles, and inline scalars; Debug matches Display for live/dead weaks; weak values group and count by target identity in first-appearance order on both engines |
 
 ## Edge-case matrix
 - empty — covered: empty list and empty text weak targets upgrade with length 0, no buffered purple roots remain after collection and a fresh thread sees zero; `weak()` with no argument fails cleanly.
@@ -70,14 +90,14 @@
 - duplicate_missing_keys — N/A: no record field lookup/storage changes; cyclic record construction exercises existing field insertion.
 - malformed_input — covered: malformed weak builtin arity/types and nested misuse fail cleanly on both engines; runtime error during `using` still runs cleanup.
 - resource_limit — covered: leak verifier asserts zero net nodes, indirect entries, and detached registry slots across cyclic graphs, `using`, channel/thread transfers, host handoff, and four-thread parallel cycle stress.
-- concurrency — covered: private purple buffer isolation across threads, cross-thread channel weak transfer, cross-thread cycle handoff, four-thread parallel cycle creation/collection, and non-blocking promotion while the collector holds the registry lock; lock-free publication and mutation rings conservatively detect races.
+- concurrency — covered: private purple buffer isolation across threads, cross-thread channel weak transfer, cross-thread cycle handoff, four-thread parallel cycle creation/collection, non-blocking promotion while the collector holds the registry lock, and a parallel weak-upgrade reader/owner loop that must complete every round without deadlock; lock-free publication and mutation rings conservatively detect races.
 - deterministic cleanup — covered: `using` LIFO order, early return, loop break, loop `skip`, caught nested error, and uncaught error paths all close exactly once on both engines.
 
 ## Gates
 | Gate | Result |
 |---|---|
-| cargo test --lib | 1199 passed, 0 failed, 0 ignored |
-| cargo test --test phase_343_memory_layer3_test | 15 passed, 0 failed, 0 ignored |
+| cargo test --lib | 1201 passed, 0 failed, 0 ignored |
+| cargo test --test phase_343_memory_layer3_test | 20 passed, 0 failed, 0 ignored |
 | cargo test --test doc_blocks_test | 30 passed, 0 failed, 0 ignored |
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass (0 warnings) |
@@ -86,15 +106,16 @@
 ## Invariants touched
 - `Value` remains 8-byte NaN-boxed `Value(u64, PhantomData<HeapRc<CycleCell>>)`; `ValueKind` gains a `Weak` variant, but existing variants, public API, grammar, and `.rbl`/`.rb` source extension are unchanged.
 - A `Weak` handle keeps only the allocation header alive and never keeps the target payload strongly owned; it is a leaf for cycle traversal, so weak edges break parent/child cycles by construction.
-- `upgrade(w)` only returns a strong value while the target is live and returns `nothing` once dead; `is_alive(w)` reports strong liveness without upgrading. While an internal exclusive write guard holds the target, `upgrade(w)` answers `nothing` even though `is_alive(w)` may still answer `yes`; the two agree again once the guard drops.
+- `upgrade(w)` only returns a strong value while the target is live and returns `nothing` once dead; `is_alive(w)` reports strong liveness without upgrading. A transient exclusive write guard is retried for the bounded 50 ms `WEAK_UPGRADE_RETRY_WINDOW`; if the guard is still held past that window, `upgrade(w)` answers `nothing` even though `is_alive(w)` may still answer `yes`, and the two agree again once the guard drops.
 - A weak reference is truthy while its target is alive and falsy once the last strong owner drops; JSON serialization refuses a weak reference as an unserializable value rather than emitting a liveness-dependent boolean or `null`.
 - Ordinary value mutation no longer acquires the global registry, purple-buffer, or mutation-log mutexes; collector/leak-snapshot boundaries serialize and drain published registries and thread-exit/deferred purple roots.
 - Existing cycle collector reclamation, leak verifier accounting, `using` cleanup semantics, and Send-boundary promotion remain intact.
 
 ## Known gaps / follow-ups
 - No language-level `defer` keyword exists and none was added; deterministic scope cleanup is provided by the existing `using` construct plus `close` method and was verified under the Layer 1 leak verifier.
-- The lock-free mutation ring waits up to a bounded 1,024 publication attempts (sleeping 1 ms every 8 attempts, about 128 ms worst case) for an in-flight writer to publish its slot instead of treating the reservation as truncation; only a genuine wrap/overwrite or a descheduled writer past that bound conservatively reports truncation and keeps the snapshot alive, so collection never depends on another thread's scheduling.
-- `HeapWeak::upgrade` intentionally returns `None` without spinning while an exclusive writer guard is held; that exclusive-writer window is documented in SPEC.md alongside `is_alive` so a program sees `nothing` from `upgrade` until the writer releases while `is_alive` may still answer `yes`.
+- The lock-free mutation ring waits with one bounded budget of 1,024 publication attempts for the whole `mutations_since` call (sleeping 1 ms every 8 attempts, about 128 ms worst case total) for in-flight writers to publish their slots instead of treating each reservation as truncation; only a genuine wrap/overwrite or a descheduled writer past that shared bound conservatively reports truncation and keeps the snapshot alive, so collection never depends on another thread's scheduling.
+- `HeapWeak::upgrade` retries a transient exclusive writer for a bounded window (`WEAK_UPGRADE_RETRY_WINDOW`, 50 ms) inside `RcHeader::try_upgrade_strong`, matching SPEC.md and the rustdoc; an exclusive writer held longer than that window makes `upgrade` answer `nothing` while `is_alive` may still answer `yes`, and the two agree again once the guard drops.
+- Purple-root buffering and thread-exit handoff execute the same production path in unit-test and release builds (`buffer_purple_root` has no `cfg(test)` branch). Lib unit tests that create, mutate, release, or collect cycle-capable values hold `cycle_test_lock` for their whole body so parallel tests cannot pollute each other's exact buffer counts; integration tests link the release library and exercise the same path.
 - Full `cargo test --all-targets` remains deferred to CI per AGENTS.md local execution discipline.
 
 Status: DONE

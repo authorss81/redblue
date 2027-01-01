@@ -625,6 +625,7 @@ mod tests {
 
     #[test]
     fn edge_value_bytes_accounts_for_module_scope_once_and_traverses_values() {
+        let _serial = crate::value::cycle_test_lock();
         let payload = 4096usize;
         let scope = module_scope([("module_value".to_string(), Value::Text("x".repeat(payload)))]);
         let with_scope = module_scoped_function("f", Some(std::sync::Arc::clone(&scope)));
@@ -651,6 +652,7 @@ mod tests {
 
     #[test]
     fn edge_value_bytes_terminates_on_cyclic_module_scope_without_omitting_payload() {
+        let _serial = crate::value::cycle_test_lock();
         let payload = 4096usize;
         let record = Value::record(crate::value::Fields::new());
         let scope = module_scope([
@@ -736,6 +738,7 @@ mod tests {
 
     #[test]
     fn val_bytes_covers_scalars_builtins_objects_and_functions() {
+        let _serial = crate::value::cycle_test_lock();
         assert_eq!(value_bytes(&Value::Number(42.0)), 0);
         assert_eq!(value_bytes(&Value::YesNo(true)), 0);
         assert_eq!(value_bytes(&Value::Builtin("say".to_string())), 3);
@@ -766,6 +769,7 @@ mod tests {
     /// only the name, parameters and captured scopes.
     #[test]
     fn val_bytes_covers_a_statements_function_body() {
+        let _serial = crate::value::cycle_test_lock();
         let empty = function_with_body(FunctionBody::Statements(std::sync::Arc::new(Vec::new())));
         let body = vec![
             crate::parser::Stmt {
@@ -799,6 +803,7 @@ mod tests {
     /// only the first name.
     #[test]
     fn val_bytes_covers_a_multiple_assignment_function_body() {
+        let _serial = crate::value::cycle_test_lock();
         let empty = function_with_body(FunctionBody::Statements(std::sync::Arc::new(Vec::new())));
         let body = vec![crate::parser::Stmt {
             span: crate::error::Span::new(1, 1),
@@ -825,6 +830,7 @@ mod tests {
     /// the block rather than stopping at the function's name.
     #[test]
     fn val_bytes_covers_a_compiled_block_function_body() {
+        let _serial = crate::value::cycle_test_lock();
         let chunk =
             crate::Chunk::compile("to add(a, b)\n    give back a + b\nend\nsay add(1, 2)\n")
                 .expect("the fixture compiles");

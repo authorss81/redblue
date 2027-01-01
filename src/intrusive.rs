@@ -1662,9 +1662,10 @@ impl<T> HeapWeak<T> {
     /// The live owning handle, or `None` once the last owner has dropped.
     ///
     /// A transient exclusive writer (same-thread or cross-thread) is retried
-    /// for a bounded window, so a short in-place mutation does not collapse
-    /// into a dead-target `None`. A detached list transform, destruction claim
-    /// or zero strong count returns `None` immediately.
+    /// for a bounded window by `RcHeader::try_upgrade_strong`, so a short
+    /// in-place mutation does not collapse into a dead-target `None`. A
+    /// detached list transform, destruction claim or zero strong count returns
+    /// `None` immediately.
     pub fn upgrade(&self) -> Option<HeapRc<T>> {
         let header = self.header.as_ptr();
         // SAFETY: the weak handle keeps the header alive.

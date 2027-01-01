@@ -863,6 +863,7 @@ mod tests {
 
     #[test]
     fn edge_mutating_a_marker_field_cannot_retarget_a_handle() {
+        let _serial = crate::value::cycle_test_lock();
         let program = FiberProgram::<()>::new();
         let handle = program.make_handle(7);
         let ValueKind::Record(fields) = handle.kind() else {

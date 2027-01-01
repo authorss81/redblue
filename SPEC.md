@@ -2071,6 +2071,7 @@ is answered unchanged, and any other kind of value is refused by name.
 #### Weak references
 
 ```redblue
+set record to {a: 1}
 set w to weak(record)
 say is_alive(w)        // yes while another strong owner exists
 set strong to upgrade(w)  // the record, or nothing once it has been freed

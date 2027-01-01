@@ -5918,6 +5918,7 @@ mod tests {
 
         #[test]
         fn edge_compare_reports_agreement_when_both_engines_place_a_failure_identically() {
+            let _serial = crate::value::cycle_test_lock();
             // Both engines carry the failing statement's exact source column,
             // so a failure inside a function is placed at the call's column by
             // both and `.compare` reports agreement on the whole answer,
@@ -6615,6 +6616,7 @@ mod tests {
     /// `set`, the name was written and then never listed.
     #[test]
     fn debug_locals_shows_a_constant_the_frame_declared() {
+        let _serial = crate::value::cycle_test_lock();
         let mut repl = Repl::new();
         feed(
             &mut repl,
@@ -6644,6 +6646,7 @@ mod tests {
     /// deep inside `inner`, which is the step the stack is read at.
     #[test]
     fn debug_stack_names_a_three_deep_call_chain() {
+        let _serial = crate::value::cycle_test_lock();
         let mut repl = Repl::new();
         feed(
             &mut repl,
@@ -6728,6 +6731,7 @@ mod tests {
     /// which is the whole point of reading them there.
     #[test]
     fn debug_locals_shows_the_stepped_frame_and_not_the_callers() {
+        let _serial = crate::value::cycle_test_lock();
         let mut repl = Repl::new();
         feed(
             &mut repl,
@@ -6955,6 +6959,7 @@ mod tests {
     /// watch holds changes with it — which is what a watch reports.
     #[test]
     fn debug_a_watch_can_call_a_module_the_program_declared() {
+        let _serial = crate::value::cycle_test_lock();
         let mut repl = Repl::new();
 
         let answers = repl.debug_session(&[
@@ -6998,6 +7003,7 @@ mod tests {
     /// language writes it.
     #[test]
     fn edge_a_watch_can_call_an_object_method_the_program_declared() {
+        let _serial = crate::value::cycle_test_lock();
         let mut repl = Repl::new();
 
         let answers = repl.debug_session(&[
@@ -7850,6 +7856,7 @@ mod tests {
     /// open file readers" that it has no handle left to close.
     #[test]
     fn edge_reset_releases_the_file_readers_the_session_held() {
+        let _serial = crate::value::cycle_test_lock();
         let dir = scratch_dir("reset-readers");
         let path = dir.join("data.txt");
         std::fs::write(&path, "one\ntwo\n").expect("fixture written");
@@ -7921,6 +7928,7 @@ mod tests {
     /// and print its size, leaving the session holding nothing the file declared.
     #[test]
     fn load_runs_the_file_so_its_declarations_become_the_sessions_own() {
+        let _serial = crate::value::cycle_test_lock();
         let path = scratch_file("load-runs", "to shout(word)\n    say word\nend\n");
         let mut repl = Repl::new();
 
@@ -8137,6 +8145,7 @@ mod tests {
     /// `10` — so each of them used to run half-written and report a parse error.
     #[test]
     fn edge_every_block_form_asks_for_its_continuation_line() {
+        let _serial = crate::value::cycle_test_lock();
         for opener in [
             "if 1 is greater than 0 then",
             "repeat 3 times",
@@ -8173,6 +8182,7 @@ mod tests {
     /// the name a user is most likely to be reaching for next.
     #[test]
     fn complete_offers_a_function_the_session_defined() {
+        let _serial = crate::value::cycle_test_lock();
         let mut repl = Repl::new();
 
         feed(&mut repl, &["to shout(word)", "    say word", "end"]);
@@ -8193,6 +8203,7 @@ mod tests {
     /// both halves.
     #[test]
     fn edge_an_imported_modules_internal_names_are_not_session_names() {
+        let _serial = crate::value::cycle_test_lock();
         let mut repl = Repl::new();
 
         feed(&mut repl, &["import MathUtils"]);
@@ -8401,6 +8412,7 @@ mod tests {
     /// calls it names nothing.
     #[test]
     fn a_function_defined_on_one_line_is_callable_from_the_next() {
+        let _serial = crate::value::cycle_test_lock();
         let mut repl = Repl::new();
 
         feed(
@@ -8430,6 +8442,7 @@ mod tests {
     /// listing from a missing one.
     #[test]
     fn funcs_lists_the_functions_the_session_declared() {
+        let _serial = crate::value::cycle_test_lock();
         let mut repl = Repl::new();
         assert_eq!(repl.function_lines(), None, "a session with no functions");
 
@@ -8504,6 +8517,7 @@ mod tests {
     /// line said the same thing about every value in the session.
     #[test]
     fn edge_inspect_reports_the_redblue_type_of_the_value() {
+        let _serial = crate::value::cycle_test_lock();
         let mut repl = Repl::new();
 
         feed(
@@ -8594,6 +8608,7 @@ mod tests {
     /// loop uses, not as one line of source.
     #[test]
     fn edge_a_restored_block_runs_as_the_block_it_was() {
+        let _serial = crate::value::cycle_test_lock();
         let path = scratch_path("block-session", "txt");
         let mut saved = Repl::new();
         feed(
@@ -8773,6 +8788,7 @@ mod tests {
     /// it.
     #[test]
     fn edge_every_example_is_a_program_the_session_runs() {
+        let _serial = crate::value::cycle_test_lock();
         let mut repl = Repl::new();
 
         for (caption, source) in super::EXAMPLES {
@@ -8833,6 +8849,7 @@ mod tests {
         /// the third of which nothing in the REPL said before.
         #[test]
         fn type_reports_the_value_its_kind_and_the_line_it_was_written_on() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = session_with_bindings();
 
             let lines = repl
@@ -8870,6 +8887,7 @@ mod tests {
         /// the session is left exactly as the question found it.
         #[test]
         fn edge_type_refuses_a_program_and_the_session_never_knows_it_happened() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = session_with_bindings();
             let last_result = repl.lookup("_").cloned();
 
@@ -9046,6 +9064,7 @@ mod tests {
         /// describing what `bump()` answers is not the same as running it.
         #[test]
         fn type_calls_a_session_function_without_running_it_against_the_session() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = session_with_bindings();
             feed(
                 &mut repl,
@@ -9099,6 +9118,7 @@ mod tests {
         /// message alone, so nothing here checks the message until afterwards.
         #[test]
         fn edge_type_refuses_a_question_whose_call_hides_behind_a_declared_function() {
+            let _serial = crate::value::cycle_test_lock();
             let dir = temp_dir("repl_type_callee");
             let path = dir.join("victim.rb");
             std::fs::write(&path, "original").expect("the test needs a file to protect");
@@ -9271,6 +9291,7 @@ mod tests {
         /// session that had been thrown away — for a name nothing held any more.
         #[test]
         fn edge_a_reset_forgets_the_lines_of_the_bindings_it_forgets() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = session_with_bindings();
             assert!(
                 repl.which_answer("counter")
@@ -9340,6 +9361,7 @@ mod tests {
         /// run, and the documented contract said it should be recorded.
         #[test]
         fn edge_which_names_a_module_the_session_declared_itself() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = Repl::new();
             feed(
                 &mut repl,
@@ -9394,6 +9416,7 @@ mod tests {
         /// that has nothing to do with the value.
         #[test]
         fn type_answers_about_an_expression_the_session_never_bound() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = session_with_bindings();
 
             let lines = repl
@@ -9416,6 +9439,7 @@ mod tests {
         /// still a session afterwards.
         #[test]
         fn edge_type_reports_the_sessions_own_errors_and_survives_them() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = session_with_bindings();
 
             for (expression, needle) in [
@@ -9474,6 +9498,7 @@ mod tests {
         /// a panic and not a value of some kind called "unknown".
         #[test]
         fn edge_type_of_an_unknown_name_is_a_clean_error() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = session_with_bindings();
 
             let error = repl
@@ -9560,6 +9585,7 @@ mod tests {
         /// as a member of a module the session never imported.
         #[test]
         fn which_tells_a_stdlib_member_from_a_modules_own_member() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = Repl::new();
             feed(&mut repl, &["import MathUtils"]);
 
@@ -9771,6 +9797,7 @@ mod tests {
         /// shape is read from the declaration rather than guessed.
         #[test]
         fn edge_sighelp_of_an_empty_name_and_of_a_session_function() {
+            let _serial = crate::value::cycle_test_lock();
             let repl = session_with_bindings();
 
             assert!(
@@ -10218,6 +10245,7 @@ mod tests {
         /// — the half of the rule the static gates cannot reach.
         #[test]
         fn edge_a_printing_command_does_not_change_the_session() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = Repl::new();
             feed(
                 &mut repl,
@@ -10451,6 +10479,7 @@ mod tests {
         /// it, or `M.circle_area(..)` is a module the second line cannot name.
         #[test]
         fn edge_an_import_alias_survives_a_second_bytecode_line() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = Repl::new();
             feed(&mut repl, &[".vm bytecode", "import MathUtils as M"]);
 
@@ -10469,6 +10498,7 @@ mod tests {
         /// from.
         #[test]
         fn edge_a_bytecode_import_joins_the_walker_context_on_a_switch() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = Repl::new();
             feed(
                 &mut repl,
@@ -10499,6 +10529,7 @@ mod tests {
         /// with no methods.
         #[test]
         fn edge_a_bytecode_object_joins_the_walker_context_on_a_switch() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = Repl::new();
             feed(
                 &mut repl,
@@ -10574,6 +10605,7 @@ mod tests {
 
         #[test]
         fn edge_engine_specific_failure_names_the_engine_and_exact_column() {
+            let _serial = crate::value::cycle_test_lock();
             // The two engines run the same failing program and each names
             // itself beside the same failure at the same exact source column.
             // The program is run once on each engine so the test cannot pass on
@@ -11862,6 +11894,7 @@ mod tests {
         /// counter proves the failure was not repeated.
         #[test]
         fn edge_a_failing_expression_reports_its_error_once_and_runs_once() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = Repl::new();
             feed(
                 &mut repl,
@@ -13159,6 +13192,7 @@ mod tests {
         /// followable rather than aspirational.
         #[test]
         fn every_tutorial_snippet_is_a_program_the_session_runs() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = Repl::new();
 
             for (index, step) in TUTORIAL.iter().enumerate() {
@@ -13299,6 +13333,7 @@ mod tests {
         /// body, its `end`) as well as on one that is several.
         #[test]
         fn edge_every_step_of_the_tour_can_be_walked_by_typing_it() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = Repl::new();
             feed(&mut repl, &[":tutorial"]);
 
@@ -14913,6 +14948,7 @@ mod tests {
 
         #[test]
         fn environment_has_session_import_and_builtin_sections() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = Repl::new();
             feed(&mut repl, &["set greeting to \"hi\"", "import MathUtils"]);
 
@@ -14956,6 +14992,7 @@ mod tests {
         /// name that happens to start with `alpha_`.
         #[test]
         fn edge_an_import_lists_only_its_own_members_across_prefix_overlap() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = Repl::new();
             feed(
                 &mut repl,
@@ -15203,6 +15240,7 @@ mod tests {
 
         #[test]
         fn edge_dir_on_an_object_shows_its_type_fields_and_methods() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = Repl::new();
             feed(
                 &mut repl,
@@ -15245,6 +15283,7 @@ mod tests {
 
         #[test]
         fn edge_dir_recognises_an_object_instance_bound_to_another_name() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = Repl::new();
             feed(
                 &mut repl,
@@ -15282,6 +15321,7 @@ mod tests {
 
         #[test]
         fn edge_dir_recognises_an_object_returned_by_an_expression() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = Repl::new();
             feed(
                 &mut repl,
@@ -15317,6 +15357,7 @@ mod tests {
 
         #[test]
         fn edge_types_shows_a_rebound_object_name_by_its_actual_shape() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = Repl::new();
             feed(
                 &mut repl,
@@ -15359,6 +15400,7 @@ mod tests {
 
         #[test]
         fn edge_fiber_handle_inspection_does_not_leak_the_marker_name() {
+            let _serial = crate::value::cycle_test_lock();
             let lines = &[
                 "set f to fiber.spawn(to () give back 1 end)",
                 "set marker to f.__fiber_handle",
@@ -16570,6 +16612,7 @@ mod tests {
 
         #[test]
         fn edge_last_value_is_readable_inside_a_function_body() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = Repl::new();
             repl.execute_code("2 + 3")
                 .expect("the value-producing line runs");
@@ -16629,6 +16672,7 @@ mod tests {
 
         #[test]
         fn edge_last_value_is_the_latest_success_across_function_calls() {
+            let _serial = crate::value::cycle_test_lock();
             let mut repl = Repl::new();
             repl.execute_code("to recall()\n    give back $_\nend")
                 .expect("the function definition runs");

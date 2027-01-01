@@ -5970,19 +5970,34 @@ impl BytecodeVm {
         let store_target = self.store_target(frame, object);
         // The receiver the `LOAD` before it pushed is consumed too:
         // `docs/BYTECODE.md:182` specifies `SET_PROPERTY` as popping "a value and
-        // an object". Drop it before mutating so the binding's own handle is the
-        // only strong one and `set_field` can keep the node a weak reference
-        // names; leaving it behind also leaked one operand-stack slot per field
-        // write for the life of the program.
+        // an object". Pop it before mutating so the binding's own handle is the
+        // only strong one while `set_field` runs, and the node a live weak
+        // reference names stays in place.
         self.pop()?;
+        // Refuse a write that would mutate a constant binding before either
+        // mutation path runs, so the decision does not depend on which path the
+        // target shape happens to take. A module body's plain `set` may shadow
+        // a constant, but a field write is a mutation of the constant's value,
+        // so it is refused unless a live local scope shadows the name.
+        let target_is_local = self
+            .locals
+            .iter()
+            .rev()
+            .any(|scope| scope.contains_key(object));
+        if !target_is_local && self.constants.contains(object) {
+            self.refuse_constant_rebind(object)?;
+        }
         let direct_target = match store_target {
             StoreTarget::Global => {
                 self.import_marks.is_empty() && self.globals.contains_key(object)
             }
-            StoreTarget::Local(index) => self
-                .locals
-                .get(index)
-                .is_some_and(|scope| scope.contains_key(object)),
+            StoreTarget::Local(index) => {
+                self.import_marks.is_empty()
+                    && self
+                        .locals
+                        .get(index)
+                        .is_some_and(|scope| scope.contains_key(object))
+            }
             StoreTarget::None => false,
         };
         if direct_target {
@@ -10493,6 +10508,7 @@ mod globals_only_loop_tests {
     /// is a local even though the frame writes through to the globals.
     #[test]
     fn a_globals_only_loop_closure_captures_the_turn() {
+        let _serial = crate::value::cycle_test_lock();
         let chunk = crate::bytecode::compile_source(
             "set first to nothing\nset second to nothing\nfor each i in [1, 2]\n    if i is 1 then\n        set first to to () give back i end\n    else\n        set second to to () give back i end\n    end\nend\nset out to [first(), second()]\n",
         )
@@ -10516,6 +10532,7 @@ mod globals_only_loop_tests {
     /// globals the module file writes through to.
     #[test]
     fn a_globals_only_body_local_set_stays_in_the_turn_scope() {
+        let _serial = crate::value::cycle_test_lock();
         let chunk = crate::bytecode::compile_source(
             "set fs to []\n\
              for each i in [1, 2]\n\
@@ -10800,6 +10817,7 @@ mod failing_handler_stack_tests {
     /// region as if they were its own.
     #[test]
     fn edge_a_failing_catch_body_leaves_no_operand_for_the_finally() {
+        let _serial = crate::value::cycle_test_lock();
         let chunk = crate::bytecode::compile_source(
             "to boom()\n    give back 1 / 0\nend\n\
              try\n    set bad to 1 + \"one\"\n\
@@ -10815,6 +10833,55 @@ mod failing_handler_stack_tests {
             vm.stack.is_empty(),
             "the failing catch body's operand must not survive into the finally: {:?}",
             vm.stack
+        );
+    }
+}
+
+#[cfg(test)]
+mod set_property_stack_tests {
+    use super::*;
+
+    #[test]
+    fn edge_set_property_balances_operand_stack() {
+        let _serial = crate::value::cycle_test_lock();
+        let chunk = Arc::new(
+            crate::bytecode::compile_source(
+                "set r to {f: 0}\n\
+                 set n to 0\n\
+                 while n is less than 200\n\
+                     set r.f to n\n\
+                     set n to n + 1\n\
+                 end\n\
+                 say r.f\n",
+            )
+            .expect("source should compile"),
+        );
+        let mut vm = BytecodeVm::new();
+        vm.set_echo(false);
+        let frame = vm.frame_for(&chunk, Vec::new());
+        vm.frames.push(frame);
+        let mut max_depth = 0usize;
+        while !vm.frames.is_empty() {
+            if vm.top_finished() {
+                vm.unwind_frame().expect("the frame should unwind");
+                continue;
+            }
+            vm.step().expect("the instruction should run");
+            max_depth = max_depth.max(vm.stack.len());
+        }
+        assert!(
+            max_depth <= 8,
+            "a loop of field writes must not grow the operand stack; peaked at {max_depth}"
+        );
+        assert!(
+            vm.stack.is_empty(),
+            "a balanced field write must leave no operand behind: {:?}",
+            vm.stack
+        );
+        assert_eq!(
+            vm.take_output(),
+            vec!["199".to_string()],
+            "the loop must have performed every field write"
         );
     }
 }
@@ -10949,6 +11016,7 @@ mod explicit_limits_tests {
 
     #[test]
     fn edge_a_fiber_handle_from_another_vm_is_refused() {
+        let _serial = crate::value::cycle_test_lock();
         let chunk = crate::bytecode::compile_source("to worker()\n    give back 1\nend\n")
             .expect("source should compile");
         let mut first = BytecodeVm::new();
@@ -10976,6 +11044,7 @@ mod explicit_limits_tests {
 
     #[test]
     fn edge_parallel_spawn_failure_is_clean_in_the_bytecode_engine() {
+        let _serial = crate::value::cycle_test_lock();
         let chunk = crate::bytecode::compile_source(
             "set first to to () give back 1 end\n\
              set sibling to to ()\n\
@@ -11013,6 +11082,7 @@ mod explicit_limits_tests {
 
     #[test]
     fn edge_parallel_child_panic_is_clean_in_the_bytecode_engine() {
+        let _serial = crate::value::cycle_test_lock();
         let chunk = crate::bytecode::compile_source(
             "set first to to () give back 1 end\n\
              set sibling to to ()\n\
@@ -11046,6 +11116,7 @@ mod explicit_limits_tests {
 
     #[test]
     fn edge_parallel_map_workers_charge_the_enclosing_step_budget_in_flight() {
+        let _serial = crate::value::cycle_test_lock();
         let chunk = crate::bytecode::compile_source(
             "set c to channel.create()\n\
              set work to to (x)\n\
@@ -11087,6 +11158,7 @@ mod explicit_limits_tests {
 
     #[test]
     fn edge_parallel_single_granted_worker_prints_multi_chunk_output_in_order_in_bytecode() {
+        let _serial = crate::value::cycle_test_lock();
         let source = r#"
 parallel for each x in [1, 2, 3]
     say to_text(x)
@@ -11116,6 +11188,7 @@ end
 
     #[test]
     fn edge_parallel_live_worker_cap_is_enforced_through_the_bytecode_engine() {
+        let _serial = crate::value::cycle_test_lock();
         let chunk = crate::bytecode::compile_source("parallel.run([to () give back 1 end])\n")
             .expect("source should compile");
         let cap = crate::parallel::MAX_LIVE_PARALLEL_WORKERS;
@@ -11145,6 +11218,7 @@ end
 
     #[test]
     fn edge_parallel_cancelled_merge_steps_match_sequential_and_parallel_paths_bytecode() {
+        let _serial = crate::value::cycle_test_lock();
         let source = r#"set started to channel.create()
 set waiting to channel.create()
 set waiter to to ()
@@ -11204,6 +11278,7 @@ end
 
     #[test]
     fn edge_module_runtime_scope_cache_does_not_retain_dead_raw_scope() {
+        let _serial = crate::value::cycle_test_lock();
         let mut vm = BytecodeVm::new();
         let mut scope = CapturedScope::new();
         let sibling = FunctionValue::new(
@@ -11254,6 +11329,7 @@ end
 
     #[test]
     fn edge_parallel_cancelled_reduce_stops_ordered_merge_bytecode() {
+        let _serial = crate::value::cycle_test_lock();
         let source = r#"set started to channel.create()
 set waiting to channel.create()
 set waiter to to ()

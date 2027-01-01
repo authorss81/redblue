@@ -844,6 +844,7 @@ mod tests {
     /// there, the import resolves; rooted anywhere else, it does not.
     #[test]
     fn the_watch_scratch_resolves_an_import_where_the_program_resolves_it() {
+        let _serial = crate::value::cycle_test_lock();
         let dir = directory_with_a_probe_module();
         let vm = Vm::new_in(&dir);
         let repl = DebugRepl::with_dir(

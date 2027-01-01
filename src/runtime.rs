@@ -8496,6 +8496,7 @@ mod tests {
     /// matched by identity, including when it is nested in a list.
     #[test]
     fn edge_lru_cache_keys_function_arguments_by_identity() {
+        let _serial = crate::value::cycle_test_lock();
         use crate::value::{CapturedScope, FunctionBody, FunctionValue};
 
         let function = |name: &str| {
@@ -8845,6 +8846,7 @@ mod tests {
     /// entered; the mix inside the cycle must still be found and named.
     #[test]
     fn edge_mixed_kind_scan_terminates_on_a_cyclic_record() {
+        let _serial = crate::value::cycle_test_lock();
         let date = Value::Date(Box::new(
             parse_iso8601("2024-01-15 12:30:00", "test", Span::new(1, 1))
                 .expect("a real date must parse"),
@@ -8878,6 +8880,7 @@ mod tests {
     /// first and terminate on the repeated pair before finding it.
     #[test]
     fn edge_mixed_kind_scan_terminates_on_cyclic_object_and_list() {
+        let _serial = crate::value::cycle_test_lock();
         let decimal = Value::Decimal(Box::new(
             crate::decimal::Decimal::parse("1.5").expect("a real decimal must parse"),
         ));
@@ -9087,6 +9090,7 @@ mod tests {
     /// one substructure on two branches is not a cycle and still hashes.
     #[test]
     fn edge_hashes_refuse_cycles_but_allow_shared_substructures() {
+        let _serial = crate::value::cycle_test_lock();
         let cycle = cyclic_record_holding(Value::Number(1.0));
         let message = group_value_hash(&cycle)
             .expect_err("a record that contains itself must be refused by the hash walk");
@@ -9147,6 +9151,7 @@ mod module_scope_hash_tests {
     /// different order.
     #[test]
     fn edge_module_scope_equality_and_hash_are_consistent() {
+        let _serial = crate::value::cycle_test_lock();
         let mut first = CapturedScope::new();
         first.insert("late".to_string(), Value::Number(7.0));
         first.insert("helper".to_string(), Value::Number(1.0));

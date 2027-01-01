@@ -1407,6 +1407,7 @@ mod tests {
 
     #[test]
     fn edge_forged_and_foreign_channel_handles_are_refused() {
+        let _serial = crate::value::cycle_test_lock();
         let first = ChannelProgram::new_owner();
         let second = ChannelProgram::new_owner();
         let handle = create(&first, &[number(2.0)]).expect("channel creates");
@@ -1473,6 +1474,7 @@ mod tests {
 
     #[test]
     fn edge_channel_capacity_bounds_are_enforced() {
+        let _serial = crate::value::cycle_test_lock();
         let program = ChannelProgram::new_owner();
         assert!(
             create(&program, &[]).is_ok(),
@@ -1520,6 +1522,7 @@ mod tests {
 
     #[test]
     fn edge_channel_program_caps_the_number_of_live_channels() {
+        let _serial = crate::value::cycle_test_lock();
         let program = ChannelProgram::new_owner();
         for _ in 0..MAX_CHANNELS {
             create(&program, &[]).expect("within the channel cap");
@@ -1752,6 +1755,7 @@ mod tests {
 
     #[test]
     fn edge_channel_byte_budget_accounts_for_closure_captured_scopes() {
+        let _serial = crate::value::cycle_test_lock();
         let mut scope = crate::value::CapturedScope::new();
         scope.insert(
             "captured_list".to_string(),
@@ -1811,6 +1815,7 @@ mod tests {
 
     #[test]
     fn edge_channel_byte_budget_accounts_for_module_scope_once_and_traverses_values() {
+        let _serial = crate::value::cycle_test_lock();
         let payload = 4096usize;
         let scope = module_scope([("module_value".to_string(), Value::Text("x".repeat(payload)))]);
         let with_scope = module_function("f", Some(Arc::clone(&scope)));
@@ -1847,6 +1852,7 @@ mod tests {
 
     #[test]
     fn edge_channel_byte_budget_terminates_on_cyclic_module_scope() {
+        let _serial = crate::value::cycle_test_lock();
         let payload = 4096usize;
         let record = Value::record(Fields::new());
         let scope = module_scope([
@@ -1868,6 +1874,7 @@ mod tests {
 
     #[test]
     fn edge_program_channel_byte_budget_is_aggregate_and_frees_on_receive() {
+        let _serial = crate::value::cycle_test_lock();
         let program = ChannelProgram::new_owner();
         let chunk = Value::Text("x".repeat(512 * 1024 - 64));
         let bytes = value_bytes(&chunk);
@@ -1923,6 +1930,7 @@ mod tests {
 
     #[test]
     fn edge_user_crafted_marker_name_record_displays_its_fields() {
+        let _serial = crate::value::cycle_test_lock();
         let mut fields = Fields::new();
         fields.insert(
             HANDLE_FIELD.to_string(),

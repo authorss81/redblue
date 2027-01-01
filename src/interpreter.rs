@@ -3978,10 +3978,15 @@ impl Vm {
                     .iter()
                     .rev()
                     .any(|scope| scope.contains_key(object));
-                let keep_rebind_path = !target_is_local
-                    && (self.module_depth > 0
-                        || !self.import_marks.is_empty()
-                        || self.constants.contains(object));
+                // A field write mutates the value a constant names, so it is
+                // refused even inside a module body where a plain `set` would
+                // shadow the constant instead. A live local of the same name
+                // shadows the constant and stays writable.
+                if !target_is_local && self.constants.contains(object) {
+                    self.refuse_constant_rebind(object)?;
+                }
+                let keep_rebind_path =
+                    !target_is_local && (self.module_depth > 0 || !self.import_marks.is_empty());
                 if !keep_rebind_path {
                     let changed = self
                         .get_var_mut(object)
@@ -7520,6 +7525,7 @@ mod tests {
     /// has ended.
     #[test]
     fn edge_a_fresh_vm_releases_the_readers_the_previous_program_leaked() {
+        let _serial = crate::value::cycle_test_lock();
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target/tmp/p177-vm-reset")
             .join(format!("vm-{}", std::process::id()));
@@ -7614,6 +7620,7 @@ mod tests {
     /// timed, even though they run inside the call-site statement.
     #[test]
     fn profile_keeps_a_user_function_body_at_its_call_site() {
+        let _serial = crate::value::cycle_test_lock();
         let source = "\
 to add_up(n)
     set total to 0
@@ -7652,6 +7659,7 @@ set answer to add_up(20000)
 
     #[test]
     fn edge_a_return_in_either_branch_leaves_the_trailing_return_unreached() {
+        let _serial = crate::value::cycle_test_lock();
         let source = "\
 to classify(n)
     if n > 0 then
@@ -7675,6 +7683,7 @@ classify({})
 
     #[test]
     fn edge_a_give_back_inside_two_loops_returns_the_outer_answer() {
+        let _serial = crate::value::cycle_test_lock();
         let value = crate::run_source_value(
             "to first_match(xs, target)\n\
              \x20   for each a in xs\n\
@@ -7697,6 +7706,7 @@ classify({})
 
     #[test]
     fn edge_a_give_back_with_a_failing_expression_is_reported_at_the_call() {
+        let _serial = crate::value::cycle_test_lock();
         let error = crate::run_source_value(
             "to f()\n\
              \x20   give back 1 / 0\n\
@@ -7712,6 +7722,7 @@ classify({})
 
     #[test]
     fn edge_a_return_from_a_nested_function_inside_a_finally_leaves_only_that_function() {
+        let _serial = crate::value::cycle_test_lock();
         let value = crate::run_source_value(
             "to outer()\n\
              \x20   try\n\
@@ -7732,6 +7743,7 @@ classify({})
 
     #[test]
     fn edge_a_valueless_return_from_a_repeat_loop_answers_nothing() {
+        let _serial = crate::value::cycle_test_lock();
         let value = crate::run_source_value(
             "to nothing_from_loop()\n\
              \x20   set i to 0\n\
@@ -7754,6 +7766,7 @@ classify({})
 
     #[test]
     fn edge_a_return_with_a_failing_expression_inside_a_loop_is_reported() {
+        let _serial = crate::value::cycle_test_lock();
         let error = crate::run_source_value(
             "to f()\n\
              \x20   repeat 1 times\n\
@@ -7918,6 +7931,7 @@ classify({})
 
     #[test]
     fn edge_explicit_limits_normalize_zero_call_depth_for_stack_and_vm() {
+        let _serial = crate::value::cycle_test_lock();
         let source = "to add(n)\n    if n is 0 then\n        give back 0\n    end\n    give back n + add(n - 1)\nend\nadd(3)\n";
         let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
         let program = crate::parser::parse(tokens).expect("source parses");
@@ -7947,6 +7961,7 @@ classify({})
 
     #[test]
     fn edge_a_fiber_handle_from_another_vm_is_refused() {
+        let _serial = crate::value::cycle_test_lock();
         let source = "set f to fiber.spawn(to () give back 1 end)\n";
         let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
         let program = crate::parser::parse(tokens).expect("source parses");
@@ -7969,6 +7984,7 @@ classify({})
 
     #[test]
     fn edge_parallel_spawn_failure_is_clean_in_the_tree_walking_engine() {
+        let _serial = crate::value::cycle_test_lock();
         let source = "set first to to () give back 1 end\n\
             set sibling to to ()\n\
                 say \"sibling ran\"\n\
@@ -8005,6 +8021,7 @@ classify({})
 
     #[test]
     fn edge_parallel_child_panic_is_clean_in_the_tree_walking_engine() {
+        let _serial = crate::value::cycle_test_lock();
         let source = "set first to to () give back 1 end\n\
             set sibling to to ()\n\
                 say \"sibling ran\"\n\
@@ -8037,6 +8054,7 @@ classify({})
 
     #[test]
     fn edge_parallel_map_workers_charge_the_enclosing_step_budget_in_flight() {
+        let _serial = crate::value::cycle_test_lock();
         let source = "set c to channel.create()\n\
             set work to to (x)\n\
                 channel.send(c, x)\n\
@@ -8077,6 +8095,7 @@ classify({})
 
     #[test]
     fn edge_parallel_single_granted_worker_prints_multi_chunk_output_in_order() {
+        let _serial = crate::value::cycle_test_lock();
         let source = r#"
 parallel for each x in [1, 2, 3]
     say to_text(x)
@@ -8106,6 +8125,7 @@ end
 
     #[test]
     fn edge_parallel_live_worker_cap_is_enforced_through_the_tree_walking_engine() {
+        let _serial = crate::value::cycle_test_lock();
         let source = "parallel.run([to () give back 1 end])\n";
         let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
         let program = crate::parser::parse(tokens).expect("source parses");
@@ -8135,6 +8155,7 @@ end
 
     #[test]
     fn edge_parallel_cancelled_merge_steps_match_sequential_and_parallel_paths() {
+        let _serial = crate::value::cycle_test_lock();
         let source = r#"set started to channel.create()
 set waiting to channel.create()
 set waiter to to ()
@@ -8193,6 +8214,7 @@ end
 
     #[test]
     fn edge_module_runtime_scope_cache_does_not_retain_dead_raw_scope() {
+        let _serial = crate::value::cycle_test_lock();
         let mut vm = Vm::new();
         let mut scope = CapturedScope::new();
         let sibling = FunctionValue::new(
@@ -8284,6 +8306,7 @@ end
 
     #[test]
     fn edge_parallel_cancelled_reduce_stops_ordered_merge() {
+        let _serial = crate::value::cycle_test_lock();
         let source = r#"set started to channel.create()
 set waiting to channel.create()
 set waiter to to ()

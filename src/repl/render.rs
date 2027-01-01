@@ -1265,6 +1265,7 @@ mod tests {
     /// about the very same value.
     #[test]
     fn edge_pretty_of_a_function_is_not_null() {
+        let _serial = crate::value::cycle_test_lock();
         let shown = pretty(&function("f")).expect("a function is showable");
 
         assert_eq!(
@@ -1279,6 +1280,7 @@ mod tests {
     /// `null` in it.
     #[test]
     fn edge_json_of_a_function_is_refused_and_not_null() {
+        let _serial = crate::value::cycle_test_lock();
         let refusal = json(&function("f")).expect_err("JSON cannot hold a function");
 
         assert!(
@@ -1323,6 +1325,7 @@ mod tests {
     /// what `say` would have printed, and `say` does not print `null`.
     #[test]
     fn edge_a_table_cell_holding_a_function_is_not_null() {
+        let _serial = crate::value::cycle_test_lock();
         let rows = Value::list(vec![record(vec![("f", function("f"))])]);
 
         let shown = table(&rows).expect("a record is a table");

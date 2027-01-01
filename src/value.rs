@@ -4748,56 +4748,37 @@ struct ThreadCycleRegistry {
     full: Option<Arc<RegistrySlot>>,
 }
 
-/// Serialises every test that can arm or consume the process-wide cycle
-/// candidate flag or run a collection.
+/// Serialises every lib unit test that can arm or consume the process-wide
+/// cycle candidate flag, buffer a purple root, or run a collection.
 ///
-/// The candidate flag is process-wide while collection passes and test
-/// assertions are per-thread, so two tests on different threads can otherwise
-/// consume each other's flag between arming and measuring. Tests in
-/// `interpreter` and the bytecode VM that exercise collection take this lock
-/// too; every holder clears the flag only while holding it.
+/// The candidate flag, cycle registry and purple-root handoff queue are
+/// process-wide, and `cargo test --lib` runs its tests in parallel in one
+/// process, so two tests on different threads can otherwise consume each
+/// other's flag, or one test's buffered roots can enter the shared handoff
+/// queue while another test asserts exact buffer counts. Every lib unit test
+/// that executes Redblue code or creates, mutates, or releases a cycle-capable
+/// value (a list, record, object, or function) must hold this lock for its
+/// whole body — not merely around its assertions — and work its child threads
+/// do runs while the parent still holds the guard. The lock is a non-reentrant
+/// `Mutex`, so child threads must not call `cycle_test_lock()` (or any guarded
+/// helper that takes it) while the parent guard is live, or they will block
+/// forever. Tests that only touch scalars or non-value subsystems need not take
+/// it.
 #[cfg(test)]
 pub(crate) static CYCLE_TEST_SERIAL: Mutex<()> = Mutex::new(());
 
-#[cfg(test)]
-thread_local! {
-    /// Whether this thread is one of the tests serialized by
-    /// [`cycle_test_lock`] and may therefore push incidental purple roots.
-    static IN_CYCLE_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Guard for [`cycle_test_lock`] that tracks whether the current thread is the
-/// serialized cycle test, so unrelated parallel tests cannot disturb its
-/// purple-buffer counts.
+/// Guard for [`cycle_test_lock`]; the lock is held until the guard drops.
 #[cfg(test)]
 pub(crate) struct CycleTestLock {
     _guard: MutexGuard<'static, ()>,
-    previous: bool,
-}
-
-#[cfg(test)]
-impl Drop for CycleTestLock {
-    fn drop(&mut self) {
-        IN_CYCLE_TEST.with(|flag| flag.set(self.previous));
-    }
-}
-
-/// Allows a child thread spawned by a cycle test to buffer roots as the test
-/// expects.
-#[cfg(test)]
-pub(crate) fn allow_cycle_test_buffering() {
-    IN_CYCLE_TEST.with(|flag| flag.set(true));
 }
 
 #[cfg(test)]
 pub(crate) fn cycle_test_lock() -> CycleTestLock {
-    let guard = CYCLE_TEST_SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let previous = IN_CYCLE_TEST.with(|flag| flag.replace(true));
     CycleTestLock {
-        _guard: guard,
-        previous,
+        _guard: CYCLE_TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
     }
 }
 
@@ -6015,19 +5996,21 @@ fn has_deferred_purple_work() -> bool {
 /// rather than trusting stale counts.
 const MUTATION_LOG_CAPACITY: usize = 4_096;
 
-/// Bounded attempts a journal reader performs while waiting for a reserved
-/// generation's slot to be published.
+/// Bounded attempts a journal reader performs in total while waiting for
+/// reserved generations' slots to be published.
 ///
-/// The wait must stay bounded: a writer descheduled between its `fetch_add`
-/// and its slot stores must not stall a collector sweep indefinitely, so after
-/// this many attempts the reader treats the journal as truncated and
-/// conserves its snapshot instead. A healthy concurrent writer publishes
-/// within a couple of stores and never approaches the limit.
+/// The budget belongs to the whole `mutations_since` call rather than each
+/// slot, so several unpublished generations cannot multiply the wait. The wait
+/// must stay bounded: a writer descheduled between its `fetch_add` and its
+/// slot stores must not stall a collector sweep indefinitely, so after this
+/// many attempts the reader treats the journal as truncated and conserves its
+/// snapshot instead. A healthy concurrent writer publishes within a couple of
+/// stores and never approaches the limit.
 const MUTATION_PUBLICATION_SPIN_LIMIT: usize = 1_024;
 
 /// Every Nth publication attempt sleeps instead of only yielding, so a
 /// descheduled writer costs the collector idle wait rather than a hot spin.
-/// At this stride the full limit waits roughly 128 ms before giving up.
+/// At this stride the full budget waits roughly 128 ms before giving up.
 const MUTATION_PUBLICATION_SLEEP_STRIDE: usize = 8;
 
 /// The current graph mutation generation.
@@ -6106,6 +6089,10 @@ fn mutations_since(epoch: u64) -> (bool, Vec<(u64, Option<usize>)>, u64) {
     let mut truncated = truncated_by_capacity;
     let mut entries = Vec::with_capacity((current - start + 1) as usize);
     let mut seq = current;
+    // The publication wait is shared by the whole call rather than granted
+    // afresh to each generation, so several unpublished slots cannot multiply
+    // the collector's bounded pause.
+    let mut publication_attempts = 0usize;
     loop {
         let index = (seq as usize) & (MUTATION_LOG_CAPACITY - 1);
         // A writer reserves its sequence with `fetch_add` before publishing
@@ -6116,7 +6103,6 @@ fn mutations_since(epoch: u64) -> (bool, Vec<(u64, Option<usize>)>, u64) {
         // sweep whenever any other thread writes concurrently. Wait for the
         // writer to publish, unless the ring has genuinely wrapped past this
         // generation in the meantime.
-        let mut yields = 0usize;
         let before = loop {
             let seen = MUTATION_RING_SEQ[index].load(Ordering::Acquire);
             if seen == seq
@@ -6124,14 +6110,14 @@ fn mutations_since(epoch: u64) -> (bool, Vec<(u64, Option<usize>)>, u64) {
             {
                 break seen;
             }
-            if yields >= MUTATION_PUBLICATION_SPIN_LIMIT {
+            if publication_attempts >= MUTATION_PUBLICATION_SPIN_LIMIT {
                 // The writer was descheduled after reserving this generation.
                 // Treat the unpublished slot as truncation rather than waiting
                 // on another thread's scheduling any longer.
                 break seen;
             }
-            yields += 1;
-            if yields.is_multiple_of(MUTATION_PUBLICATION_SLEEP_STRIDE) {
+            publication_attempts += 1;
+            if publication_attempts.is_multiple_of(MUTATION_PUBLICATION_SLEEP_STRIDE) {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             } else {
                 std::thread::yield_now();
@@ -6200,15 +6186,6 @@ impl Drop for ThreadPurpleState {
     fn drop(&mut self) {
         if self.buffer.roots.is_empty() {
             return;
-        }
-        #[cfg(test)]
-        {
-            // Parallel tests outside the serialized cycle suite must not
-            // pollute exact buffer counts owned by a running cycle test.
-            let allowed = IN_CYCLE_TEST.try_with(|flag| flag.get()).unwrap_or(false);
-            if !allowed && CYCLE_TEST_SERIAL.try_lock().is_err() {
-                return;
-            }
         }
         let drained = std::mem::take(&mut self.buffer);
         flush_buffer_to_shared(drained);
@@ -6293,20 +6270,6 @@ fn adopt_shared_purple_roots() {
 /// is popped, so a later node that reuses the address is buffered again.
 fn buffer_purple_root(node: &HeapRc<CycleCell>) {
     let address = HeapRc::as_ptr(node) as *const () as usize;
-    #[cfg(test)]
-    let _parallel_test_guard = if IN_CYCLE_TEST.with(|flag| flag.get()) {
-        None
-    } else {
-        // Parallel tests that are not driving the cycle collector must not
-        // pollute the exact purple-buffer counts asserted by the serialized
-        // cycle tests. While one of those tests holds the serial lock, an
-        // unrelated thread's incidental root is skipped; otherwise its push
-        // is itself serialized so it cannot interleave with a cycle test.
-        match CYCLE_TEST_SERIAL.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(_) => return,
-        }
-    };
     note_graph_mutation_at(Some(address));
     let pushed = with_thread_purple(|buffer| {
         buffer.push(address, HeapRc::downgrade(node));
@@ -7962,6 +7925,7 @@ mod module_scope_tests {
 
     #[test]
     fn edge_module_scope_attaches_beyond_128_containers_without_stack_growth() {
+        let _serial = crate::value::cycle_test_lock();
         let scope = Arc::new(CapturedScope::new());
 
         for layers in [128, 129, 513, 4096] {
@@ -8331,7 +8295,6 @@ mod cycle_registry_tests {
         // path. A write registers its node and arms the pass, so the full
         // registry exists once the first write returns.
         let (after_scalars, after_construction, after_write) = std::thread::spawn(|| {
-            allow_cycle_test_buffering();
             let _number = Value::Number(1.0);
             let _text = Value::Text("scalar");
             let after_scalars = test_registry_created();
@@ -8368,7 +8331,6 @@ mod cycle_registry_tests {
         let registries = lock_cycle_registries();
         let (sender, receiver) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            allow_cycle_test_buffering();
             let mut record = Value::record(Fields::new());
             for turn in 0..16 {
                 assert!(record.set_field("turn", Value::Number(turn as f64)));
@@ -8866,7 +8828,6 @@ mod cycle_registry_tests {
         let _ = take_cycle_candidates();
 
         let releasing = std::thread::spawn(move || {
-            allow_cycle_test_buffering();
             note_released_value(function);
         });
         releasing
@@ -8898,7 +8859,6 @@ mod cycle_registry_tests {
         // survive the consumption, or this thread's own run end never collects.
         let held = function.clone();
         std::thread::spawn(move || {
-            allow_cycle_test_buffering();
             collect_then(());
             drop(held);
         })
@@ -8948,7 +8908,6 @@ mod cycle_registry_tests {
         assert!(has_thread_cycle_candidate());
 
         std::thread::spawn(|| {
-            allow_cycle_test_buffering();
             let _ = take_cycle_candidates();
         })
         .join()
@@ -9048,7 +9007,6 @@ mod cycle_registry_tests {
         let keep_alive = Value::record(Fields::new());
         let clone = keep_alive.clone();
         let kept = std::thread::spawn(move || {
-            allow_cycle_test_buffering();
             buffer_purple_root(&heap_arc(&clone));
             let _ = take_cycle_candidates();
             clone
@@ -9116,7 +9074,6 @@ mod cycle_registry_tests {
         // Another thread completes a full collection, reclaiming the deferred
         // roots and discharging this thread's obligation.
         std::thread::spawn(|| {
-            allow_cycle_test_buffering();
             collect_cycles();
         })
         .join()
@@ -10592,6 +10549,7 @@ mod representation_invariants_tests {
 
     #[test]
     fn edge_unique_mutation_unwind_releases_exclusive_write_lock() {
+        let _serial = crate::value::cycle_test_lock();
         let mut value = Value::list(vec![Value::Number(1.0)]);
         let identity = value.heap_identity().expect("list has a heap node");
         let panicked = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -10614,6 +10572,7 @@ mod representation_invariants_tests {
 
     #[test]
     fn edge_list_take_put_detaches_shell_until_restore() {
+        let _serial = crate::value::cycle_test_lock();
         let mut value = Value::list(vec![Value::Number(1.0), Value::Number(2.0)]);
         let identity = value.heap_identity().expect("list has a heap node");
         let weak = cycle_weak(&value).expect("a list has a weak cycle handle");
