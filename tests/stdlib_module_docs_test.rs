@@ -1330,6 +1330,41 @@ say "slept""#
             "2024-01-31 00:00:01\n".into(),
         ),
         (
+            "time_monotonic_ns",
+            "say is_number(time.monotonic_ns())".into(),
+            "yes\n".into(),
+        ),
+        (
+            "time_elapsed_ms",
+            "say time.elapsed_ms() >= 0".into(),
+            "yes\n".into(),
+        ),
+        (
+            "time_in_zone",
+            "say to_text(time.in_zone(0, \"UTC\"))".into(),
+            "1970-01-01 00:00:00\n".into(),
+        ),
+        (
+            "time_to_zone",
+            "say to_text(time.to_zone(0, \"UTC\"))".into(),
+            "1970-01-01 00:00:00\n".into(),
+        ),
+        (
+            "time_offset_seconds",
+            "say time.offset_seconds(0, \"America/New_York\")".into(),
+            "-18000\n".into(),
+        ),
+        (
+            "time_is_dst",
+            "say time.is_dst(0, \"America/New_York\")".into(),
+            "no\n".into(),
+        ),
+        (
+            "time_zones",
+            "say length(time.zones()) is greater than 20".into(),
+            "yes\n".into(),
+        ),
+        (
             "json_parse",
             r#"say json.parse("{}")"#.into(),
             "{}\n".into(),

@@ -47,6 +47,7 @@ mod stream;
 pub mod suggest;
 pub mod testing;
 pub mod tui;
+pub mod tz;
 pub mod upgrade;
 mod value;
 pub mod vfs;

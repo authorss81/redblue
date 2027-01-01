@@ -27,7 +27,10 @@ use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STAN
 use base64::engine::DecodePaddingMode;
 use base64::Engine as _;
 use chrono::format::{Item, StrftimeItems};
-use chrono::{Datelike, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike};
+use chrono::{
+    Datelike, FixedOffset, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone,
+    Timelike,
+};
 use indexmap::IndexMap;
 use sha2::{Digest, Sha256, Sha512};
 
@@ -1610,15 +1613,17 @@ pub(crate) fn current_instant() -> Result<SystemTime> {
 /// `timestamp as u64` is not usable for the conversion: it saturates, so
 /// a negative timestamp would have quietly formatted as the epoch rather than
 /// as 1969.
+#[cfg(test)]
 fn seconds_for_format(timestamp: f64, span: Span) -> Result<i64> {
     seconds_for_instant(timestamp, "time.format", span)
 }
 
 /// The whole seconds a builtin that names an instant should read.
 ///
-/// Shared by `time.format` and `time.from_unix`: both take a number counted
-/// from the epoch and both must agree on which instants exist. The builtin's
-/// name is a parameter so a refusal says which call the program wrote.
+/// Shared by `time.format`, `time.from_unix` and the timezone builtins: all
+/// take a number counted from the epoch and all must agree on which instants
+/// exist. The builtin's name is a parameter so a refusal says which call the
+/// program wrote.
 fn seconds_for_instant(timestamp: f64, builtin: &str, span: Span) -> Result<i64> {
     if !timestamp.is_finite() {
         return Err(Error::Runtime(
@@ -1646,6 +1651,61 @@ fn seconds_for_instant(timestamp: f64, builtin: &str, span: Span) -> Result<i64>
         ));
     }
     Ok(timestamp.floor() as i64)
+}
+
+/// The UTC instant a numeric timestamp names, keeping its sub-second part.
+///
+/// The floor names the whole second; the remainder is rounded to the nearest
+/// nanosecond (an `f64` cannot hold more precision than that at any date
+/// `chrono` accepts). A rounding carry past the end of the second is added to
+/// the whole second, so `-0.5` becomes `-1` seconds plus `500_000_000`
+/// nanoseconds — `1969-12-31T23:59:59.500Z` — and `time.unix` reads it back as
+/// `-0.5`. Both `time.format` and `time.from_unix` use this one conversion so
+/// they name the same instant for the same input.
+fn instant_for_timestamp(
+    timestamp: f64,
+    builtin: &str,
+    span: Span,
+) -> Result<chrono::DateTime<chrono::Utc>> {
+    let mut seconds = seconds_for_instant(timestamp, builtin, span)?;
+    let fraction = timestamp - timestamp.floor();
+    let mut nanos = (fraction * 1_000_000_000.0).round() as i64;
+    if nanos >= 1_000_000_000 {
+        seconds = seconds.saturating_add(1);
+        nanos -= 1_000_000_000;
+    }
+    const MAX_SECONDS: i64 = 253_402_300_800; // 10000-01-01T00:00:00Z
+    if seconds > MAX_SECONDS || (seconds == MAX_SECONDS && nanos > 0) {
+        return Err(Error::Runtime(
+            format!("{builtin} cannot represent {timestamp} seconds from 1970-01-01T00:00:00Z"),
+            span,
+        ));
+    }
+    chrono::DateTime::from_timestamp(seconds, nanos as u32).ok_or_else(|| {
+        Error::Runtime(
+            format!("{builtin} cannot represent {timestamp} seconds from 1970-01-01T00:00:00Z"),
+            span,
+        )
+    })
+}
+
+/// Monotonic nanoseconds since a fixed process-local origin.
+///
+/// The origin is never tied to the wall clock: adjusting the wall clock
+/// forward or backward cannot move this counter backwards. On native targets
+/// `Instant` is the source; in the playground the WASI host clock supplies the
+/// monotonic counter, which only ever advances through its explicit monotonic
+/// calls and never follows the host's wall clock.
+#[cfg(not(target_arch = "wasm32"))]
+fn monotonic_nanos() -> u64 {
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let origin = ORIGIN.get_or_init(std::time::Instant::now);
+    u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn monotonic_nanos() -> u64 {
+    crate::wasm::host_monotonic_ns()
 }
 
 /// A refusal from the one text-to-date parser, naming where it stopped.
@@ -1782,6 +1842,12 @@ fn date_expect(
 /// common year). Every refusal is a `Runtime` error naming `builtin` and the
 /// byte position where the expected text stopped matching.
 fn parse_iso8601(text: &str, builtin: &str, span: Span) -> Result<NaiveDateTime> {
+    parse_iso8601_parts(text, builtin, span).map(|(instant, _)| instant)
+}
+
+/// Parses an ISO-8601 timestamp and reports whether the text carried an
+/// explicit `Z` or `±HH:MM` offset alongside the UTC reading.
+fn parse_iso8601_parts(text: &str, builtin: &str, span: Span) -> Result<(NaiveDateTime, bool)> {
     let mut pos = 0;
     let year_start = pos;
     let year = date_year(text, &mut pos, builtin, span)?;
@@ -1832,7 +1898,7 @@ fn parse_iso8601(text: &str, builtin: &str, span: Span) -> Result<NaiveDateTime>
         }
     })?;
     if pos == text.len() {
-        return Ok(date.and_time(NaiveTime::MIN));
+        return Ok((date.and_time(NaiveTime::MIN), false));
     }
     if !matches!(text.as_bytes().get(pos), Some(b'T') | Some(b' ')) {
         return Err(date_parse_error(
@@ -1924,10 +1990,15 @@ fn parse_iso8601(text: &str, builtin: &str, span: Span) -> Result<NaiveDateTime>
         nanos = fraction * 10u32.pow(9 - digits as u32);
     }
     let mut offset_seconds: i64 = 0;
+    let mut explicit_offset = false;
     match text.as_bytes().get(pos) {
         None => {}
-        Some(b'Z') => pos += 1,
+        Some(b'Z') => {
+            explicit_offset = true;
+            pos += 1;
+        }
         Some(byte @ (b'+' | b'-')) => {
+            explicit_offset = true;
             let sign = if *byte == b'-' { -1 } else { 1 };
             pos += 1;
             let offset_hour_start = pos;
@@ -1986,7 +2057,7 @@ fn parse_iso8601(text: &str, builtin: &str, span: Span) -> Result<NaiveDateTime>
     let local = date.and_time(time);
     let offset = TimeDelta::try_seconds(offset_seconds)
         .ok_or_else(|| date_parse_error(text, hour_start, builtin, "a real offset", span))?;
-    local.checked_sub_signed(offset).ok_or_else(|| {
+    let instant = local.checked_sub_signed(offset).ok_or_else(|| {
         date_parse_error(
             text,
             hour_start,
@@ -1994,7 +2065,8 @@ fn parse_iso8601(text: &str, builtin: &str, span: Span) -> Result<NaiveDateTime>
             "a timestamp the calendar can represent after applying the offset",
             span,
         )
-    })
+    })?;
+    Ok((instant, explicit_offset))
 }
 
 /// Reads the fixed layout `time.unix` accepted before the shared ISO parser.
@@ -2054,12 +2126,16 @@ fn parse_with_layout(text: &str, format: &str, builtin: &str, span: Span) -> Res
 /// The instant is a UTC `DateTime`, not a naive one, so a layout that renders a
 /// zone (`%Z`, `%z`, `%+`) names UTC instead of rendering nothing. Date values
 /// are read as UTC before they reach here.
-fn formatted_date(
-    date: chrono::DateTime<chrono::Utc>,
+fn formatted_date<Tz>(
+    date: chrono::DateTime<Tz>,
     format: &str,
     builtin: &str,
     span: Span,
-) -> Result<Value> {
+) -> Result<Value>
+where
+    Tz: TimeZone,
+    Tz::Offset: std::fmt::Display,
+{
     if StrftimeItems::new(format).any(|item| matches!(item, Item::Error)) {
         return Err(Error::Runtime(
             format!("{builtin} does not understand the format {format:?}"),
@@ -2074,6 +2150,141 @@ fn formatted_date(
         )
     })?;
     Ok(Value::Text(rendered))
+}
+
+/// Reports an unknown timezone with the invalid name and the builtin that asked.
+fn unknown_zone_error(builtin: &str, zone: &str, span: Span) -> Error {
+    Error::Runtime(format!("{builtin}: unknown timezone '{zone}'"), span)
+}
+
+/// Converts one instant argument — a UTC date, a numeric timestamp or an ISO
+/// text — into the naive UTC reading used by every timezone lookup.
+fn zone_instant_argument(
+    value: Option<&Value>,
+    builtin: &str,
+    span: Span,
+    allow_zoned_text: bool,
+) -> Result<NaiveDateTime> {
+    match value.map(Value::kind) {
+        Some(ValueKind::Date(date)) => Ok(*date),
+        Some(ValueKind::Number(timestamp)) => {
+            Ok(instant_for_timestamp(timestamp, builtin, span)?.naive_utc())
+        }
+        Some(ValueKind::Text(text)) => {
+            let (instant, has_explicit_offset) = parse_iso8601_parts(&text, builtin, span)?;
+            if has_explicit_offset && !allow_zoned_text {
+                return Err(Error::Runtime(
+                    format!(
+                        "{builtin}: text {text:?} carries an explicit offset; use a bare \
+                         local wall-clock text or a date value"
+                    ),
+                    span,
+                ));
+            }
+            Ok(instant)
+        }
+        _ => Err(Error::Runtime(
+            format!("{builtin} requires a timezone name and an instant"),
+            span,
+        )),
+    }
+}
+
+/// Reads a timezone/instant pair in either order and checks the zone name.
+///
+/// Both `time.offset_seconds("America/New_York", 0)` and
+/// `time.offset_seconds(0, "America/New_York")` are accepted, matching the
+/// value-first ordering of `time.format` without forcing a reader who starts
+/// from the zone to reverse it by hand.
+fn zone_and_instant(
+    args: &[Value],
+    builtin: &str,
+    span: Span,
+    allow_zoned_text: bool,
+) -> Result<(String, NaiveDateTime)> {
+    if args.len() != 2 {
+        return Err(Error::Runtime(
+            format!("{builtin} requires a timezone name and an instant"),
+            span,
+        ));
+    }
+    // Decide which argument is the zone without parsing the other yet, so an
+    // unknown zone is always reported as the invalid zone name even when the
+    // instant beside it is also malformed.
+    let (zone_index, instant_index) = match (args[0].kind(), args[1].kind()) {
+        (ValueKind::Text(first), ValueKind::Text(second)) => {
+            if crate::tz::has_zone(&first) {
+                (0, 1)
+            } else if crate::tz::has_zone(&second) {
+                (1, 0)
+            } else if parse_iso8601(&first, builtin, span).is_ok()
+                && parse_iso8601(&second, builtin, span).is_err()
+            {
+                // The first text is already an instant, so the second one is
+                // the zone spelling that failed to resolve; report it rather
+                // than blaming the timestamp.
+                (1, 0)
+            } else {
+                (0, 1)
+            }
+        }
+        (ValueKind::Text(_), _) => (0, 1),
+        (_, ValueKind::Text(_)) => (1, 0),
+        _ => {
+            return Err(Error::Runtime(
+                format!("{builtin} requires a timezone name and an instant"),
+                span,
+            ))
+        }
+    };
+    let zone = match args[zone_index].kind() {
+        ValueKind::Text(zone) => zone.to_string(),
+        _ => {
+            return Err(Error::Runtime(
+                format!("{builtin} requires a timezone name and an instant"),
+                span,
+            ))
+        }
+    };
+    if !crate::tz::has_zone(&zone) {
+        return Err(unknown_zone_error(builtin, &zone, span));
+    }
+    let instant = zone_instant_argument(args.get(instant_index), builtin, span, allow_zoned_text)?;
+    Ok((zone, instant))
+}
+
+/// The local wall-clock reading and fixed offset of an instant in `zone`.
+fn localize_in_zone(
+    zone: &str,
+    utc: NaiveDateTime,
+    builtin: &str,
+    span: Span,
+) -> Result<(NaiveDateTime, FixedOffset)> {
+    if !crate::tz::has_zone(zone) {
+        return Err(unknown_zone_error(builtin, zone, span));
+    }
+    let offset = crate::tz::offset_seconds(zone, utc.and_utc().timestamp())
+        .ok_or_else(|| unknown_zone_error(builtin, zone, span))?;
+    let local = crate::tz::local_time(zone, utc)
+        .map_err(|error| Error::Runtime(format!("{builtin}: {error}"), span))?;
+    let fixed =
+        FixedOffset::east_opt(offset).ok_or_else(|| unknown_zone_error(builtin, zone, span))?;
+    Ok((local, fixed))
+}
+
+/// Formats a local reading at a known fixed offset with a caller-chosen layout.
+fn format_zoned_datetime(
+    local: NaiveDateTime,
+    offset: FixedOffset,
+    format: &str,
+    builtin: &str,
+    span: Span,
+) -> Result<Value> {
+    let datetime = offset
+        .from_local_datetime(&local)
+        .single()
+        .ok_or_else(|| Error::Runtime(format!("{builtin}: local time is out of range"), span))?;
+    formatted_date(datetime, format, builtin, span)
 }
 
 /// The epoch seconds `time.unix` reports for a date value.
@@ -6147,7 +6358,7 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
         }
         // Time module
         "time_now" => {
-            let now = since_epoch(now()?, span)?;
+            let now = since_epoch(current_instant()?, span)?;
             let secs = now.as_secs();
             let nanos = now.subsec_nanos();
             let record = crate::value::Fields::from([
@@ -6170,6 +6381,13 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
             Ok(Some(Value::Nothing()))
         }
         "time_format" => {
+            if args.len() > 3 {
+                return Err(Error::Runtime(
+                    "time.format requires a date or a number, optional text and optional timezone"
+                        .to_string(),
+                    span,
+                ));
+            }
             let format = match (args.get(1)).kind() {
                 Some(ValueKind::Text(fmt)) => fmt.to_string(),
                 None => "%Y-%m-%d %H:%M:%S".to_string(),
@@ -6180,27 +6398,33 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                     ))
                 }
             };
-            match (args.first()).kind() {
+            let zone = match args.get(2).kind() {
+                Some(ValueKind::Text(zone)) => Some(zone.to_string()),
+                None => None,
+                Some(_) => {
+                    return Err(Error::Runtime(
+                        "time.format timezone must be text".to_string(),
+                        span,
+                    ))
+                }
+            };
+            let utc = match (args.first()).kind() {
                 Some(ValueKind::Number(timestamp)) => {
-                    let secs = seconds_for_format(timestamp, span)?;
-                    let tm = chrono::DateTime::from_timestamp(secs, 0).ok_or_else(|| {
-                        Error::Runtime(
-                            format!(
-                                "time.format cannot represent {timestamp} seconds from \
-                                 1970-01-01T00:00:00Z"
-                            ),
-                            span,
-                        )
-                    })?;
-                    formatted_date(tm, &format, "time.format", span).map(Some)
+                    instant_for_timestamp(timestamp, "time.format", span)?.naive_utc()
                 }
-                Some(ValueKind::Date(date)) => {
-                    formatted_date(date.and_utc(), &format, "time.format", span).map(Some)
+                Some(ValueKind::Date(date)) => *date,
+                _ => {
+                    return Err(Error::Runtime(
+                        "time.format requires a date or a number and optional text".to_string(),
+                        span,
+                    ))
                 }
-                _ => Err(Error::Runtime(
-                    "time.format requires a date or a number and optional text".to_string(),
-                    span,
-                )),
+            };
+            if let Some(zone) = zone {
+                let (local, offset) = localize_in_zone(&zone, utc, "time.format", span)?;
+                format_zoned_datetime(local, offset, &format, "time.format", span).map(Some)
+            } else {
+                formatted_date(utc.and_utc(), &format, "time.format", span).map(Some)
             }
         }
         "time_unix" => {
@@ -6286,17 +6510,113 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                     span,
                 ));
             };
-            let seconds = seconds_for_instant(timestamp, "time.from_unix", span)?;
-            let instant = chrono::DateTime::from_timestamp(seconds, 0).ok_or_else(|| {
-                Error::Runtime(
-                    format!(
-                        "time.from_unix cannot represent {timestamp} seconds from \
-                         1970-01-01T00:00:00Z"
-                    ),
-                    span,
-                )
-            })?;
+            let instant = instant_for_timestamp(timestamp, "time.from_unix", span)?;
             Ok(Some(Value::Date(Box::new(instant.naive_utc()))))
+        }
+        "time_monotonic_ns" => {
+            if !args.is_empty() {
+                return Err(Error::Runtime(
+                    "time.monotonic_ns takes no arguments".to_string(),
+                    span,
+                ));
+            }
+            Ok(Some(Value::Number(monotonic_nanos() as f64)))
+        }
+        "time_elapsed_ms" => {
+            let now = monotonic_nanos();
+            let elapsed = match args.first().kind() {
+                None => now,
+                Some(ValueKind::Number(start)) => {
+                    if args.len() != 1 {
+                        return Err(Error::Runtime(
+                            "time.elapsed_ms takes no arguments or one monotonic nanosecond reading"
+                                .to_string(),
+                            span,
+                        ));
+                    }
+                    if !start.is_finite() || start < 0.0 {
+                        return Err(Error::Runtime(
+                            format!(
+                                "time.elapsed_ms requires a non-negative finite monotonic reading, got {start}"
+                            ),
+                            span,
+                        ));
+                    }
+                    // A reading ahead of this clock cannot happen in one
+                    // program, but a host clock or a value computed by hand
+                    // could supply one; report zero rather than a negative
+                    // elapsed span.
+                    let start = start as u64;
+                    now.saturating_sub(start)
+                }
+                Some(_) => {
+                    return Err(Error::Runtime(
+                        "time.elapsed_ms takes no arguments or one monotonic nanosecond reading"
+                            .to_string(),
+                        span,
+                    ))
+                }
+            };
+            Ok(Some(Value::Number(elapsed as f64 / 1_000_000.0)))
+        }
+        "time_zones" => {
+            if !args.is_empty() {
+                return Err(Error::Runtime(
+                    "time.zones takes no arguments".to_string(),
+                    span,
+                ));
+            }
+            Ok(Some(Value::list(
+                crate::tz::zone_names()
+                    .into_iter()
+                    .map(|name| Value::Text(name.to_string()))
+                    .collect(),
+            )))
+        }
+        "time_in_zone" => {
+            if args.len() != 2 && args.len() != 3 {
+                return Err(Error::Runtime(
+                    "time.in_zone requires an instant, a timezone name and an optional format"
+                        .to_string(),
+                    span,
+                ));
+            }
+            let (zone, utc) = zone_and_instant(&args[..2], "time.in_zone", span, true)?;
+            let (local, offset) = localize_in_zone(&zone, utc, "time.in_zone", span)?;
+            match args.get(2).kind() {
+                None => Ok(Some(Value::Date(Box::new(local)))),
+                Some(ValueKind::Text(format)) => {
+                    format_zoned_datetime(local, offset, &format, "time.in_zone", span).map(Some)
+                }
+                Some(_) => Err(Error::Runtime(
+                    "time.in_zone format must be text".to_string(),
+                    span,
+                )),
+            }
+        }
+        "time_to_zone" => {
+            if args.len() != 2 {
+                return Err(Error::Runtime(
+                    "time.to_zone requires a local date or number and a timezone name".to_string(),
+                    span,
+                ));
+            }
+            let (zone, local) = zone_and_instant(args, "time.to_zone", span, false)?;
+            let utc = crate::tz::utc_time(&zone, local)
+                .map_err(|error| Error::Runtime(format!("time.to_zone: {error}"), span))?;
+            Ok(Some(Value::Date(Box::new(utc))))
+        }
+        "time_offset_seconds" => {
+            let (zone, instant) = zone_and_instant(args, "time.offset_seconds", span, true)?;
+            let offset = crate::tz::offset_seconds(&zone, instant.and_utc().timestamp())
+                .ok_or_else(|| unknown_zone_error("time.offset_seconds", &zone, span))?;
+            Ok(Some(Value::Number(f64::from(offset))))
+        }
+        "time_is_dst" => {
+            let (zone, instant) = zone_and_instant(args, "time.is_dst", span, true)?;
+            let dst = crate::tz::is_dst(&zone, instant.and_utc().timestamp())
+                .ok_or_else(|| unknown_zone_error("time.is_dst", &zone, span))?;
+            Ok(Some(Value::YesNo(dst)))
         }
         "time_date" => Ok(Some(Value::Date(Box::new(date_from_arguments(
             args,

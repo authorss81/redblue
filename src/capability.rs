@@ -1137,6 +1137,8 @@ mod tests {
             "sys_exit",
             "time_now",
             "time_sleep",
+            "time_monotonic_ns",
+            "time_elapsed_ms",
             "input",
             // A reader's path was checked when `files.open_lines` opened it, so
             // reading the next line and closing the handle have no new path to
@@ -1269,6 +1271,11 @@ mod tests {
             "time_add_hours",
             "time_add_minutes",
             "time_add_seconds",
+            "time_in_zone",
+            "time_to_zone",
+            "time_offset_seconds",
+            "time_is_dst",
+            "time_zones",
             "json_parse",
             "json_stringify",
             "csv_parse",
