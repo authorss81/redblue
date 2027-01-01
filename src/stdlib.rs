@@ -1081,6 +1081,11 @@ fn builtins_full() -> HashMap<String, Value> {
     // Type conversion
     globals.insert("type_of".to_string(), Value::Builtin("type_of".to_string()));
 
+    // Weak references: non-owning handles that break parent/child cycles.
+    for name in ["weak", "upgrade", "is_alive"] {
+        globals.insert(name.to_string(), Value::Builtin(name.to_string()));
+    }
+
     // Bytes module: the binary file API. `files` writes text, so without this a
     // program cannot write a byte it cannot spell — which is most of a bytecode
     // file.
@@ -2966,6 +2971,9 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "to_number",
     "to_list",
     "type_of",
+    "weak",
+    "upgrade",
+    "is_alive",
     "decimal_from_text",
     "decimal_from_number",
     "decimal_to_text",
@@ -3378,6 +3386,15 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
         "to_list(list) -> the list; to_list(text) -> its whitespace-separated words",
     ),
     ("type_of", "type_of(any) -> the name of its kind"),
+    (
+        "weak",
+        "weak(value) -> weak, a non-owning reference to a heap-backed value",
+    ),
+    (
+        "upgrade",
+        "upgrade(weak) -> the referenced value while it is alive, or nothing",
+    ),
+    ("is_alive", "is_alive(weak) -> yes/no, whether the target still has an owner"),
     (
         "decimal_from_text",
         "decimal.from_text(text) -> decimal, exactly as written",
