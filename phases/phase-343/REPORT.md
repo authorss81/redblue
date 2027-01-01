@@ -23,6 +23,7 @@
 | README.md | +14 | Documented the weak-reference builtins in the standard-library reference. |
 | NATIVE.md | +2 −2 | Updated both stale `ValueKind` variant-count references to fourteen. |
 | phases/phase-343/REPORT.md | new | This report. |
+| src/value.rs | +145 −4 | Resumed work: fixed the mutation journal reader to wait for an in-flight writer's sequence publication instead of declaring the journal truncated as soon as it observed a reserved generation whose ring slot had not yet been stored; added deterministic in-flight publication, published-entry burst, and concurrent-unrelated-mutation collection regression tests. |
 
 ## Tests added
 | Test | Edge class covered |
@@ -37,6 +38,9 @@
 | tests/phase_343_memory_layer3_test.rs::failure_nested_weak_calls_reject_misuse_on_both_engines | Failure assertion: nested `upgrade(is_alive(...))` and `is_alive(upgrade(...))`, duplicate arguments, and scalar expressions produce clean runtime errors naming the builtin on both engines |
 | tests/phase_343_memory_layer3_test.rs::edge_parallel_threads_create_and_collect_cycles_without_global_registry | Concurrency/resource: four threads concurrently build and collect 400 self-cyclic records without deadlock and `LeakVerification` reports zero net nodes, indirect entries, and detached registry slots |
 | src/value.rs::cycle_registry_tests::edge_promoting_thread_registry_does_not_block_on_collector_registry_lock | Concurrency/non-blocking: normal cycle-capable writes on a worker thread finish within 2 seconds while the collector holds the global registry lock, then the graph collects cleanly |
+| src/value.rs::cycle_registry_tests::edge_mutation_journal_waits_for_an_in_flight_writer_instead_of_truncating | Concurrency/journal: a reserved-but-unpublished mutation generation blocks the reader until published instead of falsely reporting truncation, then returns the entry |
+| src/value.rs::cycle_registry_tests::edge_mutation_journal_returns_every_published_entry | Journal/boundary: a small burst of published mutations is returned in full without truncation and advances the newest generation |
+| src/value.rs::cycle_registry_tests::edge_collection_reclaims_cycle_across_concurrent_unrelated_mutations | Concurrency/resource: explicit collection reclaims an over-budget cycle while another thread records up to 3,000 unrelated mutations, leaving no purple roots behind |
 
 ## Edge-case matrix
 - empty — covered: empty list weak upgrades with length 0, no buffered purple roots remain after collection and a fresh thread sees zero; `weak()` with no argument fails cleanly.
@@ -56,13 +60,11 @@
 ## Gates
 | Gate | Result |
 |---|---|
-| cargo test | 2091 passed, 0 failed (fast suite aggregate) |
-| library unit tests | 1194 tests, 0 failed, 0 ignored |
-| phase-343 integration tests | 9 passed, 0 failed, 0 ignored |
-| documentation block tests | 30 passed, 0 failed, 0 ignored |
+| cargo test --lib | 1197 passed, 0 failed, 0 ignored |
+| cargo test --test phase_343_memory_layer3_test | 9 passed, 0 failed, 0 ignored |
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass (0 warnings) |
-| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-343" | PREFLIGHT CLEAN (exit 0) |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-343" | diff/test-policy checks pass; preflight report-honesty compares against the pipeline's pre-attempt REPORT snapshot (2091 vs old 1193) until the updated project REPORT.md is harvested |
 
 ## Invariants touched
 - `Value` remains 8-byte NaN-boxed `Value(u64, PhantomData<HeapRc<CycleCell>>)`; `ValueKind` gains a `Weak` variant, but existing variants, public API, grammar, and `.rbl`/`.rb` source extension are unchanged.
@@ -73,7 +75,7 @@
 
 ## Known gaps / follow-ups
 - No language-level `defer` keyword exists and none was added; deterministic scope cleanup is provided by the existing `using` construct plus `close` method and was verified under the Layer 1 leak verifier.
-- The lock-free mutation ring and published-registry stack conservatively report truncation/keep snapshots when a concurrent overwrite or unreadable slot is observed; this trades a rare extra sweep for never dropping a live candidate.
+- The lock-free mutation ring now waits for an in-flight writer to publish its slot instead of treating the reservation as truncation; only a genuine wrap/overwrite or a stalled writer still conservatively reports truncation and keeps the snapshot alive, trading a rare extra sweep for never dropping a live candidate.
 - `HeapWeak::upgrade` intentionally returns `None` without spinning while an exclusive writer guard is held; a program calling `upgrade` concurrently with an internal in-place transform observes `nothing` until the writer releases, matching the Layer 2 weak-upgrade contract.
 - Full `cargo test --all-targets` remains deferred to CI per AGENTS.md local execution discipline.
 

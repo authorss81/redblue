@@ -6003,9 +6003,10 @@ static GRAPH_MUTATION_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// component sweep still needs to observe a mutation that landed on another
 /// thread. Each mutation claims a unique generation with one atomic increment
 /// and publishes `(sequence, address)` into its ring slot; a reader validates
-/// the sequence before and after loading the address, and treats any missing,
-/// overwritten or not-yet-visible slot as a truncated journal (the sweep then
-/// conservatively keeps its snapshot alive rather than trusting stale counts).
+/// the sequence before and after loading the address, waits for an in-flight
+/// writer to publish the reserved slot, and treats any genuinely overwritten or
+/// missing entry as a truncated journal (the sweep then conservatively keeps
+/// its snapshot alive rather than trusting stale counts).
 static MUTATION_RING_SEQ: [AtomicU64; MUTATION_LOG_CAPACITY] =
     [const { AtomicU64::new(0) }; MUTATION_LOG_CAPACITY];
 static MUTATION_RING_ADDR: [AtomicU64; MUTATION_LOG_CAPACITY] =
@@ -6071,7 +6072,25 @@ fn mutations_since(epoch: u64) -> (bool, Vec<(u64, Option<usize>)>, u64) {
     let mut seq = current;
     loop {
         let index = (seq as usize) & (MUTATION_LOG_CAPACITY - 1);
-        let before = MUTATION_RING_SEQ[index].load(Ordering::Acquire);
+        // A writer reserves its sequence with `fetch_add` before publishing
+        // the slot. If this reader observes that reserved generation, the
+        // slot is briefly still `0` (or its previous generation) until the
+        // writer finishes its address and sequence stores. Treating that
+        // in-flight publication as a truncated journal would abort a live
+        // sweep whenever any other thread writes concurrently. Wait for the
+        // writer to publish, unless the ring has genuinely wrapped past this
+        // generation in the meantime.
+        let before = loop {
+            let seen = MUTATION_RING_SEQ[index].load(Ordering::Acquire);
+            if seen == seq
+                || graph_mutation_epoch() >= seq.wrapping_add(MUTATION_LOG_CAPACITY as u64)
+            {
+                break seen;
+            }
+            // The writer only has two atomic stores left and never waits on
+            // the collector, so yielding lets it publish without deadlock.
+            std::thread::yield_now();
+        };
         if before != seq {
             truncated = true;
         } else {
@@ -8096,6 +8115,128 @@ mod cycle_registry_tests {
         );
         drop(record);
         drop(list);
+    }
+
+    #[test]
+    fn edge_mutation_journal_waits_for_an_in_flight_writer_instead_of_truncating() {
+        let _serial = test_lock();
+        let base = graph_mutation_epoch();
+        let seq = GRAPH_MUTATION_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+        let index = (seq as usize) & (MUTATION_LOG_CAPACITY - 1);
+        let synthetic_address = 0x1234usize;
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            started_tx.send(()).expect("reader should announce start");
+            let result = mutations_since(base);
+            result_tx.send(result).expect("reader should report");
+        });
+        started_rx.recv().expect("reader should start");
+        // Give the reader time to observe the reserved-but-unpublished slot
+        // before the writer finishes publishing it.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            result_rx.try_recv().is_err(),
+            "a reader must wait for an in-flight writer instead of reporting a truncated journal"
+        );
+        MUTATION_RING_ADDR[index].store(
+            encode_mutation_address(Some(synthetic_address)),
+            Ordering::Relaxed,
+        );
+        MUTATION_RING_SEQ[index].store(seq, Ordering::Release);
+        let (truncated, entries, newest) = result_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("reader should finish once the writer publishes");
+        reader.join().expect("reader thread should not panic");
+        assert!(
+            !truncated,
+            "an in-flight slot publication is not journal truncation"
+        );
+        assert_eq!(newest, seq);
+        assert!(
+            entries.iter().any(
+                |(entry_seq, address)| *entry_seq == seq && *address == Some(synthetic_address)
+            ),
+            "the published in-flight entry must be returned to the sweep"
+        );
+    }
+
+    #[test]
+    fn edge_mutation_journal_returns_every_published_entry() {
+        let _serial = test_lock();
+        let base = graph_mutation_epoch();
+        let first = 0xabc0usize;
+        let second = 0xabc8usize;
+        note_graph_mutation_at(Some(first));
+        note_graph_mutation_at(Some(second));
+        let (truncated, entries, newest) = mutations_since(base);
+        assert!(
+            !truncated,
+            "a tiny burst of published mutations must not truncate the journal"
+        );
+        assert!(
+            newest >= base + 2,
+            "the newest generation must advance past the burst"
+        );
+        assert!(
+            entries.iter().any(|(_, address)| *address == Some(first)),
+            "the first published mutation must be returned"
+        );
+        assert!(
+            entries.iter().any(|(_, address)| *address == Some(second)),
+            "the second published mutation must be returned"
+        );
+    }
+
+    #[test]
+    fn edge_collection_reclaims_cycle_across_concurrent_unrelated_mutations() {
+        let _serial = test_lock();
+        let _collection = lock_cycle_collection();
+        let _ = take_cycle_candidates();
+        collect_cycles_locked();
+        assert_eq!(purple_roots_buffered(), 0);
+
+        let (cycle, watch) = raw_cycle_over_budget();
+        buffer_purple_root(&heap_arc(&cycle));
+        drop(cycle);
+
+        let go = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let go = std::sync::Arc::clone(&go);
+            let ready = std::sync::Arc::clone(&ready);
+            std::thread::spawn(move || {
+                ready.store(true, Ordering::SeqCst);
+                while !go.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                let mut writes = 0usize;
+                while writes < 3_000 {
+                    // Unrelated node addresses: they are not in the snapshot,
+                    // so they may not invalidate the sweep.
+                    note_graph_mutation_at(Some(0xfeed_0000 + (writes & 0xff)));
+                    writes += 1;
+                    std::thread::yield_now();
+                }
+                writes
+            })
+        };
+        while !ready.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        go.store(true, Ordering::SeqCst);
+        collect_cycles_locked();
+        let writes = writer.join().expect("the writer thread should not panic");
+        assert!(writes > 0, "the concurrent writer must have run");
+        assert!(
+            watch.upgrade().is_none(),
+            "explicit collection must reclaim the cycle despite concurrent unrelated mutations"
+        );
+        assert_eq!(
+            purple_roots_buffered(),
+            0,
+            "the concurrent mutations must not leave purple roots behind"
+        );
     }
 
     #[test]
