@@ -1408,51 +1408,54 @@ mod tests {
     #[test]
     fn edge_forged_and_foreign_channel_handles_are_refused() {
         let _serial = crate::value::cycle_test_lock();
-        let first = ChannelProgram::new_owner();
-        let second = ChannelProgram::new_owner();
-        let handle = create(&first, &[number(2.0)]).expect("channel creates");
-        assert!(first.handle_state(&handle).is_some());
-        assert!(
-            first.handle_state(&handle.clone()).is_some(),
-            "a copied handle keeps the minted marker identity"
-        );
-        assert!(
-            second.handle_state(&handle).is_none(),
-            "a channel handle must not resolve in another program"
-        );
+        {
+            let first = ChannelProgram::new_owner();
+            let second = ChannelProgram::new_owner();
+            let handle = create(&first, &[number(2.0)]).expect("channel creates");
+            assert!(first.handle_state(&handle).is_some());
+            assert!(
+                first.handle_state(&handle.clone()).is_some(),
+                "a copied handle keeps the minted marker identity"
+            );
+            assert!(
+                second.handle_state(&handle).is_none(),
+                "a channel handle must not resolve in another program"
+            );
 
-        let mut numeric = Fields::new();
-        numeric.insert(HANDLE_FIELD.to_string(), Value::Number(0.0));
-        assert!(first.handle_state(&Value::record(numeric)).is_none());
+            let mut numeric = Fields::new();
+            numeric.insert(HANDLE_FIELD.to_string(), Value::Number(0.0));
+            assert!(first.handle_state(&Value::record(numeric)).is_none());
 
-        let real_marker_name = match handle.kind_ref() {
-            Some(ValueKind::Record(fields)) => {
-                match fields.get(HANDLE_FIELD).expect("marker").kind_ref() {
-                    Some(ValueKind::Object(marker)) => marker.name.clone(),
-                    _ => panic!("expected marker object"),
+            let real_marker_name = match handle.kind_ref() {
+                Some(ValueKind::Record(fields)) => {
+                    match fields.get(HANDLE_FIELD).expect("marker").kind_ref() {
+                        Some(ValueKind::Object(marker)) => marker.name.clone(),
+                        _ => panic!("expected marker object"),
+                    }
                 }
-            }
-            _ => panic!("expected handle record"),
-        };
-        let mut forged = Fields::new();
-        forged.insert(
-            HANDLE_FIELD.to_string(),
-            Value::object(real_marker_name.clone(), Fields::new()),
-        );
-        assert!(
-            first.handle_state(&Value::record(forged)).is_none(),
-            "a forged marker with a live minted-looking name must be refused"
-        );
+                _ => panic!("expected handle record"),
+            };
+            let mut forged = Fields::new();
+            forged.insert(
+                HANDLE_FIELD.to_string(),
+                Value::object(real_marker_name.clone(), Fields::new()),
+            );
+            assert!(
+                first.handle_state(&Value::record(forged)).is_none(),
+                "a forged marker with a live minted-looking name must be refused"
+            );
 
-        let mut unminted = Fields::new();
-        unminted.insert(
-            HANDLE_FIELD.to_string(),
-            Value::object(format!("{HANDLE_MARKER_PREFIX}{:016x}", 1), Fields::new()),
-        );
-        assert!(
-            first.handle_state(&Value::record(unminted)).is_none(),
-            "a marker this program never minted is not a channel handle"
-        );
+            let mut unminted = Fields::new();
+            unminted.insert(
+                HANDLE_FIELD.to_string(),
+                Value::object(format!("{HANDLE_MARKER_PREFIX}{:016x}", 1), Fields::new()),
+            );
+            assert!(
+                first.handle_state(&Value::record(unminted)).is_none(),
+                "a marker this program never minted is not a channel handle"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -1475,62 +1478,68 @@ mod tests {
     #[test]
     fn edge_channel_capacity_bounds_are_enforced() {
         let _serial = crate::value::cycle_test_lock();
-        let program = ChannelProgram::new_owner();
-        assert!(
-            create(&program, &[]).is_ok(),
-            "omitted capacity is unbounded"
-        );
-        assert!(
-            create(&program, &[number(1.0)]).is_ok(),
-            "capacity one is valid"
-        );
-        assert!(
-            create(&program, &[number(MAX_CHANNEL_CAPACITY as f64)]).is_ok(),
-            "the maximum capacity is valid"
-        );
-        for bad in [
-            0.0,
-            -1.0,
-            1.5,
-            f64::NAN,
-            f64::INFINITY,
-            (MAX_CHANNEL_CAPACITY + 1) as f64,
-        ] {
+        {
+            let program = ChannelProgram::new_owner();
+            assert!(
+                create(&program, &[]).is_ok(),
+                "omitted capacity is unbounded"
+            );
+            assert!(
+                create(&program, &[number(1.0)]).is_ok(),
+                "capacity one is valid"
+            );
+            assert!(
+                create(&program, &[number(MAX_CHANNEL_CAPACITY as f64)]).is_ok(),
+                "the maximum capacity is valid"
+            );
+            for bad in [
+                0.0,
+                -1.0,
+                1.5,
+                f64::NAN,
+                f64::INFINITY,
+                (MAX_CHANNEL_CAPACITY + 1) as f64,
+            ] {
+                assert!(
+                    matches!(
+                        create(&program, &[number(bad)]),
+                        Err(ChannelFailure::Runtime(_))
+                    ),
+                    "capacity {bad} must be refused"
+                );
+            }
             assert!(
                 matches!(
-                    create(&program, &[number(bad)]),
+                    create(&program, &[Value::Text("one")]),
                     Err(ChannelFailure::Runtime(_))
                 ),
-                "capacity {bad} must be refused"
+                "a non-numeric capacity must be refused"
+            );
+            assert!(
+                matches!(
+                    create(&program, &[number(1.0), number(2.0)]),
+                    Err(ChannelFailure::Runtime(_))
+                ),
+                "too many arguments must be refused"
             );
         }
-        assert!(
-            matches!(
-                create(&program, &[Value::Text("one")]),
-                Err(ChannelFailure::Runtime(_))
-            ),
-            "a non-numeric capacity must be refused"
-        );
-        assert!(
-            matches!(
-                create(&program, &[number(1.0), number(2.0)]),
-                Err(ChannelFailure::Runtime(_))
-            ),
-            "too many arguments must be refused"
-        );
+        crate::value::collect_cycles();
     }
 
     #[test]
     fn edge_channel_program_caps_the_number_of_live_channels() {
         let _serial = crate::value::cycle_test_lock();
-        let program = ChannelProgram::new_owner();
-        for _ in 0..MAX_CHANNELS {
-            create(&program, &[]).expect("within the channel cap");
+        {
+            let program = ChannelProgram::new_owner();
+            for _ in 0..MAX_CHANNELS {
+                create(&program, &[]).expect("within the channel cap");
+            }
+            assert!(
+                matches!(create(&program, &[]), Err(ChannelFailure::Limit(_))),
+                "creating past the channel cap must fail with a resource limit"
+            );
         }
-        assert!(
-            matches!(create(&program, &[]), Err(ChannelFailure::Limit(_))),
-            "creating past the channel cap must fail with a resource limit"
-        );
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -1756,26 +1765,29 @@ mod tests {
     #[test]
     fn edge_channel_byte_budget_accounts_for_closure_captured_scopes() {
         let _serial = crate::value::cycle_test_lock();
-        let mut scope = crate::value::CapturedScope::new();
-        scope.insert(
-            "captured_list".to_string(),
-            Value::list(vec![Value::Text("x".repeat(MAX_CHANNEL_BUFFER_BYTES))]),
-        );
-        let closure = Value::Function(Box::new(crate::value::FunctionValue::new(
-            "captures_large_value".to_string(),
-            Vec::new(),
-            crate::value::FunctionBody::Statements(std::sync::Arc::new(Vec::new())),
-            std::sync::Arc::new(vec![scope]),
-        )));
-        assert!(
-            value_bytes(&closure) > MAX_CHANNEL_BUFFER_BYTES,
-            "closure byte accounting must traverse captured scopes"
-        );
-        let channel = ChannelState::new(None);
-        assert!(
-            matches!(channel.send(closure), Err(ChannelFailure::Limit(_))),
-            "sending a closure over a large captured value must fail with Limit"
-        );
+        {
+            let mut scope = crate::value::CapturedScope::new();
+            scope.insert(
+                "captured_list".to_string(),
+                Value::list(vec![Value::Text("x".repeat(MAX_CHANNEL_BUFFER_BYTES))]),
+            );
+            let closure = Value::Function(Box::new(crate::value::FunctionValue::new(
+                "captures_large_value".to_string(),
+                Vec::new(),
+                crate::value::FunctionBody::Statements(std::sync::Arc::new(Vec::new())),
+                std::sync::Arc::new(vec![scope]),
+            )));
+            assert!(
+                value_bytes(&closure) > MAX_CHANNEL_BUFFER_BYTES,
+                "closure byte accounting must traverse captured scopes"
+            );
+            let channel = ChannelState::new(None);
+            assert!(
+                matches!(channel.send(closure), Err(ChannelFailure::Limit(_))),
+                "sending a closure over a large captured value must fail with Limit"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     fn module_scope(
@@ -1816,100 +1828,111 @@ mod tests {
     #[test]
     fn edge_channel_byte_budget_accounts_for_module_scope_once_and_traverses_values() {
         let _serial = crate::value::cycle_test_lock();
-        let payload = 4096usize;
-        let scope = module_scope([("module_value".to_string(), Value::Text("x".repeat(payload)))]);
-        let with_scope = module_function("f", Some(Arc::clone(&scope)));
-        let bare = module_function("f", None);
-        let single_cost = value_bytes(&with_scope) - value_bytes(&bare);
-        assert!(
+        {
+            let payload = 4096usize;
+            let scope =
+                module_scope([("module_value".to_string(), Value::Text("x".repeat(payload)))]);
+            let with_scope = module_function("f", Some(Arc::clone(&scope)));
+            let bare = module_function("f", None);
+            let single_cost = value_bytes(&with_scope) - value_bytes(&bare);
+            assert!(
             single_cost >= payload,
             "channel byte accounting must traverse module scope values: {single_cost} < {payload}"
         );
-        let shared_pair = Value::list(vec![
-            module_function("f", Some(Arc::clone(&scope))),
-            module_function("f", Some(Arc::clone(&scope))),
-        ]);
-        let bare_pair = Value::list(vec![module_function("f", None), module_function("f", None)]);
-        assert_eq!(
-            value_bytes(&shared_pair) - value_bytes(&bare_pair),
-            single_cost,
-            "two functions sharing one module scope must count that scope once"
-        );
-        let channel = ChannelState::new(None);
-        channel
-            .send(module_function("f", Some(scope)))
-            .expect("a module function within budget is sendable");
-        let huge_scope = module_scope([(
-            "payload".to_string(),
-            Value::Text("x".repeat(MAX_CHANNEL_BUFFER_BYTES)),
-        )]);
-        let huge = module_function("f", Some(huge_scope));
-        assert!(
-            matches!(channel.send(huge), Err(ChannelFailure::Limit(_))),
-            "sending a module function over the byte budget must fail with Limit"
-        );
+            let shared_pair = Value::list(vec![
+                module_function("f", Some(Arc::clone(&scope))),
+                module_function("f", Some(Arc::clone(&scope))),
+            ]);
+            let bare_pair =
+                Value::list(vec![module_function("f", None), module_function("f", None)]);
+            assert_eq!(
+                value_bytes(&shared_pair) - value_bytes(&bare_pair),
+                single_cost,
+                "two functions sharing one module scope must count that scope once"
+            );
+            let channel = ChannelState::new(None);
+            channel
+                .send(module_function("f", Some(scope)))
+                .expect("a module function within budget is sendable");
+            let huge_scope = module_scope([(
+                "payload".to_string(),
+                Value::Text("x".repeat(MAX_CHANNEL_BUFFER_BYTES)),
+            )]);
+            let huge = module_function("f", Some(huge_scope));
+            assert!(
+                matches!(channel.send(huge), Err(ChannelFailure::Limit(_))),
+                "sending a module function over the byte budget must fail with Limit"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]
     fn edge_channel_byte_budget_terminates_on_cyclic_module_scope() {
         let _serial = crate::value::cycle_test_lock();
-        let payload = 4096usize;
-        let record = Value::record(Fields::new());
-        let scope = module_scope([
-            ("record".to_string(), record.clone()),
-            ("payload".to_string(), Value::Text("x".repeat(payload))),
-        ]);
-        let function = module_function("f", Some(Arc::clone(&scope)));
-        insert_raw_field(&record, "loop", function.clone());
-        let bytes = value_bytes(&function);
-        assert!(
-            bytes >= payload,
-            "cyclic module scope must still count its payload: {bytes} < {payload}"
-        );
-        assert!(
-            bytes < payload * 2,
-            "cyclic module scope must be walked once, not repeated: {bytes}"
-        );
+        {
+            let payload = 4096usize;
+            let record = Value::record(Fields::new());
+            let scope = module_scope([
+                ("record".to_string(), record.clone()),
+                ("payload".to_string(), Value::Text("x".repeat(payload))),
+            ]);
+            let function = module_function("f", Some(Arc::clone(&scope)));
+            insert_raw_field(&record, "loop", function.clone());
+            let bytes = value_bytes(&function);
+            assert!(
+                bytes >= payload,
+                "cyclic module scope must still count its payload: {bytes} < {payload}"
+            );
+            assert!(
+                bytes < payload * 2,
+                "cyclic module scope must be walked once, not repeated: {bytes}"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]
     fn edge_program_channel_byte_budget_is_aggregate_and_frees_on_receive() {
         let _serial = crate::value::cycle_test_lock();
-        let program = ChannelProgram::new_owner();
-        let chunk = Value::Text("x".repeat(512 * 1024 - 64));
-        let bytes = value_bytes(&chunk);
-        let fits = MAX_PROGRAM_CHANNEL_BYTES / bytes;
-        assert!(fits >= 4, "test chunk must fit several times in the budget");
-        let first = create(&program, &[number(MAX_CHANNEL_CAPACITY as f64)]).expect("first");
-        let second = create(&program, &[number(MAX_CHANNEL_CAPACITY as f64)]).expect("second");
-        let half = fits / 2;
-        for _ in 0..half {
-            send(&program, &[first.clone(), chunk.clone()], true, None)
-                .expect("within the aggregate budget on the first channel");
-        }
-        for _ in 0..(fits - half) {
+        {
+            let program = ChannelProgram::new_owner();
+            let chunk = Value::Text("x".repeat(512 * 1024 - 64));
+            let bytes = value_bytes(&chunk);
+            let fits = MAX_PROGRAM_CHANNEL_BYTES / bytes;
+            assert!(fits >= 4, "test chunk must fit several times in the budget");
+            let first = create(&program, &[number(MAX_CHANNEL_CAPACITY as f64)]).expect("first");
+            let second = create(&program, &[number(MAX_CHANNEL_CAPACITY as f64)]).expect("second");
+            let half = fits / 2;
+            for _ in 0..half {
+                send(&program, &[first.clone(), chunk.clone()], true, None)
+                    .expect("within the aggregate budget on the first channel");
+            }
+            for _ in 0..(fits - half) {
+                send(&program, &[second.clone(), chunk.clone()], true, None)
+                    .expect("within the aggregate budget on the second channel");
+            }
+            assert_eq!(
+                program.debug_buffered_bytes(),
+                fits * bytes,
+                "the program must account every channel's buffered payload bytes"
+            );
+            assert!(
+                matches!(
+                    send(&program, &[second.clone(), chunk.clone()], true, None),
+                    Err(ChannelFailure::Limit(_))
+                ),
+                "a second channel must not bypass the program-wide byte budget"
+            );
+            assert!(
+                receive(&program, std::slice::from_ref(&first), true, None).is_ok(),
+                "receiving from either channel frees its payload bytes"
+            );
+            assert_eq!(program.debug_buffered_bytes(), (fits - 1) * bytes);
             send(&program, &[second.clone(), chunk.clone()], true, None)
-                .expect("within the aggregate budget on the second channel");
+                .expect("freed program bytes admit another payload on any channel");
         }
-        assert_eq!(
-            program.debug_buffered_bytes(),
-            fits * bytes,
-            "the program must account every channel's buffered payload bytes"
-        );
-        assert!(
-            matches!(
-                send(&program, &[second.clone(), chunk.clone()], true, None),
-                Err(ChannelFailure::Limit(_))
-            ),
-            "a second channel must not bypass the program-wide byte budget"
-        );
-        assert!(
-            receive(&program, std::slice::from_ref(&first), true, None).is_ok(),
-            "receiving from either channel frees its payload bytes"
-        );
-        assert_eq!(program.debug_buffered_bytes(), (fits - 1) * bytes);
-        send(&program, &[second.clone(), chunk.clone()], true, None)
-            .expect("freed program bytes admit another payload on any channel");
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -1931,30 +1954,33 @@ mod tests {
     #[test]
     fn edge_user_crafted_marker_name_record_displays_its_fields() {
         let _serial = crate::value::cycle_test_lock();
-        let mut fields = Fields::new();
-        fields.insert(
-            HANDLE_FIELD.to_string(),
-            Value::object(format!("{HANDLE_MARKER_PREFIX}{:016x}", 1), Fields::new()),
-        );
-        let forged = Value::record(fields);
-        assert_eq!(
-            forged.to_string(),
-            "{__channel_handle: <object>}",
-            "a user-built record spelling a marker name must keep its field on display"
-        );
-        let Some(ValueKind::Record(fields)) = forged.kind_ref() else {
-            panic!("expected record");
-        };
-        assert!(
-            !is_channel_handle_fields(fields),
-            "a marker name alone must not authenticate a handle for display"
-        );
-        let program = ChannelProgram::new_owner();
-        let handle = create(&program, &[]).expect("channel creates");
-        assert_eq!(
-            handle.to_string(),
-            "{}",
-            "a genuinely minted handle still displays opaquely"
-        );
+        {
+            let mut fields = Fields::new();
+            fields.insert(
+                HANDLE_FIELD.to_string(),
+                Value::object(format!("{HANDLE_MARKER_PREFIX}{:016x}", 1), Fields::new()),
+            );
+            let forged = Value::record(fields);
+            assert_eq!(
+                forged.to_string(),
+                "{__channel_handle: <object>}",
+                "a user-built record spelling a marker name must keep its field on display"
+            );
+            let Some(ValueKind::Record(fields)) = forged.kind_ref() else {
+                panic!("expected record");
+            };
+            assert!(
+                !is_channel_handle_fields(fields),
+                "a marker name alone must not authenticate a handle for display"
+            );
+            let program = ChannelProgram::new_owner();
+            let handle = create(&program, &[]).expect("channel creates");
+            assert_eq!(
+                handle.to_string(),
+                "{}",
+                "a genuinely minted handle still displays opaquely"
+            );
+        }
+        crate::value::collect_cycles();
     }
 }

@@ -19,7 +19,7 @@ In high-performance language runtimes (such as V8, LuaJIT, PyPy, and Julia), per
 | Phase | Optimization Name | Target Workload | Before (Baseline) | After (Optimized) | Speedup Multiplier | Delta (%) | Semantic Invariant Verified |
 | :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **073** | *Continuous Benchmark Harness* | Standard suite (`fib`, `primes`, `concat`, `lex`) | Baseline set | Baseline set | $1.00\times$ | *Baseline Established* | 2,708 tests green, zero regression |
-| **074** | *Chained Hash Interning Table* | Self-hosted compilation of `bootstrap/compiler.rb` | 147.34s | 70.07s | **$2.10\times$** | **+52.4% faster** | `cmp timed-old-out.rbc timed-new-out.rbc` $\rightarrow$ **identical** |
+| **074** | *Chained Hash Interning Table* | Self-hosted compilation of `bootstrap/compiler.rbl` | 147.34s | 70.07s | **$2.10\times$** | **+52.4% faster** | `cmp timed-old-out.rbc timed-new-out.rbc` $\rightarrow$ **identical** |
 | **149** | *Value Layout Compression* | `rb-bench` allocation-heavy suite (`fib`, `primes`, `concat`, `lex`) | 12.643 ms (sum of medians) | 11.715 ms (sum of medians) | **$1.08\times$ ratio of summed medians** (per-workload median $1.05\times$) | **+7.9% summed; +4.8% median; `concat` −3.6% (regressed)** | Full suite green; `cmp` pre/post `rb compile examples/fizzbuzz.rb` $\rightarrow$ **identical** |
 | **150** | *Bytecode Constant Folding & Literal-Branch Pruning* | 20,000 literal-arithmetic statements (compile) and a 300,000-iteration literal loop (run) | 49.024 ms compile / 391.565 ms run | 43.613 ms compile / 214.444 ms run | **$1.12\times$ compile; $1.83\times$ run** | compile **+11.0%**; run **+45.2%** | Loop output unchanged; stage 1 vs stage 2 `cmp` $\rightarrow$ **identical** |
 | **151** | *Inline Caches for Record Property Sites* | 4,000,000 reads of a 200-field record through `rb vm` | 1.87 s | 1.66 s | **$1.13\times$** | **+11.2% faster** | Bytecode byte-identical; all record/property tests green |
@@ -57,10 +57,10 @@ speedup multiplier.
 * **Hardware**: Ubuntu 24.04 LTS (Azure Hosted Compute, 4 vCPUs)
 * **Measured Timings (Back-to-Back Control on Same Machine)**:
   ```bash
-  $ target/debug/rb run target/tmp/compiler-old-timed.rb bootstrap/compiler.rb target/tmp/timed-old-out.rbc
+  $ target/debug/rb run target/tmp/compiler-old-timed.rb bootstrap/compiler.rbl target/tmp/timed-old-out.rbc
   codegen_seconds 147.343627442
 
-  $ target/debug/rb run target/tmp/compiler-new-timed.rb bootstrap/compiler.rb target/tmp/timed-new-out.rbc
+  $ target/debug/rb run target/tmp/compiler-new-timed.rb bootstrap/compiler.rbl target/tmp/timed-new-out.rbc
   codegen_seconds 70.074412387
 
   $ cmp target/tmp/timed-old-out.rbc target/tmp/timed-new-out.rbc && echo identical
@@ -187,7 +187,7 @@ When executing any optimization phase, the agent must adhere to the following pr
   numeric literals into one `PUSH_CONST`, and compiles only the taken arm of an
   `if yes` / `if no`. Division or remainder by zero and non-finite results are
   deliberately left as run-time operations so the VM's refusals are unchanged.
-  `bootstrap/compiler.rb` mirrors both decisions, so stage 2 still emits the
+  `bootstrap/compiler.rbl` mirrors both decisions, so stage 2 still emits the
   same bytes as stage 1. The Rust folder memoizes only nodes that *cannot* fold,
   which keeps a left-deep chain with an unfoldable bottom linear without adding
   hash work to the fully-literal common case. The stage-2 folder reuses each
@@ -224,7 +224,7 @@ When executing any optimization phase, the agent must adhere to the following pr
   root folds.
 * **Semantic Invariant**: the loop prints `3949999.9999831016` from both
   binaries. A fully literal 2,000-statement file compiles to the same bytes in
-  the Rust compiler and `bootstrap/compiler.rb` (fixed point below), and the
+  the Rust compiler and `bootstrap/compiler.rbl` (fixed point below), and the
   full suite stays green, including the phase-150 zero-divisor, overflow and
   deep-chain tests.
 * **Reproduction**:
@@ -250,7 +250,7 @@ When executing any optimization phase, the agent must adhere to the following pr
 * **Bytecode Fixed Point** (same machine, same source):
   ```bash
   target/release/rb compile /tmp/rb150/compile_2000.rb -o /tmp/rb150/m2000-stage1.rbc
-  target/release/rb run bootstrap/compiler.rb /tmp/rb150/compile_2000.rb /tmp/rb150/m2000-stage2.rbc
+  target/release/rb run bootstrap/compiler.rbl /tmp/rb150/compile_2000.rb /tmp/rb150/m2000-stage2.rbc
   cmp /tmp/rb150/m2000-stage1.rbc /tmp/rb150/m2000-stage2.rbc && echo identical
   # identical (both files 96035 bytes)
   ```
@@ -470,7 +470,7 @@ When executing any optimization phase, the agent must adhere to the following pr
   `phase_155_intrusive_rc_test` and `phase_156_drop_insertion_test` stay green;
   every program's printed output is compared against the tree-walking VM in the
   phase test.
-### Phase 163: Linear Stage-2 Lexer Columns (`bootstrap/compiler.rb`)
+### Phase 163: Linear Stage-2 Lexer Columns (`bootstrap/compiler.rbl`)
 * **Finding**: the self-hosted compiler's lexer recorded a token's 1-based byte
   column by calling `column_at(src, pos)`, which scanned backwards to the
   previous line break. It was called at every token constructor, so lexing one
@@ -1449,4 +1449,50 @@ When executing any optimization phase, the agent must adhere to the following pr
   cargo build --release --bin rb
   TMPDIR="$PWD/target/tmp" python3 scripts/bench_vs_rust.py \
     --rb "$PWD/target/release/rb" --runs 3 --no-c
+  ```
+
+### Phase 284: Iterative List/Record Parser and Jump-Threading Peephole (`bootstrap/compiler.rbl`)
+
+* **Optimization Mechanism**: the self-hosted compiler source moved from
+  `bootstrap/compiler.rb` to canonical `bootstrap/compiler.rbl`. Flat statement
+  and list accumulation switch from `push` copies to in-place `append`, and
+  list literals, record literals, call arguments, callable parameters, import
+  lists and when/list/record patterns parse in bounded-depth loops rather than
+  one frame per element. Both the Rust codegen (`src/bytecode/codegen.rs`) and
+  the stage-2 compiler (`bootstrap/compiler.rbl`) run a forward jump-threading
+  peephole at block finalization, retargeting `JUMP`/`JUMP_IF_FALSE` chains past
+  duplicate unconditional `JUMP` instructions while preserving loop back-edges
+  and `MIGHT_FAIL` handler boundaries.
+* **Hardware**: AMD EPYC 9V74 80-Core Processor (4 online vCPUs), Linux,
+  x86_64, `rustc 1.101.0 (4fe83d837 2026-12-22)`, debug `target/debug/rb`.
+* **Measured Timings (Back-to-Back Control on Same Machine)**:
+  ```bash
+  # fixture: N lines of `skip`
+  $ target/debug/rb run target/tmp/old_compiler.rb target/tmp/flat1000.rb target/tmp/old1000.rbc
+  16.48 s
+  $ target/debug/rb run bootstrap/compiler.rbl target/tmp/flat1000.rb target/tmp/new1000.rbc
+  11.33 s  (1.45x faster)
+  $ target/debug/rb run target/tmp/old_compiler.rb target/tmp/flat2000.rb target/tmp/old2000.rbc
+  31.46 s
+  $ target/debug/rb run bootstrap/compiler.rbl target/tmp/flat2000.rb target/tmp/new2000.rbc
+  21.10 s  (1.49x faster)
+  $ cmp target/tmp/new1000.rbc target/tmp/old1000.rbc && echo identical
+  identical
+  $ cmp target/tmp/new2000.rbc target/tmp/old2000.rbc && echo identical
+  identical
+  ```
+  Both implementations scale linearly from 1,000 to 2,000 flat statements
+  (1.86x new, 1.91x old); the canonical `.rbl` loop avoids the per-statement
+  `push` copy and remains byte-identical to the legacy baseline on these
+  programs. The 10,000-statement fixture compiles under a call-depth limit of
+  64 in `edge_ten_thousand_flat_statements_compile_in_bounded_call_depth`, and
+  nested `else if` ladders emit zero jump-to-jump targets in
+  `edge_nested_else_if_ladders_have_no_jump_to_jump_targets`.
+* **Reproduction**:
+  ```bash
+  cargo test --test bootstrap_selfhost_test edge_ten_thousand_flat_statements_compile_in_bounded_call_depth
+  cargo test --test bootstrap_selfhost_test edge_a_long_list_literal_compiles_without_a_frame_per_element
+  cargo test --test bootstrap_selfhost_test edge_wide_records_and_objects_do_not_exhaust_call_depth
+  cargo test --test bootstrap_selfhost_test edge_nested_else_if_ladders_have_no_jump_to_jump_targets
+  cargo test --test bootstrap_selfhost_test edge_a_malformed_nested_else_if_ladder_is_refused_without_bytecode
   ```

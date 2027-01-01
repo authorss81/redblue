@@ -10509,22 +10509,25 @@ mod globals_only_loop_tests {
     #[test]
     fn a_globals_only_loop_closure_captures_the_turn() {
         let _serial = crate::value::cycle_test_lock();
-        let chunk = crate::bytecode::compile_source(
+        {
+            let chunk = crate::bytecode::compile_source(
             "set first to nothing\nset second to nothing\nfor each i in [1, 2]\n    if i is 1 then\n        set first to to () give back i end\n    else\n        set second to to () give back i end\n    end\nend\nset out to [first(), second()]\n",
         )
         .expect("source should compile");
-        let chunk = Arc::new(chunk);
-        let mut vm = BytecodeVm::new();
-        let mut frame = vm.frame_for(&chunk, Vec::new());
-        frame.globals_only = true;
-        vm.frames.push(frame);
-        vm.drive(0).expect("the program should run");
+            let chunk = Arc::new(chunk);
+            let mut vm = BytecodeVm::new();
+            let mut frame = vm.frame_for(&chunk, Vec::new());
+            frame.globals_only = true;
+            vm.frames.push(frame);
+            vm.drive(0).expect("the program should run");
 
-        assert_eq!(
-            vm.globals.get("out"),
-            Some(&Value::list(vec![Value::Number(1.0), Value::Number(2.0)])),
-            "each turn's closure must keep its own loop variable"
-        );
+            assert_eq!(
+                vm.globals.get("out"),
+                Some(&Value::list(vec![Value::Number(1.0), Value::Number(2.0)])),
+                "each turn's closure must keep its own loop variable"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     /// A body-local `set` in a `globals_only` loop stays in that turn's scope:
@@ -10533,8 +10536,9 @@ mod globals_only_loop_tests {
     #[test]
     fn a_globals_only_body_local_set_stays_in_the_turn_scope() {
         let _serial = crate::value::cycle_test_lock();
-        let chunk = crate::bytecode::compile_source(
-            "set fs to []\n\
+        {
+            let chunk = crate::bytecode::compile_source(
+                "set fs to []\n\
              for each i in [1, 2]\n\
                  set x to i * 10\n\
                  set fs to push(fs, to () give back x end)\n\
@@ -10543,24 +10547,26 @@ mod globals_only_loop_tests {
              for each f in fs\n\
                  set out to push(out, f())\n\
              end\n",
-        )
-        .expect("source should compile");
-        let chunk = Arc::new(chunk);
-        let mut vm = BytecodeVm::new();
-        let mut frame = vm.frame_for(&chunk, Vec::new());
-        frame.globals_only = true;
-        vm.frames.push(frame);
-        vm.drive(0).expect("the program should run");
+            )
+            .expect("source should compile");
+            let chunk = Arc::new(chunk);
+            let mut vm = BytecodeVm::new();
+            let mut frame = vm.frame_for(&chunk, Vec::new());
+            frame.globals_only = true;
+            vm.frames.push(frame);
+            vm.drive(0).expect("the program should run");
 
-        assert_eq!(
-            vm.globals.get("out"),
-            Some(&Value::list(vec![Value::Number(10.0), Value::Number(20.0)])),
-            "each turn's closure must capture that turn's body-local set"
-        );
-        assert!(
-            !vm.globals.contains_key("x"),
-            "a body-local set must not leak into the module's globals"
-        );
+            assert_eq!(
+                vm.globals.get("out"),
+                Some(&Value::list(vec![Value::Number(10.0), Value::Number(20.0)])),
+                "each turn's closure must capture that turn's body-local set"
+            );
+            assert!(
+                !vm.globals.contains_key("x"),
+                "a body-local set must not leak into the module's globals"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     /// A failed multiple assignment in a `globals_only` loop rolls its first,
@@ -10818,22 +10824,25 @@ mod failing_handler_stack_tests {
     #[test]
     fn edge_a_failing_catch_body_leaves_no_operand_for_the_finally() {
         let _serial = crate::value::cycle_test_lock();
-        let chunk = crate::bytecode::compile_source(
-            "to boom()\n    give back 1 / 0\nend\n\
+        {
+            let chunk = crate::bytecode::compile_source(
+                "to boom()\n    give back 1 / 0\nend\n\
              try\n    set bad to 1 + \"one\"\n\
              catch error\n    set also to 1 + boom()\n\
              finally\n    set boom to 1 / 0\nend\n",
-        )
-        .expect("source should compile");
-        let mut vm = BytecodeVm::new();
-        vm.set_echo(false);
-        vm.run(&chunk)
-            .expect_err("the cleanup fails and nothing catches it");
-        assert!(
-            vm.stack.is_empty(),
-            "the failing catch body's operand must not survive into the finally: {:?}",
-            vm.stack
-        );
+            )
+            .expect("source should compile");
+            let mut vm = BytecodeVm::new();
+            vm.set_echo(false);
+            vm.run(&chunk)
+                .expect_err("the cleanup fails and nothing catches it");
+            assert!(
+                vm.stack.is_empty(),
+                "the failing catch body's operand must not survive into the finally: {:?}",
+                vm.stack
+            );
+        }
+        crate::value::collect_cycles();
     }
 }
 
@@ -10844,45 +10853,48 @@ mod set_property_stack_tests {
     #[test]
     fn edge_set_property_balances_operand_stack() {
         let _serial = crate::value::cycle_test_lock();
-        let chunk = Arc::new(
-            crate::bytecode::compile_source(
-                "set r to {f: 0}\n\
+        {
+            let chunk = Arc::new(
+                crate::bytecode::compile_source(
+                    "set r to {f: 0}\n\
                  set n to 0\n\
                  while n is less than 200\n\
                      set r.f to n\n\
                      set n to n + 1\n\
                  end\n\
                  say r.f\n",
-            )
-            .expect("source should compile"),
-        );
-        let mut vm = BytecodeVm::new();
-        vm.set_echo(false);
-        let frame = vm.frame_for(&chunk, Vec::new());
-        vm.frames.push(frame);
-        let mut max_depth = 0usize;
-        while !vm.frames.is_empty() {
-            if vm.top_finished() {
-                vm.unwind_frame().expect("the frame should unwind");
-                continue;
+                )
+                .expect("source should compile"),
+            );
+            let mut vm = BytecodeVm::new();
+            vm.set_echo(false);
+            let frame = vm.frame_for(&chunk, Vec::new());
+            vm.frames.push(frame);
+            let mut max_depth = 0usize;
+            while !vm.frames.is_empty() {
+                if vm.top_finished() {
+                    vm.unwind_frame().expect("the frame should unwind");
+                    continue;
+                }
+                vm.step().expect("the instruction should run");
+                max_depth = max_depth.max(vm.stack.len());
             }
-            vm.step().expect("the instruction should run");
-            max_depth = max_depth.max(vm.stack.len());
+            assert!(
+                max_depth <= 8,
+                "a loop of field writes must not grow the operand stack; peaked at {max_depth}"
+            );
+            assert!(
+                vm.stack.is_empty(),
+                "a balanced field write must leave no operand behind: {:?}",
+                vm.stack
+            );
+            assert_eq!(
+                vm.take_output(),
+                vec!["199".to_string()],
+                "the loop must have performed every field write"
+            );
         }
-        assert!(
-            max_depth <= 8,
-            "a loop of field writes must not grow the operand stack; peaked at {max_depth}"
-        );
-        assert!(
-            vm.stack.is_empty(),
-            "a balanced field write must leave no operand behind: {:?}",
-            vm.stack
-        );
-        assert_eq!(
-            vm.take_output(),
-            vec!["199".to_string()],
-            "the loop must have performed every field write"
-        );
+        crate::value::collect_cycles();
     }
 }
 
@@ -11017,29 +11029,32 @@ mod explicit_limits_tests {
     #[test]
     fn edge_a_fiber_handle_from_another_vm_is_refused() {
         let _serial = crate::value::cycle_test_lock();
-        let chunk = crate::bytecode::compile_source("to worker()\n    give back 1\nend\n")
-            .expect("source should compile");
-        let mut first = BytecodeVm::new();
-        first.set_echo(false);
-        first.run(&chunk).expect("the program declares worker");
-        let worker = first
-            .get_var("worker")
-            .expect("worker is bound after its declaration runs");
-        let handle = first
-            .spawn_fiber(vec![worker])
-            .expect("spawning worker yields a handle");
-        drop(first);
+        {
+            let chunk = crate::bytecode::compile_source("to worker()\n    give back 1\nend\n")
+                .expect("source should compile");
+            let mut first = BytecodeVm::new();
+            first.set_echo(false);
+            first.run(&chunk).expect("the program declares worker");
+            let worker = first
+                .get_var("worker")
+                .expect("worker is bound after its declaration runs");
+            let handle = first
+                .spawn_fiber(vec![worker])
+                .expect("spawning worker yields a handle");
+            drop(first);
 
-        let mut second = BytecodeVm::new();
-        let error = second
-            .resume_fiber(vec![handle])
-            .expect_err("a handle from another VM must be refused");
-        assert!(
-            error
-                .to_string()
-                .contains("fiber.resume requires a fiber handle"),
-            "a foreign VM's handle must not resolve in this VM, got: {error}"
-        );
+            let mut second = BytecodeVm::new();
+            let error = second
+                .resume_fiber(vec![handle])
+                .expect_err("a handle from another VM must be refused");
+            assert!(
+                error
+                    .to_string()
+                    .contains("fiber.resume requires a fiber handle"),
+                "a foreign VM's handle must not resolve in this VM, got: {error}"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -11117,109 +11132,119 @@ mod explicit_limits_tests {
     #[test]
     fn edge_parallel_map_workers_charge_the_enclosing_step_budget_in_flight() {
         let _serial = crate::value::cycle_test_lock();
-        let chunk = crate::bytecode::compile_source(
-            "set c to channel.create()\n\
+        {
+            let chunk = crate::bytecode::compile_source(
+                "set c to channel.create()\n\
              set work to to (x)\n\
                  channel.send(c, x)\n\
                  give back x\n\
              end\n",
-        )
-        .expect("source should compile");
-        let mut vm = BytecodeVm::new();
-        vm.set_echo(false);
-        vm.run(&chunk).expect("definitions run");
-        let work = vm.get_var("work").expect("work is defined");
-        let used = vm.steps;
-        vm.max_steps = used;
-        vm.shared_steps = Some(Arc::new(std::sync::atomic::AtomicUsize::new(used)));
-        let error = vm
-            .run_parallel_collection(
-                "map",
-                vec![
-                    Value::list(vec![Value::Number(1.0), Value::Number(2.0)]),
-                    work,
-                ],
             )
-            .expect_err("workers must observe the enclosing shared step budget");
-        assert!(
-            error.to_string().contains("Step budget"),
-            "unexpected budget error: {error}"
-        );
-        assert!(
-            matches!(error, Error::Limit(..)),
-            "step budget exhaustion must be a Limit error"
-        );
-        assert_eq!(
-            vm.channel_program.debug_buffered_bytes(),
-            0,
-            "no bytecode worker may execute its body after the enclosing budget is exhausted"
-        );
+            .expect("source should compile");
+            let mut vm = BytecodeVm::new();
+            vm.set_echo(false);
+            vm.run(&chunk).expect("definitions run");
+            let work = vm.get_var("work").expect("work is defined");
+            let used = vm.steps;
+            vm.max_steps = used;
+            vm.shared_steps = Some(Arc::new(std::sync::atomic::AtomicUsize::new(used)));
+            let error = vm
+                .run_parallel_collection(
+                    "map",
+                    vec![
+                        Value::list(vec![Value::Number(1.0), Value::Number(2.0)]),
+                        work,
+                    ],
+                )
+                .expect_err("workers must observe the enclosing shared step budget");
+            assert!(
+                error.to_string().contains("Step budget"),
+                "unexpected budget error: {error}"
+            );
+            assert!(
+                matches!(error, Error::Limit(..)),
+                "step budget exhaustion must be a Limit error"
+            );
+            assert_eq!(
+                vm.channel_program.debug_buffered_bytes(),
+                0,
+                "no bytecode worker may execute its body after the enclosing budget is exhausted"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]
     fn edge_parallel_single_granted_worker_prints_multi_chunk_output_in_order_in_bytecode() {
         let _serial = crate::value::cycle_test_lock();
-        let source = r#"
+        {
+            let source = r#"
 parallel for each x in [1, 2, 3]
     say to_text(x)
 end
 "#;
-        let chunk = crate::bytecode::compile_source(source).expect("source should compile");
-        let cap = crate::parallel::MAX_LIVE_PARALLEL_WORKERS;
-        let mut vm = BytecodeVm::new();
-        vm.set_echo(false);
-        let reservation = vm
-            .channel_program
-            .reserve_collection_workers(cap - 1)
-            .expect("reserving all but one live worker slot succeeds");
-        let outcome = vm.run(&chunk);
-        let output = vm.take_output();
-        drop(reservation);
-        assert!(
-            outcome.is_ok(),
-            "single-worker multi-chunk bytecode output must not deadlock or fail: {outcome:?}"
-        );
-        assert_eq!(
-            output,
-            vec!["1", "2", "3"],
-            "the one granted worker must run bytecode chunks in ascending index order"
-        );
+            let chunk = crate::bytecode::compile_source(source).expect("source should compile");
+            let cap = crate::parallel::MAX_LIVE_PARALLEL_WORKERS;
+            let mut vm = BytecodeVm::new();
+            vm.set_echo(false);
+            let reservation = vm
+                .channel_program
+                .reserve_collection_workers(cap - 1)
+                .expect("reserving all but one live worker slot succeeds");
+            let outcome = vm.run(&chunk);
+            let output = vm.take_output();
+            drop(reservation);
+            assert!(
+                outcome.is_ok(),
+                "single-worker multi-chunk bytecode output must not deadlock or fail: {outcome:?}"
+            );
+            assert_eq!(
+                output,
+                vec!["1", "2", "3"],
+                "the one granted worker must run bytecode chunks in ascending index order"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]
     fn edge_parallel_live_worker_cap_is_enforced_through_the_bytecode_engine() {
         let _serial = crate::value::cycle_test_lock();
-        let chunk = crate::bytecode::compile_source("parallel.run([to () give back 1 end])\n")
-            .expect("source should compile");
-        let cap = crate::parallel::MAX_LIVE_PARALLEL_WORKERS;
-        let mut vm = BytecodeVm::new();
-        vm.set_echo(false);
-        vm.channel_program
-            .enter_parallel_scope(cap, false)
-            .expect("the program can reserve exactly the live-worker cap");
-        let error = vm
-            .run(&chunk)
-            .expect_err("a new scope past the live-worker cap must be refused");
-        let message = error.to_string();
-        assert!(
-            message.contains("parallel workers may be live"),
-            "the live-worker cap must be a clean Limit error, got: {message}"
-        );
-        assert!(
-            matches!(error, Error::Limit(..)),
-            "the live-worker cap must use the Limit failure kind"
-        );
-        assert_eq!(
-            vm.channel_program.debug_counts().2,
-            cap,
-            "a refused scope must not consume live-worker slots"
-        );
+        {
+            let chunk = crate::bytecode::compile_source("parallel.run([to () give back 1 end])\n")
+                .expect("source should compile");
+            let cap = crate::parallel::MAX_LIVE_PARALLEL_WORKERS;
+            let mut vm = BytecodeVm::new();
+            vm.set_echo(false);
+            vm.channel_program
+                .enter_parallel_scope(cap, false)
+                .expect("the program can reserve exactly the live-worker cap");
+            let error = vm
+                .run(&chunk)
+                .expect_err("a new scope past the live-worker cap must be refused");
+            let message = error.to_string();
+            assert!(
+                message.contains("parallel workers may be live"),
+                "the live-worker cap must be a clean Limit error, got: {message}"
+            );
+            assert!(
+                matches!(error, Error::Limit(..)),
+                "the live-worker cap must use the Limit failure kind"
+            );
+            assert_eq!(
+                vm.channel_program.debug_counts().2,
+                cap,
+                "a refused scope must not consume live-worker slots"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]
     fn edge_parallel_cancelled_merge_steps_match_sequential_and_parallel_paths_bytecode() {
         let _serial = crate::value::cycle_test_lock();
-        let source = r#"set started to channel.create()
+        {
+            let source = r#"set started to channel.create()
 set waiting to channel.create()
 set waiter to to ()
   channel.send(started, 1)
@@ -11244,93 +11269,99 @@ catch error
   say "caught"
 end
 "#;
-        let chunk = crate::bytecode::compile_source(source).expect("source compiles");
+            let chunk = crate::bytecode::compile_source(source).expect("source compiles");
 
-        let mut parallel = BytecodeVm::new();
-        parallel.set_echo(false);
-        let parallel_outcome = parallel.run(&chunk);
-        let parallel_output = parallel.take_output();
+            let mut parallel = BytecodeVm::new();
+            parallel.set_echo(false);
+            let parallel_outcome = parallel.run(&chunk);
+            let parallel_output = parallel.take_output();
 
-        let mut sequential = BytecodeVm::new();
-        sequential.set_echo(false);
-        sequential.collection_work = Some(crate::parallel::CollectionWorkBudget::new(0));
-        let sequential_outcome = sequential.run(&chunk);
-        let sequential_output = sequential.take_output();
+            let mut sequential = BytecodeVm::new();
+            sequential.set_echo(false);
+            sequential.collection_work = Some(crate::parallel::CollectionWorkBudget::new(0));
+            let sequential_outcome = sequential.run(&chunk);
+            let sequential_output = sequential.take_output();
 
-        assert_eq!(
-            parallel_outcome.is_ok(),
-            sequential_outcome.is_ok(),
-            "both bytecode collection paths must finish the same way"
-        );
-        assert_eq!(
-            parallel_output, sequential_output,
-            "both bytecode merge paths must admit the same output prefix before stopping"
-        );
-        assert_eq!(
-            sequential_output,
-            vec!["item 1".to_string(), "caught".to_string()]
-        );
-        assert_eq!(
-            parallel.steps, sequential.steps,
-            "both bytecode merge paths must charge the same steps through the cancelled item"
-        );
+            assert_eq!(
+                parallel_outcome.is_ok(),
+                sequential_outcome.is_ok(),
+                "both bytecode collection paths must finish the same way"
+            );
+            assert_eq!(
+                parallel_output, sequential_output,
+                "both bytecode merge paths must admit the same output prefix before stopping"
+            );
+            assert_eq!(
+                sequential_output,
+                vec!["item 1".to_string(), "caught".to_string()]
+            );
+            assert_eq!(
+                parallel.steps, sequential.steps,
+                "both bytecode merge paths must charge the same steps through the cancelled item"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]
     fn edge_module_runtime_scope_cache_does_not_retain_dead_raw_scope() {
         let _serial = crate::value::cycle_test_lock();
-        let mut vm = BytecodeVm::new();
-        let mut scope = CapturedScope::new();
-        let sibling = FunctionValue::new(
-            "sibling".to_string(),
-            Vec::new(),
-            FunctionBody::Statements(Arc::new(Vec::new())),
-            Arc::new(Vec::new()),
-        );
-        scope.insert("sibling".to_string(), Value::Function(Box::new(sibling)));
-        let raw = Arc::new(scope);
-        let weak_raw = Arc::downgrade(&raw);
-
-        let expanded = vm.module_runtime_scope(&raw);
-        assert_eq!(
-            vm.module_runtime_scopes.len(),
-            1,
-            "expanding a module scope should populate the cache"
-        );
-        match expanded
-            .get("sibling")
-            .expect("the expanded scope should hold the module function")
-            .kind()
         {
-            ValueKind::Function(function) => assert!(
-                function
-                    .module_scope()
-                    .is_some_and(|scope| Arc::ptr_eq(scope, &raw)),
-                "the expanded sibling should carry the raw module scope"
-            ),
-            other => panic!("expected a function sibling, got {other:?}"),
-        }
-        drop(expanded);
-        drop(raw);
-        assert!(
+            let mut vm = BytecodeVm::new();
+            let mut scope = CapturedScope::new();
+            let sibling = FunctionValue::new(
+                "sibling".to_string(),
+                Vec::new(),
+                FunctionBody::Statements(Arc::new(Vec::new())),
+                Arc::new(Vec::new()),
+            );
+            scope.insert("sibling".to_string(), Value::Function(Box::new(sibling)));
+            let raw = Arc::new(scope);
+            let weak_raw = Arc::downgrade(&raw);
+
+            let expanded = vm.module_runtime_scope(&raw);
+            assert_eq!(
+                vm.module_runtime_scopes.len(),
+                1,
+                "expanding a module scope should populate the cache"
+            );
+            match expanded
+                .get("sibling")
+                .expect("the expanded scope should hold the module function")
+                .kind()
+            {
+                ValueKind::Function(function) => assert!(
+                    function
+                        .module_scope()
+                        .is_some_and(|scope| Arc::ptr_eq(scope, &raw)),
+                    "the expanded sibling should carry the raw module scope"
+                ),
+                other => panic!("expected a function sibling, got {other:?}"),
+            }
+            drop(expanded);
+            drop(raw);
+            assert!(
             weak_raw.upgrade().is_none(),
             "the module runtime scope cache must not keep the raw module scope alive through a cached expanded view"
         );
 
-        let fresh = Arc::new(CapturedScope::new());
-        let fresh_expanded = vm.module_runtime_scope(&fresh);
-        assert_eq!(
-            vm.module_runtime_scopes.len(),
-            1,
-            "a cache miss must prune dead entries instead of retaining them"
-        );
-        drop(fresh_expanded);
+            let fresh = Arc::new(CapturedScope::new());
+            let fresh_expanded = vm.module_runtime_scope(&fresh);
+            assert_eq!(
+                vm.module_runtime_scopes.len(),
+                1,
+                "a cache miss must prune dead entries instead of retaining them"
+            );
+            drop(fresh_expanded);
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]
     fn edge_parallel_cancelled_reduce_stops_ordered_merge_bytecode() {
         let _serial = crate::value::cycle_test_lock();
-        let source = r#"set started to channel.create()
+        {
+            let source = r#"set started to channel.create()
 set waiting to channel.create()
 set waiter to to ()
   channel.send(started, 1)
@@ -11355,36 +11386,38 @@ catch error
   say "caught"
 end
 "#;
-        let chunk = crate::bytecode::compile_source(source).expect("source compiles");
+            let chunk = crate::bytecode::compile_source(source).expect("source compiles");
 
-        let mut parallel = BytecodeVm::new();
-        parallel.set_echo(false);
-        let parallel_outcome = parallel.run(&chunk);
-        let parallel_output = parallel.take_output();
+            let mut parallel = BytecodeVm::new();
+            parallel.set_echo(false);
+            let parallel_outcome = parallel.run(&chunk);
+            let parallel_output = parallel.take_output();
 
-        let mut sequential = BytecodeVm::new();
-        sequential.set_echo(false);
-        sequential.collection_work = Some(crate::parallel::CollectionWorkBudget::new(0));
-        let sequential_outcome = sequential.run(&chunk);
-        let sequential_output = sequential.take_output();
+            let mut sequential = BytecodeVm::new();
+            sequential.set_echo(false);
+            sequential.collection_work = Some(crate::parallel::CollectionWorkBudget::new(0));
+            let sequential_outcome = sequential.run(&chunk);
+            let sequential_output = sequential.take_output();
 
-        assert_eq!(
-            parallel_outcome.is_ok(),
-            sequential_outcome.is_ok(),
-            "both bytecode reduce paths must finish the same way"
-        );
-        assert_eq!(
+            assert_eq!(
+                parallel_outcome.is_ok(),
+                sequential_outcome.is_ok(),
+                "both bytecode reduce paths must finish the same way"
+            );
+            assert_eq!(
             parallel_output, sequential_output,
             "both bytecode reduce merge paths must admit the same output prefix before stopping"
         );
-        assert_eq!(
-            sequential_output,
-            vec!["item 1".to_string(), "caught".to_string()]
-        );
-        assert_eq!(
+            assert_eq!(
+                sequential_output,
+                vec!["item 1".to_string(), "caught".to_string()]
+            );
+            assert_eq!(
             parallel.steps, sequential.steps,
             "both bytecode reduce merge paths must charge the same steps through the cancelled item"
         );
+        }
+        crate::value::collect_cycles();
     }
 }
 

@@ -83,7 +83,7 @@ A realistic first backend has this pipeline:
 7. **Add an execution command and a differential test.** The cheapest proof is
    that the native path and `src/bytecode/vm.rs:1538` produce identical output
    and identical failures over `corpus/` (370 programs as of this study),
-   `examples/` (7 programs), `modules/`, and `bootstrap/compiler.rb`.
+   `examples/` (7 programs), `modules/`, and `bootstrap/compiler.rbl`.
 
 ## Obstacles, stated as costs
 

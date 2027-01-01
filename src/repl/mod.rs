@@ -5919,32 +5919,35 @@ mod tests {
         #[test]
         fn edge_compare_reports_agreement_when_both_engines_place_a_failure_identically() {
             let _serial = crate::value::cycle_test_lock();
-            // Both engines carry the failing statement's exact source column,
-            // so a failure inside a function is placed at the call's column by
-            // both and `.compare` reports agreement on the whole answer,
-            // position included.
-            let repl = Repl::new();
+            {
+                // Both engines carry the failing statement's exact source column,
+                // so a failure inside a function is placed at the call's column by
+                // both and `.compare` reports agreement on the whole answer,
+                // position included.
+                let repl = Repl::new();
 
-            let answer = repl
-                .compare_answer("to f(n)\n    give back sqrt(\"x\")\nend\nsay f(1)")
-                .expect("the program compiles and both engines run it");
-            let joined = answer.join("\n");
+                let answer = repl
+                    .compare_answer("to f(n)\n    give back sqrt(\"x\")\nend\nsay f(1)")
+                    .expect("the program compiles and both engines run it");
+                let joined = answer.join("\n");
 
-            assert!(
-                answer.iter().any(|line| line.trim() == "AGREE"),
-                "identical failures including position agree: {joined}"
-            );
-            assert_eq!(
-                joined
-                    .matches("sqrt was called with arguments it cannot use")
-                    .count(),
-                2,
-                "both failures are named, one per engine: {joined}"
-            );
-            assert!(
-                joined.matches("(at 2:5)").count() == 2 && !joined.contains("2:1"),
-                "both engines report the failing statement's exact column: {joined}"
-            );
+                assert!(
+                    answer.iter().any(|line| line.trim() == "AGREE"),
+                    "identical failures including position agree: {joined}"
+                );
+                assert_eq!(
+                    joined
+                        .matches("sqrt was called with arguments it cannot use")
+                        .count(),
+                    2,
+                    "both failures are named, one per engine: {joined}"
+                );
+                assert!(
+                    joined.matches("(at 2:5)").count() == 2 && !joined.contains("2:1"),
+                    "both engines report the failing statement's exact column: {joined}"
+                );
+            }
+            crate::value::collect_cycles();
         }
 
         #[test]
@@ -6647,36 +6650,39 @@ mod tests {
     #[test]
     fn debug_stack_names_a_three_deep_call_chain() {
         let _serial = crate::value::cycle_test_lock();
-        let mut repl = Repl::new();
-        feed(
-            &mut repl,
-            &[
-                "to inner()",
-                "set deep to 7",
-                "end",
-                "to middle()",
-                "inner()",
-                "end",
-                "to outer()",
-                "middle()",
-                "end",
-            ],
-        );
+        {
+            let mut repl = Repl::new();
+            feed(
+                &mut repl,
+                &[
+                    "to inner()",
+                    "set deep to 7",
+                    "end",
+                    "to middle()",
+                    "inner()",
+                    "end",
+                    "to outer()",
+                    "middle()",
+                    "end",
+                ],
+            );
 
-        let answers = repl.debug_session(&[".debug outer()", ".stack", ".back"]);
+            let answers = repl.debug_session(&[".debug outer()", ".stack", ".back"]);
 
-        let expected = ["Call stack (3 frames):", "  outer", "  middle", "  inner"];
-        let named = answers.windows(expected.len()).any(|window| {
-            window
-                .iter()
-                .map(String::as_str)
-                .eq(expected.iter().copied())
-        });
-        assert!(
-            named,
-            ".stack should name all three frames in call order; it answered:\n{}",
-            answers.join("\n")
-        );
+            let expected = ["Call stack (3 frames):", "  outer", "  middle", "  inner"];
+            let named = answers.windows(expected.len()).any(|window| {
+                window
+                    .iter()
+                    .map(String::as_str)
+                    .eq(expected.iter().copied())
+            });
+            assert!(
+                named,
+                ".stack should name all three frames in call order; it answered:\n{}",
+                answers.join("\n")
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     /// `.watch` reporting exactly the steps where its value changed, and no
@@ -7929,17 +7935,20 @@ mod tests {
     #[test]
     fn load_runs_the_file_so_its_declarations_become_the_sessions_own() {
         let _serial = crate::value::cycle_test_lock();
-        let path = scratch_file("load-runs", "to shout(word)\n    say word\nend\n");
-        let mut repl = Repl::new();
+        {
+            let path = scratch_file("load-runs", "to shout(word)\n    say word\nend\n");
+            let mut repl = Repl::new();
 
-        assert!(repl.handle_command(&format!(":load {}", path.display())));
-        assert!(
-            repl.complete("shout").contains(&"shout".to_string()),
-            "a function the loaded file declared is the session's to offer: {:?}",
-            repl.complete("shout")
-        );
+            assert!(repl.handle_command(&format!(":load {}", path.display())));
+            assert!(
+                repl.complete("shout").contains(&"shout".to_string()),
+                "a function the loaded file declared is the session's to offer: {:?}",
+                repl.complete("shout")
+            );
 
-        let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&path);
+        }
+        crate::value::collect_cycles();
     }
 
     /// `:load` and `:run` differ in where the file's bindings land: `:load` binds
@@ -8146,35 +8155,38 @@ mod tests {
     #[test]
     fn edge_every_block_form_asks_for_its_continuation_line() {
         let _serial = crate::value::cycle_test_lock();
-        for opener in [
-            "if 1 is greater than 0 then",
-            "repeat 3 times",
-            "to greet(name)",
-            "lru_cache(10) to cached(n)",
-            "lru_cache to cached(n)",
-            "for each i from 1 to 10",
-            "try",
-            "while 1 is less than 10",
-            "unless 1 is nothing then",
-        ] {
-            let mut repl = Repl::new();
-            repl.execute_line(opener);
+        {
+            for opener in [
+                "if 1 is greater than 0 then",
+                "repeat 3 times",
+                "to greet(name)",
+                "lru_cache(10) to cached(n)",
+                "lru_cache to cached(n)",
+                "for each i from 1 to 10",
+                "try",
+                "while 1 is less than 10",
+                "unless 1 is nothing then",
+            ] {
+                let mut repl = Repl::new();
+                repl.execute_line(opener);
 
-            assert!(
-                repl.in_multiline,
-                "{:?} opens a block, so the session keeps reading",
-                opener
-            );
+                assert!(
+                    repl.in_multiline,
+                    "{:?} opens a block, so the session keeps reading",
+                    opener
+                );
 
-            repl.execute_line("end");
+                repl.execute_line("end");
 
-            assert!(!repl.in_multiline, "{:?} is closed by its 'end'", opener);
-            assert!(
-                repl.multiline_buffer.is_empty(),
-                "{:?} leaves nothing buffered once it has run",
-                opener
-            );
+                assert!(!repl.in_multiline, "{:?} is closed by its 'end'", opener);
+                assert!(
+                    repl.multiline_buffer.is_empty(),
+                    "{:?} leaves nothing buffered once it has run",
+                    opener
+                );
+            }
         }
+        crate::value::collect_cycles();
     }
 
     /// A `to` binds into a local scope rather than into the globals, so scanning
@@ -8183,16 +8195,19 @@ mod tests {
     #[test]
     fn complete_offers_a_function_the_session_defined() {
         let _serial = crate::value::cycle_test_lock();
-        let mut repl = Repl::new();
+        {
+            let mut repl = Repl::new();
 
-        feed(&mut repl, &["to shout(word)", "    say word", "end"]);
+            feed(&mut repl, &["to shout(word)", "    say word", "end"]);
 
-        let matches = repl.complete("shout");
-        assert!(
-            matches.contains(&"shout".to_string()),
-            "a `to` the session defined is completable: {:?}",
-            matches
-        );
+            let matches = repl.complete("shout");
+            assert!(
+                matches.contains(&"shout".to_string()),
+                "a `to` the session defined is completable: {:?}",
+                matches
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     /// An `import` publishes a module's functions in the VM under the
@@ -8204,41 +8219,44 @@ mod tests {
     #[test]
     fn edge_an_imported_modules_internal_names_are_not_session_names() {
         let _serial = crate::value::cycle_test_lock();
-        let mut repl = Repl::new();
+        {
+            let mut repl = Repl::new();
 
-        feed(&mut repl, &["import MathUtils"]);
-        assert!(
-            repl.run_code("MathUtils.circle_area(2)").is_ok(),
-            "the name the module is reached by still calls through"
-        );
-
-        let names = repl.session_names();
-        for name in &names {
+            feed(&mut repl, &["import MathUtils"]);
             assert!(
-                !name.contains("MathUtils_"),
-                "{:?} is the VM's own name for a module member, not the session's: {:?}",
-                name,
+                repl.run_code("MathUtils.circle_area(2)").is_ok(),
+                "the name the module is reached by still calls through"
+            );
+
+            let names = repl.session_names();
+            for name in &names {
+                assert!(
+                    !name.contains("MathUtils_"),
+                    "{:?} is the VM's own name for a module member, not the session's: {:?}",
+                    name,
+                    names
+                );
+            }
+            assert!(
+                names.contains(&"MathUtils".to_string()) && names.contains(&"TAU".to_string()),
+                "what the module binds under its own names is still the session's: {:?}",
                 names
             );
-        }
-        assert!(
-            names.contains(&"MathUtils".to_string()) && names.contains(&"TAU".to_string()),
-            "what the module binds under its own names is still the session's: {:?}",
-            names
-        );
-        assert!(
-            !repl
-                .complete("MathUtils_")
-                .contains(&"MathUtils_circle_area".to_string()),
-            "and the internal name is not completable: {:?}",
-            repl.complete("MathUtils_")
-        );
-        assert_eq!(
-            repl.function_lines(),
-            None,
-            "a module's functions are reached as MathUtils.circle_area, so :funcs has \
+            assert!(
+                !repl
+                    .complete("MathUtils_")
+                    .contains(&"MathUtils_circle_area".to_string()),
+                "and the internal name is not completable: {:?}",
+                repl.complete("MathUtils_")
+            );
+            assert_eq!(
+                repl.function_lines(),
+                None,
+                "a module's functions are reached as MathUtils.circle_area, so :funcs has \
          nothing of the session's own to list"
-        );
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     /// A block the whole user typed in one line needs no continuation line, and a
@@ -8413,28 +8431,31 @@ mod tests {
     #[test]
     fn a_function_defined_on_one_line_is_callable_from_the_next() {
         let _serial = crate::value::cycle_test_lock();
-        let mut repl = Repl::new();
+        {
+            let mut repl = Repl::new();
 
-        feed(
-            &mut repl,
-            &[
-                "to shout(word)",
-                "    say word",
-                "end",
-                r#"shout("CALLED")"#,
-            ],
-        );
+            feed(
+                &mut repl,
+                &[
+                    "to shout(word)",
+                    "    say word",
+                    "end",
+                    r#"shout("CALLED")"#,
+                ],
+            );
 
-        assert!(
-            repl.complete("shout").contains(&"shout".to_string()),
-            "the function is the session's: {:?}",
-            repl.complete("shout")
-        );
-        assert_eq!(
-            repl.lookup("shout").map(|value| value.to_string()),
-            Some("<function shout>".to_string()),
-            "and it is callable from the line that follows the declaration"
-        );
+            assert!(
+                repl.complete("shout").contains(&"shout".to_string()),
+                "the function is the session's: {:?}",
+                repl.complete("shout")
+            );
+            assert_eq!(
+                repl.lookup("shout").map(|value| value.to_string()),
+                Some("<function shout>".to_string()),
+                "and it is callable from the line that follows the declaration"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     /// `:funcs` is a listing. It used to print "User-defined functions are stored
@@ -8443,26 +8464,29 @@ mod tests {
     #[test]
     fn funcs_lists_the_functions_the_session_declared() {
         let _serial = crate::value::cycle_test_lock();
-        let mut repl = Repl::new();
-        assert_eq!(repl.function_lines(), None, "a session with no functions");
+        {
+            let mut repl = Repl::new();
+            assert_eq!(repl.function_lines(), None, "a session with no functions");
 
-        feed(
-            &mut repl,
-            &[
-                "to shout(word)",
-                "    say word",
-                "end",
-                "to whisper(word)",
-                "    say word",
-                "end",
-            ],
-        );
+            feed(
+                &mut repl,
+                &[
+                    "to shout(word)",
+                    "    say word",
+                    "end",
+                    "to whisper(word)",
+                    "    say word",
+                    "end",
+                ],
+            );
 
-        assert_eq!(
-            repl.function_lines(),
-            Some(vec!["  shout".to_string(), "  whisper".to_string()]),
-            "both functions, in name order"
-        );
+            assert_eq!(
+                repl.function_lines(),
+                Some(vec!["  shout".to_string(), "  whisper".to_string()]),
+                "both functions, in name order"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     /// A variable a `set` bound is a name of the session, so it is in `:vars` and
@@ -8518,46 +8542,49 @@ mod tests {
     #[test]
     fn edge_inspect_reports_the_redblue_type_of_the_value() {
         let _serial = crate::value::cycle_test_lock();
-        let mut repl = Repl::new();
+        {
+            let mut repl = Repl::new();
 
-        feed(
-            &mut repl,
-            &[
-                "set counter to 7",
-                "set words to [\"a\", \"b\"]",
-                "set who to \"ann\"",
-                "set answer to yes",
-                "to greet(who)",
-                "    return who",
-                "end",
-            ],
-        );
+            feed(
+                &mut repl,
+                &[
+                    "set counter to 7",
+                    "set words to [\"a\", \"b\"]",
+                    "set who to \"ann\"",
+                    "set answer to yes",
+                    "to greet(who)",
+                    "    return who",
+                    "end",
+                ],
+            );
 
-        for (name, expected) in [
-            ("counter", "number"),
-            ("words", "list"),
-            ("who", "text"),
-            ("answer", "yes/no"),
-            ("greet", "function"),
-        ] {
-            let value = repl
-                .lookup(name)
-                .unwrap_or_else(|| panic!("the session bound {name:?}"));
-            let lines = repl
-                .inspect_lines(name)
-                .unwrap_or_else(|| panic!("{name:?} is the session's to inspect"));
+            for (name, expected) in [
+                ("counter", "number"),
+                ("words", "list"),
+                ("who", "text"),
+                ("answer", "yes/no"),
+                ("greet", "function"),
+            ] {
+                let value = repl
+                    .lookup(name)
+                    .unwrap_or_else(|| panic!("the session bound {name:?}"));
+                let lines = repl
+                    .inspect_lines(name)
+                    .unwrap_or_else(|| panic!("{name:?} is the session's to inspect"));
+                assert_eq!(
+                    lines,
+                    vec![format!("{name}: {value}"), format!("Type: {expected}")],
+                    "{name:?} holds {value} and :inspect reports it as a {expected}"
+                );
+            }
+
             assert_eq!(
-                lines,
-                vec![format!("{name}: {value}"), format!("Type: {expected}")],
-                "{name:?} holds {value} and :inspect reports it as a {expected}"
+                repl.inspect_lines("nosuchthing"),
+                None,
+                "a name nothing bound has no lines to print"
             );
         }
-
-        assert_eq!(
-            repl.inspect_lines("nosuchthing"),
-            None,
-            "a name nothing bound has no lines to print"
-        );
+        crate::value::collect_cycles();
     }
 
     /// `:save` and `:restore` are the same file, and a restore has to bring back
@@ -8609,28 +8636,31 @@ mod tests {
     #[test]
     fn edge_a_restored_block_runs_as_the_block_it_was() {
         let _serial = crate::value::cycle_test_lock();
-        let path = scratch_path("block-session", "txt");
-        let mut saved = Repl::new();
-        feed(
-            &mut saved,
-            &["to shout(word)", "    say word", "end", "shout(\"SAVED\")"],
-        );
-        assert!(saved.handle_command(&format!(":save {}", path.display())));
+        {
+            let path = scratch_path("block-session", "txt");
+            let mut saved = Repl::new();
+            feed(
+                &mut saved,
+                &["to shout(word)", "    say word", "end", "shout(\"SAVED\")"],
+            );
+            assert!(saved.handle_command(&format!(":save {}", path.display())));
 
-        let mut restored = Repl::new();
-        assert!(restored.handle_command(&format!(":restore {}", path.display())));
+            let mut restored = Repl::new();
+            assert!(restored.handle_command(&format!(":restore {}", path.display())));
 
-        assert!(
-            restored.run_code("shout(\"RESTORED\")").is_ok(),
-            "the function the saved lines declared is the restored session's to call"
-        );
-        assert!(
-            !restored.in_multiline,
-            "and the replayed block closed itself: {:?}",
-            restored.multiline_buffer
-        );
+            assert!(
+                restored.run_code("shout(\"RESTORED\")").is_ok(),
+                "the function the saved lines declared is the restored session's to call"
+            );
+            assert!(
+                !restored.in_multiline,
+                "and the replayed block closed itself: {:?}",
+                restored.multiline_buffer
+            );
 
-        let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&path);
+        }
+        crate::value::collect_cycles();
     }
 
     /// A line of the saved file that was a command is listed again and not run
@@ -8789,22 +8819,25 @@ mod tests {
     #[test]
     fn edge_every_example_is_a_program_the_session_runs() {
         let _serial = crate::value::cycle_test_lock();
-        let mut repl = Repl::new();
+        {
+            let mut repl = Repl::new();
 
-        for (caption, source) in super::EXAMPLES {
-            let outcome = repl.run_code(source);
-            assert!(
-                outcome.is_ok(),
-                "the {:?} example is Redblue: {:?}",
-                caption,
-                outcome.err()
-            );
-            assert!(
-                !source.contains("{{") && !source.contains("}}"),
-                "the {:?} example does not promise an interpolation `say` does not do",
-                caption
-            );
+            for (caption, source) in super::EXAMPLES {
+                let outcome = repl.run_code(source);
+                assert!(
+                    outcome.is_ok(),
+                    "the {:?} example is Redblue: {:?}",
+                    caption,
+                    outcome.err()
+                );
+                assert!(
+                    !source.contains("{{") && !source.contains("}}"),
+                    "the {:?} example does not promise an interpolation `say` does not do",
+                    caption
+                );
+            }
         }
+        crate::value::collect_cycles();
     }
 
     /// The four questions about code, answered by a live session rather than by
@@ -8850,33 +8883,36 @@ mod tests {
         #[test]
         fn type_reports_the_value_its_kind_and_the_line_it_was_written_on() {
             let _serial = crate::value::cycle_test_lock();
-            let mut repl = session_with_bindings();
+            {
+                let mut repl = session_with_bindings();
 
-            let lines = repl
-                .type_answer("nums")
-                .expect("a bound name is a question :type can answer");
-            let joined = lines.join("\n");
+                let lines = repl
+                    .type_answer("nums")
+                    .expect("a bound name is a question :type can answer");
+                let joined = lines.join("\n");
 
-            assert!(
-                joined.contains("value: [1, 2]"),
-                "the value as the language prints it: {:?}",
-                lines
-            );
-            assert!(
-                joined.contains("kind:  list (2 item(s))"),
-                "the kind and how much of it: {:?}",
-                lines
-            );
-            assert!(
-                joined.contains("from:  <session>:2"),
-                "and the line it was written on, which is the line :history shows: {:?}",
-                lines
-            );
-            assert!(
-                joined.contains("set nums to [1, 2]"),
-                "quoted back, so the span can be checked against the history: {:?}",
-                lines
-            );
+                assert!(
+                    joined.contains("value: [1, 2]"),
+                    "the value as the language prints it: {:?}",
+                    lines
+                );
+                assert!(
+                    joined.contains("kind:  list (2 item(s))"),
+                    "the kind and how much of it: {:?}",
+                    lines
+                );
+                assert!(
+                    joined.contains("from:  <session>:2"),
+                    "and the line it was written on, which is the line :history shows: {:?}",
+                    lines
+                );
+                assert!(
+                    joined.contains("set nums to [1, 2]"),
+                    "quoted back, so the span can be checked against the history: {:?}",
+                    lines
+                );
+            }
+            crate::value::collect_cycles();
         }
 
         /// A question is a question. `.type` used to run whatever it was given
@@ -8888,52 +8924,55 @@ mod tests {
         #[test]
         fn edge_type_refuses_a_program_and_the_session_never_knows_it_happened() {
             let _serial = crate::value::cycle_test_lock();
-            let mut repl = session_with_bindings();
-            let last_result = repl.lookup("_").cloned();
+            {
+                let mut repl = session_with_bindings();
+                let last_result = repl.lookup("_").cloned();
 
-            for (program, keyword) in [
-                ("set sneaky to 1", "set"),
-                ("say \"typed, not said\"", "say"),
-                ("print \"typed, not printed\"", "print"),
-                ("import files", "import"),
-                ("to helper()\n    return 1\nend", "to"),
-                ("set a to 1\nset b to 2", "statement"),
-            ] {
-                let refusal = repl
-                    .type_answer(program)
-                    .expect_err("a program is not a question about one value");
+                for (program, keyword) in [
+                    ("set sneaky to 1", "set"),
+                    ("say \"typed, not said\"", "say"),
+                    ("print \"typed, not printed\"", "print"),
+                    ("import files", "import"),
+                    ("to helper()\n    return 1\nend", "to"),
+                    ("set a to 1\nset b to 2", "statement"),
+                ] {
+                    let refusal = repl
+                        .type_answer(program)
+                        .expect_err("a program is not a question about one value");
+                    assert!(
+                        refusal.contains(keyword),
+                        "{:?} is refused naming {:?}, got: {}",
+                        program,
+                        keyword,
+                        refusal
+                    );
+                    assert!(
+                        refusal.starts_with("Error:"),
+                        "and the refusal is an error, not a value of some kind: {}",
+                        refusal
+                    );
+                }
+
                 assert!(
-                    refusal.contains(keyword),
-                    "{:?} is refused naming {:?}, got: {}",
-                    program,
-                    keyword,
-                    refusal
+                    repl.lookup("sneaky").is_none() && repl.lookup("helper").is_none(),
+                    "no name was bound by a command that refused to run"
+                );
+                assert_eq!(
+                    repl.which_answer("sneaky").join("\n"),
+                    "sneaky: unknown",
+                    "and nothing is left behind for :which to be wrong about"
+                );
+                assert_eq!(
+                    repl.lookup("_").cloned(),
+                    last_result,
+                    "and the last result is still the last line's, not a question's"
                 );
                 assert!(
-                    refusal.starts_with("Error:"),
-                    "and the refusal is an error, not a value of some kind: {}",
-                    refusal
+                    repl.type_answer("counter").is_ok(),
+                    "the session is still a session: it answers the next question"
                 );
             }
-
-            assert!(
-                repl.lookup("sneaky").is_none() && repl.lookup("helper").is_none(),
-                "no name was bound by a command that refused to run"
-            );
-            assert_eq!(
-                repl.which_answer("sneaky").join("\n"),
-                "sneaky: unknown",
-                "and nothing is left behind for :which to be wrong about"
-            );
-            assert_eq!(
-                repl.lookup("_").cloned(),
-                last_result,
-                "and the last result is still the last line's, not a question's"
-            );
-            assert!(
-                repl.type_answer("counter").is_ok(),
-                "the session is still a session: it answers the next question"
-            );
+            crate::value::collect_cycles();
         }
 
         /// The one thing a clone of the bindings cannot undo is an effect that
@@ -9119,13 +9158,14 @@ mod tests {
         #[test]
         fn edge_type_refuses_a_question_whose_call_hides_behind_a_declared_function() {
             let _serial = crate::value::cycle_test_lock();
-            let dir = temp_dir("repl_type_callee");
-            let path = dir.join("victim.rb");
-            std::fs::write(&path, "original").expect("the test needs a file to protect");
-            let quoted = path.to_string_lossy().replace('\\', "/");
+            {
+                let dir = temp_dir("repl_type_callee");
+                let path = dir.join("victim.rb");
+                std::fs::write(&path, "original").expect("the test needs a file to protect");
+                let quoted = path.to_string_lossy().replace('\\', "/");
 
-            let mut repl = Repl::new();
-            feed(
+                let mut repl = Repl::new();
+                feed(
                 &mut repl,
                 &[
                     // Directly.
@@ -9148,60 +9188,62 @@ mod tests {
                 ],
             );
 
-            for question in [
-                "evil()",
-                "middle()",
-                "left()",
-                "Vault.empty()",
-                "Safe.empty()",
-            ] {
-                let refusal = repl
-                    .type_answer(question)
-                    .expect_err("a question whose call reaches the filesystem is not a question");
-                // The *early* refusal, not merely a refusal: these are all calls
-                // the walk can reach by name, and each is answered before the run
-                // with somewhere to go instead. A refusal raised at the call
-                // would say the same thing about the file and say nothing about
-                // when it was decided.
-                assert!(
-                    refusal.contains("`:sighelp files_delete` describes it"),
-                    "{question} is refused by name, before anything runs: {refusal}"
-                );
-                assert_eq!(
-                    std::fs::read_to_string(&path).expect("the file is still there"),
-                    "original",
-                    "{question} deleted the file it was a question about"
-                );
-            }
+                for question in [
+                    "evil()",
+                    "middle()",
+                    "left()",
+                    "Vault.empty()",
+                    "Safe.empty()",
+                ] {
+                    let refusal = repl.type_answer(question).expect_err(
+                        "a question whose call reaches the filesystem is not a question",
+                    );
+                    // The *early* refusal, not merely a refusal: these are all calls
+                    // the walk can reach by name, and each is answered before the run
+                    // with somewhere to go instead. A refusal raised at the call
+                    // would say the same thing about the file and say nothing about
+                    // when it was decided.
+                    assert!(
+                        refusal.contains("`:sighelp files_delete` describes it"),
+                        "{question} is refused by name, before anything runs: {refusal}"
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(&path).expect("the file is still there"),
+                        "original",
+                        "{question} deleted the file it was a question about"
+                    );
+                }
 
-            // And the one that only a refusal *at the call* can stop, because the
-            // expression names nothing that is called: `map` is handed a function
-            // value, and the call to it is made by the builtin rather than
-            // written in the source.
-            feed(&mut repl, &["to keep(n)\n    return n\nend"]);
-            let refusal = repl
-                .type_answer("map([1, 2], evil)")
-                .expect_err("a function value handed to map is called just the same");
-            assert!(
+                // And the one that only a refusal *at the call* can stop, because the
+                // expression names nothing that is called: `map` is handed a function
+                // value, and the call to it is made by the builtin rather than
+                // written in the source.
+                feed(&mut repl, &["to keep(n)\n    return n\nend"]);
+                let refusal = repl
+                    .type_answer("map([1, 2], evil)")
+                    .expect_err("a function value handed to map is called just the same");
+                assert!(
                 refusal.contains("files_delete") && !refusal.contains(":sighelp"),
                 "this one is caught where it happens rather than where it is written: {refusal}"
             );
-            assert_eq!(
-                std::fs::read_to_string(&path).expect("the file is still there"),
-                "original",
-                "the file is still there after the last of them"
-            );
+                assert_eq!(
+                    std::fs::read_to_string(&path).expect("the file is still there"),
+                    "original",
+                    "the file is still there after the last of them"
+                );
 
-            // The walk is a refinement, not the whole rule: a function that only
-            // answers a value is still describable, through the same door.
-            let lines = repl
-                .type_answer("map([1, 2], keep)")
-                .expect("mapping a function that only answers is a question with an answer");
-            assert!(
-                lines[0].contains("value: [1, 2]"),
-                "and it answers: {:?}",
-                lines
-            );
+                // The walk is a refinement, not the whole rule: a function that only
+                // answers a value is still describable, through the same door.
+                let lines = repl
+                    .type_answer("map([1, 2], keep)")
+                    .expect("mapping a function that only answers is a question with an answer");
+                assert!(
+                    lines[0].contains("value: [1, 2]"),
+                    "and it answers: {:?}",
+                    lines
+                );
+            }
+            crate::value::collect_cycles();
         }
 
         /// The refusal belongs to the *question*, and to nothing else.
@@ -9292,26 +9334,29 @@ mod tests {
         #[test]
         fn edge_a_reset_forgets_the_lines_of_the_bindings_it_forgets() {
             let _serial = crate::value::cycle_test_lock();
-            let mut repl = session_with_bindings();
-            assert!(
-                repl.which_answer("counter")
-                    .contains(&"counter: session binding".to_string()),
-                "premise: the binding is reported before the reset"
-            );
+            {
+                let mut repl = session_with_bindings();
+                assert!(
+                    repl.which_answer("counter")
+                        .contains(&"counter: session binding".to_string()),
+                    "premise: the binding is reported before the reset"
+                );
 
-            repl.reset_session();
+                repl.reset_session();
 
-            let answer = repl.which_answer("counter").join("\n");
-            assert_eq!(answer, "counter: unknown", "a reset session holds nothing");
-            assert!(
-                !answer.contains("<session>"),
-                "and there is no line left to point at: {}",
-                answer
-            );
-            assert!(
-                repl.type_answer("counter").is_err(),
-                "and the value is gone with the binding"
-            );
+                let answer = repl.which_answer("counter").join("\n");
+                assert_eq!(answer, "counter: unknown", "a reset session holds nothing");
+                assert!(
+                    !answer.contains("<session>"),
+                    "and there is no line left to point at: {}",
+                    answer
+                );
+                assert!(
+                    repl.type_answer("counter").is_err(),
+                    "and the value is gone with the binding"
+                );
+            }
+            crate::value::collect_cycles();
         }
 
         /// One `import` binds three names here — two modules and an alias — and
@@ -9417,19 +9462,22 @@ mod tests {
         #[test]
         fn type_answers_about_an_expression_the_session_never_bound() {
             let _serial = crate::value::cycle_test_lock();
-            let mut repl = session_with_bindings();
+            {
+                let mut repl = session_with_bindings();
 
-            let lines = repl
-                .type_answer("[1, 2]")
-                .expect("a literal is an expression, not a name to look up");
-            let joined = lines.join("\n");
+                let lines = repl
+                    .type_answer("[1, 2]")
+                    .expect("a literal is an expression, not a name to look up");
+                let joined = lines.join("\n");
 
-            assert!(joined.contains("value: [1, 2]"), "{:?}", lines);
-            assert!(
-                joined.contains("evaluated at the prompt"),
-                "a literal was written in the command, so no other span is true: {:?}",
-                lines
-            );
+                assert!(joined.contains("value: [1, 2]"), "{:?}", lines);
+                assert!(
+                    joined.contains("evaluated at the prompt"),
+                    "a literal was written in the command, so no other span is true: {:?}",
+                    lines
+                );
+            }
+            crate::value::collect_cycles();
         }
 
         /// A `.type` over something the session cannot evaluate is *that* error,
@@ -9440,58 +9488,61 @@ mod tests {
         #[test]
         fn edge_type_reports_the_sessions_own_errors_and_survives_them() {
             let _serial = crate::value::cycle_test_lock();
-            let mut repl = session_with_bindings();
+            {
+                let mut repl = session_with_bindings();
 
-            for (expression, needle) in [
-                ("1 + \"a\"", "Cannot add non-numbers"),
-                ("\"abc", "Unterminated string"),
-                ("1 / 0", "Division by zero"),
-                // One past the end, on a value nobody has indexed before: `.type`
-                // evaluates the expression, so an out-of-bounds index reaches the
-                // session's own bounds check and has to come back as its message.
-                ("[1][9]", "Index 9 is out of bounds"),
-            ] {
-                let error = repl.type_answer(expression).unwrap_err();
+                for (expression, needle) in [
+                    ("1 + \"a\"", "Cannot add non-numbers"),
+                    ("\"abc", "Unterminated string"),
+                    ("1 / 0", "Division by zero"),
+                    // One past the end, on a value nobody has indexed before: `.type`
+                    // evaluates the expression, so an out-of-bounds index reaches the
+                    // session's own bounds check and has to come back as its message.
+                    ("[1][9]", "Index 9 is out of bounds"),
+                ] {
+                    let error = repl.type_answer(expression).unwrap_err();
+                    assert!(
+                        error.contains(needle),
+                        "{:?} fails with {:?}, got {:?}",
+                        expression,
+                        needle,
+                        error
+                    );
+                }
+
+                // The other end of the same rule, and it is the one that is easy to
+                // assume: a negative index is *not* out of bounds. SPEC.md §"List
+                // Operations" makes it count from the end, so `-1` is the last item.
+                // `.type` reports that value rather than refusing it, and pinning it
+                // here is what stops a later "fix" turning it into an error.
+                let last = repl
+                    .type_answer("[1, 2, 3][-1]")
+                    .expect("-1 names an element");
                 assert!(
-                    error.contains(needle),
-                    "{:?} fails with {:?}, got {:?}",
-                    expression,
-                    needle,
-                    error
+                    last[0].contains("value: 3"),
+                    "index -1 counts from the end: {:?}",
+                    last
+                );
+                let first = repl
+                    .type_answer("[1, 2, 3][0]")
+                    .expect("index 0 is the first");
+                assert!(
+                    first[0].contains("value: 1"),
+                    "and index 0 is the first: {:?}",
+                    first
+                );
+
+                assert!(
+                    repl.type_answer("counter").is_ok(),
+                    "a question the session can answer still is answered afterwards"
+                );
+                assert!(
+                    repl.which_answer("counter")
+                        .contains(&"counter: session binding".to_string()),
+                    "and the session is not a fresh one: the binding is still here"
                 );
             }
-
-            // The other end of the same rule, and it is the one that is easy to
-            // assume: a negative index is *not* out of bounds. SPEC.md §"List
-            // Operations" makes it count from the end, so `-1` is the last item.
-            // `.type` reports that value rather than refusing it, and pinning it
-            // here is what stops a later "fix" turning it into an error.
-            let last = repl
-                .type_answer("[1, 2, 3][-1]")
-                .expect("-1 names an element");
-            assert!(
-                last[0].contains("value: 3"),
-                "index -1 counts from the end: {:?}",
-                last
-            );
-            let first = repl
-                .type_answer("[1, 2, 3][0]")
-                .expect("index 0 is the first");
-            assert!(
-                first[0].contains("value: 1"),
-                "and index 0 is the first: {:?}",
-                first
-            );
-
-            assert!(
-                repl.type_answer("counter").is_ok(),
-                "a question the session can answer still is answered afterwards"
-            );
-            assert!(
-                repl.which_answer("counter")
-                    .contains(&"counter: session binding".to_string()),
-                "and the session is not a fresh one: the binding is still here"
-            );
+            crate::value::collect_cycles();
         }
 
         /// A name nothing binds is an error from the session's own analyzer, not
@@ -9499,22 +9550,25 @@ mod tests {
         #[test]
         fn edge_type_of_an_unknown_name_is_a_clean_error() {
             let _serial = crate::value::cycle_test_lock();
-            let mut repl = session_with_bindings();
+            {
+                let mut repl = session_with_bindings();
 
-            let error = repl
-                .type_answer("nosuchname")
-                .expect_err("a name nothing binds cannot be typed");
+                let error = repl
+                    .type_answer("nosuchname")
+                    .expect_err("a name nothing binds cannot be typed");
 
-            assert!(
-                error.contains("nosuchname"),
-                "the error names what could not be found: {}",
-                error
-            );
-            assert!(
-                error.starts_with("Error:"),
-                "and is reported as the error it is: {}",
-                error
-            );
+                assert!(
+                    error.contains("nosuchname"),
+                    "the error names what could not be found: {}",
+                    error
+                );
+                assert!(
+                    error.starts_with("Error:"),
+                    "and is reported as the error it is: {}",
+                    error
+                );
+            }
+            crate::value::collect_cycles();
         }
 
         /// `.type` with nothing after it is the parser's missing-argument report,
@@ -9586,42 +9640,45 @@ mod tests {
         #[test]
         fn which_tells_a_stdlib_member_from_a_modules_own_member() {
             let _serial = crate::value::cycle_test_lock();
-            let mut repl = Repl::new();
-            feed(&mut repl, &["import MathUtils"]);
+            {
+                let mut repl = Repl::new();
+                feed(&mut repl, &["import MathUtils"]);
 
-            let stdlib_member = repl.which_answer("files.read").join("\n");
-            assert!(
-                stdlib_member.contains("module member")
-                    && !stdlib_member.contains("session module member"),
-                "a stdlib member is in the registry, not in this session: {}",
-                stdlib_member
-            );
-            assert!(
-                stdlib_member.contains("callable as files.read"),
-                "and it is named the way a program writes it: {}",
-                stdlib_member
-            );
+                let stdlib_member = repl.which_answer("files.read").join("\n");
+                assert!(
+                    stdlib_member.contains("module member")
+                        && !stdlib_member.contains("session module member"),
+                    "a stdlib member is in the registry, not in this session: {}",
+                    stdlib_member
+                );
+                assert!(
+                    stdlib_member.contains("callable as files.read"),
+                    "and it is named the way a program writes it: {}",
+                    stdlib_member
+                );
 
-            let own = repl.which_answer("MathUtils.circle_area").join("\n");
-            assert!(
-                own.contains("session module member"),
-                "a member of a module this session imported is the session's own: {}",
-                own
-            );
-            assert!(
-                own.contains("of module MathUtils"),
-                "and names the module it belongs to: {}",
-                own
-            );
+                let own = repl.which_answer("MathUtils.circle_area").join("\n");
+                assert!(
+                    own.contains("session module member"),
+                    "a member of a module this session imported is the session's own: {}",
+                    own
+                );
+                assert!(
+                    own.contains("of module MathUtils"),
+                    "and names the module it belongs to: {}",
+                    own
+                );
 
-            // The module name itself is a binding, and the line that made it is
-            // the `import`.
-            let module = repl.which_answer("MathUtils").join("\n");
-            assert!(
-                module.contains("session binding") && module.contains("import MathUtils"),
-                "the module is bound by the import that reached it: {}",
-                module
-            );
+                // The module name itself is a binding, and the line that made it is
+                // the `import`.
+                let module = repl.which_answer("MathUtils").join("\n");
+                assert!(
+                    module.contains("session binding") && module.contains("import MathUtils"),
+                    "the module is bound by the import that reached it: {}",
+                    module
+                );
+            }
+            crate::value::collect_cycles();
         }
 
         /// A re-`set` of a name already bound reports the line the *new* value was
@@ -9798,27 +9855,30 @@ mod tests {
         #[test]
         fn edge_sighelp_of_an_empty_name_and_of_a_session_function() {
             let _serial = crate::value::cycle_test_lock();
-            let repl = session_with_bindings();
+            {
+                let repl = session_with_bindings();
 
-            assert!(
-                repl.sighelp_answer("").is_err(),
-                "an empty name is not a builtin with no parameters"
-            );
+                assert!(
+                    repl.sighelp_answer("").is_err(),
+                    "an empty name is not a builtin with no parameters"
+                );
 
-            let answer = repl
-                .sighelp_answer("double")
-                .expect("a function the session declared is a call it can make")
-                .join("\n");
-            assert!(
-                answer.contains("parameters: n"),
-                "the declared parameters are the shape: {}",
-                answer
-            );
-            assert!(
-                answer.contains("arity:       1"),
-                "and how many of them there are: {}",
-                answer
-            );
+                let answer = repl
+                    .sighelp_answer("double")
+                    .expect("a function the session declared is a call it can make")
+                    .join("\n");
+                assert!(
+                    answer.contains("parameters: n"),
+                    "the declared parameters are the shape: {}",
+                    answer
+                );
+                assert!(
+                    answer.contains("arity:       1"),
+                    "and how many of them there are: {}",
+                    answer
+                );
+            }
+            crate::value::collect_cycles();
         }
 
         /// Every new command is in `:help`. The help text is built from the table,
@@ -10246,23 +10306,26 @@ mod tests {
         #[test]
         fn edge_a_printing_command_does_not_change_the_session() {
             let _serial = crate::value::cycle_test_lock();
-            let mut repl = Repl::new();
-            feed(
-                &mut repl,
-                &[
-                    "set counter to 1",
-                    "to bump()\n    set counter to counter + 1\n    return counter\nend",
-                ],
-            );
+            {
+                let mut repl = Repl::new();
+                feed(
+                    &mut repl,
+                    &[
+                        "set counter to 1",
+                        "to bump()\n    set counter to counter + 1\n    return counter\nend",
+                    ],
+                );
 
-            let shown = repl.pretty_answer("bump()").expect("a call is showable");
+                let shown = repl.pretty_answer("bump()").expect("a call is showable");
 
-            assert_eq!(shown, "2", "the value the call answered");
-            assert_eq!(
-                repl.lookup("counter").cloned(),
-                Some(Value::Number(1.0)),
-                "and the session's own counter is the one it had before the question"
-            );
+                assert_eq!(shown, "2", "the value the call answered");
+                assert_eq!(
+                    repl.lookup("counter").cloned(),
+                    Some(Value::Number(1.0)),
+                    "and the session's own counter is the one it had before the question"
+                );
+            }
+            crate::value::collect_cycles();
         }
 
         /// Every new command is in `:help`, and offered by the completer: a
@@ -10499,29 +10562,32 @@ mod tests {
         #[test]
         fn edge_a_bytecode_import_joins_the_walker_context_on_a_switch() {
             let _serial = crate::value::cycle_test_lock();
-            let mut repl = Repl::new();
-            feed(
-                &mut repl,
-                &[".vm bytecode", "import MathUtils as M", ".vm walker"],
-            );
+            {
+                let mut repl = Repl::new();
+                feed(
+                    &mut repl,
+                    &[".vm bytecode", "import MathUtils as M", ".vm walker"],
+                );
 
-            let imports = repl.vm.imported_modules();
-            assert!(
-                imports.contains(&("M".to_string(), "MathUtils".to_string())),
-                "the alias still names its module after the switch: {imports:?}"
-            );
-            let members = repl.vm.module_member_values("MathUtils");
-            assert!(
+                let imports = repl.vm.imported_modules();
+                assert!(
+                    imports.contains(&("M".to_string(), "MathUtils".to_string())),
+                    "the alias still names its module after the switch: {imports:?}"
+                );
+                let members = repl.vm.module_member_values("MathUtils");
+                assert!(
                 members.iter().any(|(name, _)| name == "circle_area"),
                 "and the module's members are read from the program it was loaded from:                  {members:?}"
             );
-            assert!(
-                !repl
-                    .session_bindings()
-                    .iter()
-                    .any(|(name, _)| name.contains("MathUtils_")),
-                "the qualified spelling is context, not a session binding"
-            );
+                assert!(
+                    !repl
+                        .session_bindings()
+                        .iter()
+                        .any(|(name, _)| name.contains("MathUtils_")),
+                    "the qualified spelling is context, not a session binding"
+                );
+            }
+            crate::value::collect_cycles();
         }
 
         /// Objects are context too. A declaration made on the bytecode side is
@@ -10530,28 +10596,31 @@ mod tests {
         #[test]
         fn edge_a_bytecode_object_joins_the_walker_context_on_a_switch() {
             let _serial = crate::value::cycle_test_lock();
-            let mut repl = Repl::new();
-            feed(
-                &mut repl,
-                &[
-                    ".vm bytecode",
-                    "object Counter",
-                    "    has count default 0",
-                    "    to bump()",
-                    "        set this.count to this.count + 1",
-                    "    end",
-                    "end",
-                    ".vm walker",
-                ],
-            );
+            {
+                let mut repl = Repl::new();
+                feed(
+                    &mut repl,
+                    &[
+                        ".vm bytecode",
+                        "object Counter",
+                        "    has count default 0",
+                        "    to bump()",
+                        "        set this.count to this.count + 1",
+                        "    end",
+                        "end",
+                        ".vm walker",
+                    ],
+                );
 
-            let (fields, methods) = repl
-                .vm
-                .object_type_members("Counter")
-                .expect("the object declaration crossed the switch");
+                let (fields, methods) = repl
+                    .vm
+                    .object_type_members("Counter")
+                    .expect("the object declaration crossed the switch");
 
-            assert_eq!(fields, vec!["count".to_string()]);
-            assert_eq!(methods, vec!["bump".to_string()]);
+                assert_eq!(fields, vec!["count".to_string()]);
+                assert_eq!(methods, vec!["bump".to_string()]);
+            }
+            crate::value::collect_cycles();
         }
 
         /// A Walker session with aliases writes an engine record because a state
@@ -10606,54 +10675,57 @@ mod tests {
         #[test]
         fn edge_engine_specific_failure_names_the_engine_and_exact_column() {
             let _serial = crate::value::cycle_test_lock();
-            // The two engines run the same failing program and each names
-            // itself beside the same failure at the same exact source column.
-            // The program is run once on each engine so the test cannot pass on
-            // one engine twice.
-            let program = "to f(n)\n    give back sqrt(\"x\")\nend\nsay f(1)";
-            let mut repl = Repl::new();
+            {
+                // The two engines run the same failing program and each names
+                // itself beside the same failure at the same exact source column.
+                // The program is run once on each engine so the test cannot pass on
+                // one engine twice.
+                let program = "to f(n)\n    give back sqrt(\"x\")\nend\nsay f(1)";
+                let mut repl = Repl::new();
 
-            assert!(repl.handle_command(".vm bytecode"));
-            repl.execute_line(program);
-            assert_eq!(repl.last_engine(), Engine::Bytecode);
-            let bytecode = repl
-                .transcript
-                .exchanges()
-                .last()
-                .expect("the failed run was recorded")
-                .output
-                .join("\n");
-            assert!(
-                bytecode.contains("Error [bytecode VM]:"),
-                "the bytecode engine is named beside its failure: {bytecode}"
-            );
-            assert!(
-                bytecode.contains("2:5"),
-                "and the failure names the failing statement's column: {bytecode}"
-            );
+                assert!(repl.handle_command(".vm bytecode"));
+                repl.execute_line(program);
+                assert_eq!(repl.last_engine(), Engine::Bytecode);
+                let bytecode = repl
+                    .transcript
+                    .exchanges()
+                    .last()
+                    .expect("the failed run was recorded")
+                    .output
+                    .join("\n");
+                assert!(
+                    bytecode.contains("Error [bytecode VM]:"),
+                    "the bytecode engine is named beside its failure: {bytecode}"
+                );
+                assert!(
+                    bytecode.contains("2:5"),
+                    "and the failure names the failing statement's column: {bytecode}"
+                );
 
-            assert!(repl.handle_command(".vm walker"));
-            repl.execute_line(program);
-            assert_eq!(repl.last_engine(), Engine::Walker);
-            let walker = repl
-                .transcript
-                .exchanges()
-                .last()
-                .expect("the second failed run was recorded")
-                .output
-                .join("\n");
-            assert!(
-                walker.contains("Error [tree-walking interpreter]:"),
-                "the tree-walker is named beside its failure: {walker}"
-            );
-            assert!(
-                walker.contains("2:5"),
-                "and it places the failure at the same exact column: {walker}"
-            );
-            assert_ne!(
-                bytecode, walker,
-                "each engine names itself in its diagnostic"
-            );
+                assert!(repl.handle_command(".vm walker"));
+                repl.execute_line(program);
+                assert_eq!(repl.last_engine(), Engine::Walker);
+                let walker = repl
+                    .transcript
+                    .exchanges()
+                    .last()
+                    .expect("the second failed run was recorded")
+                    .output
+                    .join("\n");
+                assert!(
+                    walker.contains("Error [tree-walking interpreter]:"),
+                    "the tree-walker is named beside its failure: {walker}"
+                );
+                assert!(
+                    walker.contains("2:5"),
+                    "and it places the failure at the same exact column: {walker}"
+                );
+                assert_ne!(
+                    bytecode, walker,
+                    "each engine names itself in its diagnostic"
+                );
+            }
+            crate::value::collect_cycles();
         }
 
         #[test]
@@ -11895,52 +11967,55 @@ mod tests {
         #[test]
         fn edge_a_failing_expression_reports_its_error_once_and_runs_once() {
             let _serial = crate::value::cycle_test_lock();
-            let mut repl = Repl::new();
-            feed(
-                &mut repl,
-                &[
-                    "set hits to 0",
-                    "to bump()\n    set hits to hits + 1\n    give back 1 / 0\nend",
-                ],
-            );
+            {
+                let mut repl = Repl::new();
+                feed(
+                    &mut repl,
+                    &[
+                        "set hits to 0",
+                        "to bump()\n    set hits to hits + 1\n    give back 1 / 0\nend",
+                    ],
+                );
 
-            let error = repl
-                .time_answer("bump() 10 times")
-                .expect_err("dividing by zero is not something :time can time");
+                let error = repl
+                    .time_answer("bump() 10 times")
+                    .expect_err("dividing by zero is not something :time can time");
 
-            assert!(
-                error.contains("Error"),
-                "the underlying error, not a silent success: {}",
-                error
-            );
-            assert_eq!(
-                repl.lookup("hits").cloned(),
-                Some(Value::Number(1.0)),
-                "the failing run happened once and the loop stopped, rather than \
+                assert!(
+                    error.contains("Error"),
+                    "the underlying error, not a silent success: {}",
+                    error
+                );
+                assert_eq!(
+                    repl.lookup("hits").cloned(),
+                    Some(Value::Number(1.0)),
+                    "the failing run happened once and the loop stopped, rather than \
                  timing the same failure ten times"
-            );
+                );
 
-            // And the command reaches the session rather than being handed to the
-            // parser as source: `.time bump()` is not Redblue, so a `.time` the
-            // table never heard of would have run nothing at all and left the
-            // counter where it was.
-            let mut dispatched = Repl::new();
-            feed(
-                &mut dispatched,
-                &[
-                    "set hits to 0",
-                    "to bump()\n    set hits to hits + 1\n    give back 1 / 0\nend",
-                ],
-            );
-            assert!(
-                dispatched.handle_command(".time bump() 10 times"),
-                "`.time` is dispatched as a command"
-            );
-            assert_eq!(
-                dispatched.lookup("hits").cloned(),
-                Some(Value::Number(1.0)),
-                "the dispatched command ran the failing expression once, as well"
-            );
+                // And the command reaches the session rather than being handed to the
+                // parser as source: `.time bump()` is not Redblue, so a `.time` the
+                // table never heard of would have run nothing at all and left the
+                // counter where it was.
+                let mut dispatched = Repl::new();
+                feed(
+                    &mut dispatched,
+                    &[
+                        "set hits to 0",
+                        "to bump()\n    set hits to hits + 1\n    give back 1 / 0\nend",
+                    ],
+                );
+                assert!(
+                    dispatched.handle_command(".time bump() 10 times"),
+                    "`.time` is dispatched as a command"
+                );
+                assert_eq!(
+                    dispatched.lookup("hits").cloned(),
+                    Some(Value::Number(1.0)),
+                    "the dispatched command ran the failing expression once, as well"
+                );
+            }
+            crate::value::collect_cycles();
         }
 
         /// Both commands insist on an expression, and the report says which one
@@ -13193,19 +13268,22 @@ mod tests {
         #[test]
         fn every_tutorial_snippet_is_a_program_the_session_runs() {
             let _serial = crate::value::cycle_test_lock();
-            let mut repl = Repl::new();
+            {
+                let mut repl = Repl::new();
 
-            for (index, step) in TUTORIAL.iter().enumerate() {
-                let outcome = repl.run_code(step.snippet);
-                assert!(
-                    outcome.is_ok(),
-                    "step {} ({}) shows {:?}, which the session refused: {:?}",
-                    index + 1,
-                    step.title,
-                    step.snippet,
-                    outcome.err()
-                );
+                for (index, step) in TUTORIAL.iter().enumerate() {
+                    let outcome = repl.run_code(step.snippet);
+                    assert!(
+                        outcome.is_ok(),
+                        "step {} ({}) shows {:?}, which the session refused: {:?}",
+                        index + 1,
+                        step.title,
+                        step.snippet,
+                        outcome.err()
+                    );
+                }
             }
+            crate::value::collect_cycles();
         }
 
         /// Colour is drawn over the numbering, never instead of it: with colour
@@ -13334,25 +13412,28 @@ mod tests {
         #[test]
         fn edge_every_step_of_the_tour_can_be_walked_by_typing_it() {
             let _serial = crate::value::cycle_test_lock();
-            let mut repl = Repl::new();
-            feed(&mut repl, &[":tutorial"]);
+            {
+                let mut repl = Repl::new();
+                feed(&mut repl, &[":tutorial"]);
 
-            for (index, step) in TUTORIAL.iter().enumerate() {
+                for (index, step) in TUTORIAL.iter().enumerate() {
+                    assert_eq!(
+                        repl.tutorial_step,
+                        Some(index),
+                        "the reader is on step {} before typing it: {:?}",
+                        index + 1,
+                        step.title
+                    );
+                    let lines: Vec<&str> = step.snippet.lines().collect();
+                    feed(&mut repl, &lines);
+                }
+
                 assert_eq!(
-                    repl.tutorial_step,
-                    Some(index),
-                    "the reader is on step {} before typing it: {:?}",
-                    index + 1,
-                    step.title
+                    repl.tutorial_step, None,
+                    "and a tour walked to its end is over"
                 );
-                let lines: Vec<&str> = step.snippet.lines().collect();
-                feed(&mut repl, &lines);
             }
-
-            assert_eq!(
-                repl.tutorial_step, None,
-                "and a tour walked to its end is over"
-            );
+            crate::value::collect_cycles();
         }
 
         /// The tour ends where it says it ends: the last step's hint is the last
@@ -14949,42 +15030,45 @@ mod tests {
         #[test]
         fn environment_has_session_import_and_builtin_sections() {
             let _serial = crate::value::cycle_test_lock();
-            let mut repl = Repl::new();
-            feed(&mut repl, &["set greeting to \"hi\"", "import MathUtils"]);
+            {
+                let mut repl = Repl::new();
+                feed(&mut repl, &["set greeting to \"hi\"", "import MathUtils"]);
 
-            let lines = repl.environment_lines();
+                let lines = repl.environment_lines();
 
-            let session = section(&lines, "session");
-            assert!(
-                session.iter().any(|row| row == "greeting = hi (text)"),
-                "the session's own binding is in the session section: {session:?}"
-            );
+                let session = section(&lines, "session");
+                assert!(
+                    session.iter().any(|row| row == "greeting = hi (text)"),
+                    "the session's own binding is in the session section: {session:?}"
+                );
 
-            let imports = section(&lines, "imports");
-            assert!(
-                imports.iter().any(|row| row == "MathUtils"),
-                "the imported module names itself: {imports:?}"
-            );
-            assert!(
-                imports
-                    .iter()
-                    .any(|row| row.starts_with("MathUtils.circle_area (function)")),
-                "and its published members are under it: {imports:?}"
-            );
-            assert!(
-                imports.iter().any(|row| row == "MathUtils.PI (number)"),
-                "a published constant is a member too: {imports:?}"
-            );
-            assert!(
-                imports.iter().any(|row| row == "MathUtils.TAU (number)"),
-                "and so is every other constant it publishes: {imports:?}"
-            );
+                let imports = section(&lines, "imports");
+                assert!(
+                    imports.iter().any(|row| row == "MathUtils"),
+                    "the imported module names itself: {imports:?}"
+                );
+                assert!(
+                    imports
+                        .iter()
+                        .any(|row| row.starts_with("MathUtils.circle_area (function)")),
+                    "and its published members are under it: {imports:?}"
+                );
+                assert!(
+                    imports.iter().any(|row| row == "MathUtils.PI (number)"),
+                    "a published constant is a member too: {imports:?}"
+                );
+                assert!(
+                    imports.iter().any(|row| row == "MathUtils.TAU (number)"),
+                    "and so is every other constant it publishes: {imports:?}"
+                );
 
-            let builtins = section(&lines, "builtins");
-            assert!(
-                builtins.iter().any(|row| row == "abs (builtin)"),
-                "the builtins section is read from the registry: {builtins:?}"
-            );
+                let builtins = section(&lines, "builtins");
+                assert!(
+                    builtins.iter().any(|row| row == "abs (builtin)"),
+                    "the builtins section is read from the registry: {builtins:?}"
+                );
+            }
+            crate::value::collect_cycles();
         }
 
         /// Two modules whose names share a prefix are two modules. The members
@@ -15241,82 +15325,88 @@ mod tests {
         #[test]
         fn edge_dir_on_an_object_shows_its_type_fields_and_methods() {
             let _serial = crate::value::cycle_test_lock();
-            let mut repl = Repl::new();
-            feed(
-                &mut repl,
-                &[
-                    "object Counter",
-                    "    has count default 0",
-                    "    to bump()",
-                    "        set this.count to this.count + 1",
-                    "    end",
-                    "end",
-                    "set c to Counter",
-                ],
-            );
+            {
+                let mut repl = Repl::new();
+                feed(
+                    &mut repl,
+                    &[
+                        "object Counter",
+                        "    has count default 0",
+                        "    to bump()",
+                        "        set this.count to this.count + 1",
+                        "    end",
+                        "end",
+                        "set c to Counter",
+                    ],
+                );
 
-            let dir = repl
-                .dir_answer("Counter")
-                .expect("Counter is an object value");
-            assert!(
-                dir.iter().any(|line| line == "kind: object"),
-                "the value's kind is object: {dir:?}"
-            );
-            assert!(
-                dir.iter().any(|line| line == "type: Counter"),
-                "its declared type is named: {dir:?}"
-            );
-            assert!(
-                dir.iter().any(|line| line == "  count: number = 0"),
-                "its field is shown with kind and value: {dir:?}"
-            );
-            assert!(
-                dir.iter().any(|line| line == "  bump"),
-                "and its method is listed: {dir:?}"
-            );
-            assert_eq!(
-                repl.lookup("Counter").map(Value::type_name),
-                Some("record"),
-                "describing the object did not change it"
-            );
+                let dir = repl
+                    .dir_answer("Counter")
+                    .expect("Counter is an object value");
+                assert!(
+                    dir.iter().any(|line| line == "kind: object"),
+                    "the value's kind is object: {dir:?}"
+                );
+                assert!(
+                    dir.iter().any(|line| line == "type: Counter"),
+                    "its declared type is named: {dir:?}"
+                );
+                assert!(
+                    dir.iter().any(|line| line == "  count: number = 0"),
+                    "its field is shown with kind and value: {dir:?}"
+                );
+                assert!(
+                    dir.iter().any(|line| line == "  bump"),
+                    "and its method is listed: {dir:?}"
+                );
+                assert_eq!(
+                    repl.lookup("Counter").map(Value::type_name),
+                    Some("record"),
+                    "describing the object did not change it"
+                );
+            }
+            crate::value::collect_cycles();
         }
 
         #[test]
         fn edge_dir_recognises_an_object_instance_bound_to_another_name() {
             let _serial = crate::value::cycle_test_lock();
-            let mut repl = Repl::new();
-            feed(
-                &mut repl,
-                &[
-                    "object Counter",
-                    "    has count default 0",
-                    "    to bump()",
-                    "        set this.count to this.count + 1",
-                    "    end",
-                    "end",
-                    "set c to Counter",
-                ],
-            );
+            {
+                let mut repl = Repl::new();
+                feed(
+                    &mut repl,
+                    &[
+                        "object Counter",
+                        "    has count default 0",
+                        "    to bump()",
+                        "        set this.count to this.count + 1",
+                        "    end",
+                        "end",
+                        "set c to Counter",
+                    ],
+                );
 
-            let dir = repl
-                .dir_answer("c")
-                .expect("a copy of an object is still a value to describe");
-            assert!(
-                dir.iter().any(|line| line == "kind: object"),
-                "the instance is recognised by its shape, not its binding name: {dir:?}"
-            );
-            assert!(
-                dir.iter().any(|line| line == "type: Counter"),
-                "the declared type is recovered from the shape: {dir:?}"
-            );
-            assert!(
-                dir.iter().any(|line| line == "  count: number = 0"),
-                "its field is still shown: {dir:?}"
-            );
-            assert!(
-                dir.iter().any(|line| line == "  bump"),
-                "and its methods are not lost with the binding name: {dir:?}"
-            );
+                let dir = repl
+                    .dir_answer("c")
+                    .expect("a copy of an object is still a value to describe");
+                assert!(
+                    dir.iter().any(|line| line == "kind: object"),
+                    "the instance is recognised by its shape, not its binding name: {dir:?}"
+                );
+                assert!(
+                    dir.iter().any(|line| line == "type: Counter"),
+                    "the declared type is recovered from the shape: {dir:?}"
+                );
+                assert!(
+                    dir.iter().any(|line| line == "  count: number = 0"),
+                    "its field is still shown: {dir:?}"
+                );
+                assert!(
+                    dir.iter().any(|line| line == "  bump"),
+                    "and its methods are not lost with the binding name: {dir:?}"
+                );
+            }
+            crate::value::collect_cycles();
         }
 
         #[test]
@@ -15401,67 +15491,70 @@ mod tests {
         #[test]
         fn edge_fiber_handle_inspection_does_not_leak_the_marker_name() {
             let _serial = crate::value::cycle_test_lock();
-            let lines = &[
-                "set f to fiber.spawn(to () give back 1 end)",
-                "set marker to f.__fiber_handle",
-            ];
-            let mut first = Repl::new();
-            let mut second = Repl::new();
-            feed(&mut first, lines);
-            feed(&mut second, lines);
+            {
+                let lines = &[
+                    "set f to fiber.spawn(to () give back 1 end)",
+                    "set marker to f.__fiber_handle",
+                ];
+                let mut first = Repl::new();
+                let mut second = Repl::new();
+                feed(&mut first, lines);
+                feed(&mut second, lines);
 
-            let first_dir = first
-                .dir_answer("marker")
-                .expect("the marker is a value to describe");
-            let second_dir = second
-                .dir_answer("marker")
-                .expect("the marker is a value to describe");
-            assert_eq!(
-                first_dir, second_dir,
-                "two sessions must describe a fiber marker identically"
-            );
-            assert!(
-                first_dir.iter().any(|line| line == "kind: object"),
-                "the marker is still an object: {first_dir:?}"
-            );
-            assert!(
-                first_dir
-                    .iter()
-                    .all(|line| line != "type: __fiber_handle_marker"),
-                "the internal marker tag is not a user-facing type: {first_dir:?}"
-            );
-            assert!(
-                first_dir
-                    .iter()
-                    .all(|line| !line.contains("__fiber_handle_marker")),
-                "the marker name must not appear in .dir: {first_dir:?}"
-            );
+                let first_dir = first
+                    .dir_answer("marker")
+                    .expect("the marker is a value to describe");
+                let second_dir = second
+                    .dir_answer("marker")
+                    .expect("the marker is a value to describe");
+                assert_eq!(
+                    first_dir, second_dir,
+                    "two sessions must describe a fiber marker identically"
+                );
+                assert!(
+                    first_dir.iter().any(|line| line == "kind: object"),
+                    "the marker is still an object: {first_dir:?}"
+                );
+                assert!(
+                    first_dir
+                        .iter()
+                        .all(|line| line != "type: __fiber_handle_marker"),
+                    "the internal marker tag is not a user-facing type: {first_dir:?}"
+                );
+                assert!(
+                    first_dir
+                        .iter()
+                        .all(|line| !line.contains("__fiber_handle_marker")),
+                    "the marker name must not appear in .dir: {first_dir:?}"
+                );
 
-            let first_types = first.types_lines();
-            let second_types = second.types_lines();
-            assert_eq!(
-                first_types, second_types,
-                "two sessions must list the same shapes for a fiber handle"
-            );
-            assert!(
-                first_types
-                    .iter()
-                    .all(|line| !line.contains("__fiber_handle_marker")),
-                "the marker name must not appear in .types: {first_types:?}"
-            );
+                let first_types = first.types_lines();
+                let second_types = second.types_lines();
+                assert_eq!(
+                    first_types, second_types,
+                    "two sessions must list the same shapes for a fiber handle"
+                );
+                assert!(
+                    first_types
+                        .iter()
+                        .all(|line| !line.contains("__fiber_handle_marker")),
+                    "the marker name must not appear in .types: {first_types:?}"
+                );
 
-            let first_mem = first.memory_answer();
-            let second_mem = second.memory_answer();
-            assert_eq!(
-                first_mem, second_mem,
-                "a handle's byte weight must not depend on the internal allocation tag"
-            );
-            assert!(
-                first_mem
-                    .iter()
-                    .all(|line| !line.contains("__fiber_handle_marker")),
-                "the marker name must not appear in .mem: {first_mem:?}"
-            );
+                let first_mem = first.memory_answer();
+                let second_mem = second.memory_answer();
+                assert_eq!(
+                    first_mem, second_mem,
+                    "a handle's byte weight must not depend on the internal allocation tag"
+                );
+                assert!(
+                    first_mem
+                        .iter()
+                        .all(|line| !line.contains("__fiber_handle_marker")),
+                    "the marker name must not appear in .mem: {first_mem:?}"
+                );
+            }
+            crate::value::collect_cycles();
         }
     }
 
@@ -16613,19 +16706,22 @@ mod tests {
         #[test]
         fn edge_last_value_is_readable_inside_a_function_body() {
             let _serial = crate::value::cycle_test_lock();
-            let mut repl = Repl::new();
-            repl.execute_code("2 + 3")
-                .expect("the value-producing line runs");
-            repl.execute_code("to recall()\n    give back $_\nend")
-                .expect("the function definition runs");
+            {
+                let mut repl = Repl::new();
+                repl.execute_code("2 + 3")
+                    .expect("the value-producing line runs");
+                repl.execute_code("to recall()\n    give back $_\nend")
+                    .expect("the function definition runs");
 
-            assert_eq!(
-                repl.execute_code("recall()")
-                    .expect("the function body reads the session's last value")
-                    .to_string(),
-                "5",
-                "$_ is the same value inside a nested function scope"
-            );
+                assert_eq!(
+                    repl.execute_code("recall()")
+                        .expect("the function body reads the session's last value")
+                        .to_string(),
+                    "5",
+                    "$_ is the same value inside a nested function scope"
+                );
+            }
+            crate::value::collect_cycles();
         }
 
         #[test]
@@ -16673,28 +16769,31 @@ mod tests {
         #[test]
         fn edge_last_value_is_the_latest_success_across_function_calls() {
             let _serial = crate::value::cycle_test_lock();
-            let mut repl = Repl::new();
-            repl.execute_code("to recall()\n    give back $_\nend")
-                .expect("the function definition runs");
-            repl.execute_code("2 + 3")
-                .expect("the first value-producing line runs");
-            assert_eq!(
-                repl.execute_code("recall()")
-                    .expect("the function reads the first last value")
-                    .to_string(),
-                "5",
-                "premise: the function sees the five"
-            );
+            {
+                let mut repl = Repl::new();
+                repl.execute_code("to recall()\n    give back $_\nend")
+                    .expect("the function definition runs");
+                repl.execute_code("2 + 3")
+                    .expect("the first value-producing line runs");
+                assert_eq!(
+                    repl.execute_code("recall()")
+                        .expect("the function reads the first last value")
+                        .to_string(),
+                    "5",
+                    "premise: the function sees the five"
+                );
 
-            repl.execute_code("10 + 20")
-                .expect("the second value-producing line runs");
-            assert_eq!(
-                repl.execute_code("recall()")
-                    .expect("the function reads the newer last value")
-                    .to_string(),
-                "30",
-                "$_ is resolved at call time, not frozen when the function was defined"
-            );
+                repl.execute_code("10 + 20")
+                    .expect("the second value-producing line runs");
+                assert_eq!(
+                    repl.execute_code("recall()")
+                        .expect("the function reads the newer last value")
+                        .to_string(),
+                    "30",
+                    "$_ is resolved at call time, not frozen when the function was defined"
+                );
+            }
+            crate::value::collect_cycles();
         }
     }
 }

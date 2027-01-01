@@ -1266,13 +1266,16 @@ mod tests {
     #[test]
     fn edge_pretty_of_a_function_is_not_null() {
         let _serial = crate::value::cycle_test_lock();
-        let shown = pretty(&function("f")).expect("a function is showable");
+        {
+            let shown = pretty(&function("f")).expect("a function is showable");
 
-        assert_eq!(
-            shown, "<function f>",
-            "a function is written the way the language writes it"
-        );
-        assert_ne!(shown, "null", "and never as the `null` that means nothing");
+            assert_eq!(
+                shown, "<function f>",
+                "a function is written the way the language writes it"
+            );
+            assert_ne!(shown, "null", "and never as the `null` that means nothing");
+        }
+        crate::value::collect_cycles();
     }
 
     /// The same leaf in the JSON renderer: JSON has no literal for a function,
@@ -1281,23 +1284,26 @@ mod tests {
     #[test]
     fn edge_json_of_a_function_is_refused_and_not_null() {
         let _serial = crate::value::cycle_test_lock();
-        let refusal = json(&function("f")).expect_err("JSON cannot hold a function");
+        {
+            let refusal = json(&function("f")).expect_err("JSON cannot hold a function");
 
-        assert!(
-            refusal.starts_with("Error:"),
-            "and it is an error, not a document: {}",
-            refusal
-        );
-        assert!(
-            refusal.contains("function"),
-            "and it names what it cannot write: {}",
-            refusal
-        );
-        assert!(
-            !refusal.trim_end().ends_with("null"),
-            "and it does not answer `null`: {}",
-            refusal
-        );
+            assert!(
+                refusal.starts_with("Error:"),
+                "and it is an error, not a document: {}",
+                refusal
+            );
+            assert!(
+                refusal.contains("function"),
+                "and it names what it cannot write: {}",
+                refusal
+            );
+            assert!(
+                !refusal.trim_end().ends_with("null"),
+                "and it does not answer `null`: {}",
+                refusal
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     /// A builtin and an object are refused the same way, and named for what
@@ -1326,20 +1332,23 @@ mod tests {
     #[test]
     fn edge_a_table_cell_holding_a_function_is_not_null() {
         let _serial = crate::value::cycle_test_lock();
-        let rows = Value::list(vec![record(vec![("f", function("f"))])]);
+        {
+            let rows = Value::list(vec![record(vec![("f", function("f"))])]);
 
-        let shown = table(&rows).expect("a record is a table");
-        let lines = lines(&shown);
+            let shown = table(&rows).expect("a record is a table");
+            let lines = lines(&shown);
 
-        assert_eq!(
-            lines[1], "<function f>",
-            "the cell holds the function's own form"
-        );
-        assert!(
-            !shown.contains("null"),
-            "and never the `null` that means nothing: {}",
-            shown
-        );
+            assert_eq!(
+                lines[1], "<function f>",
+                "the cell holds the function's own form"
+            );
+            assert!(
+                !shown.contains("null"),
+                "and never the `null` that means nothing: {}",
+                shown
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     /// A value nested past the renderers' budget is refused by every one of

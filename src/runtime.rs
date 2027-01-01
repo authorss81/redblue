@@ -8497,49 +8497,52 @@ mod tests {
     #[test]
     fn edge_lru_cache_keys_function_arguments_by_identity() {
         let _serial = crate::value::cycle_test_lock();
-        use crate::value::{CapturedScope, FunctionBody, FunctionValue};
+        {
+            use crate::value::{CapturedScope, FunctionBody, FunctionValue};
 
-        let function = |name: &str| {
-            Value::Function(Box::new(FunctionValue::new(
-                name.to_string(),
-                vec!["x".to_string()],
-                FunctionBody::Statements(Arc::new(Vec::new())),
-                Arc::new(Vec::new()),
-            )))
-        };
-        let first = function("f");
-        let second = function("f");
-        assert_eq!(
-            first, second,
-            "the language's `is` treats two same-shaped functions as equal"
-        );
+            let function = |name: &str| {
+                Value::Function(Box::new(FunctionValue::new(
+                    name.to_string(),
+                    vec!["x".to_string()],
+                    FunctionBody::Statements(Arc::new(Vec::new())),
+                    Arc::new(Vec::new()),
+                )))
+            };
+            let first = function("f");
+            let second = function("f");
+            assert_eq!(
+                first, second,
+                "the language's `is` treats two same-shaped functions as equal"
+            );
 
-        let mut cache = LruCache::new(4);
-        cache.insert_entry(
-            &[first.clone(), Value::Number(1.0)],
-            Value::Number(2.0),
-            CapturedScope::new(),
-        );
-        assert_eq!(
-            cache
-                .get_entry(&[second.clone(), Value::Number(1.0)])
-                .map(|entry| entry.value),
-            None,
-            "a distinct function value must not answer from another's entry"
-        );
+            let mut cache = LruCache::new(4);
+            cache.insert_entry(
+                &[first.clone(), Value::Number(1.0)],
+                Value::Number(2.0),
+                CapturedScope::new(),
+            );
+            assert_eq!(
+                cache
+                    .get_entry(&[second.clone(), Value::Number(1.0)])
+                    .map(|entry| entry.value),
+                None,
+                "a distinct function value must not answer from another's entry"
+            );
 
-        cache.insert_entry(
-            &[Value::list(vec![first]), Value::Number(1.0)],
-            Value::Number(3.0),
-            CapturedScope::new(),
-        );
-        assert_eq!(
-            cache
-                .get_entry(&[Value::list(vec![second]), Value::Number(1.0)])
-                .map(|entry| entry.value),
-            None,
-            "a function nested in a list key is still matched by identity"
-        );
+            cache.insert_entry(
+                &[Value::list(vec![first]), Value::Number(1.0)],
+                Value::Number(3.0),
+                CapturedScope::new(),
+            );
+            assert_eq!(
+                cache
+                    .get_entry(&[Value::list(vec![second]), Value::Number(1.0)])
+                    .map(|entry| entry.value),
+                None,
+                "a function nested in a list key is still matched by identity"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     /// A clock set before 1970 is the one host state that makes every clock
@@ -8847,31 +8850,34 @@ mod tests {
     #[test]
     fn edge_mixed_kind_scan_terminates_on_a_cyclic_record() {
         let _serial = crate::value::cycle_test_lock();
-        let date = Value::Date(Box::new(
-            parse_iso8601("2024-01-15 12:30:00", "test", Span::new(1, 1))
-                .expect("a real date must parse"),
-        ));
-        let left = cyclic_record_holding(date);
-        let right = cyclic_record_holding(Value::Number(1.0));
+        {
+            let date = Value::Date(Box::new(
+                parse_iso8601("2024-01-15 12:30:00", "test", Span::new(1, 1))
+                    .expect("a real date must parse"),
+            ));
+            let left = cyclic_record_holding(date);
+            let right = cyclic_record_holding(Value::Number(1.0));
 
-        let error = equality(Span::new(1, 1), left, right, false)
-            .expect_err("a date inside a cyclic record compared with a number must be refused");
-        let message = match error {
-            Error::Runtime(message, _) => message,
-            other => panic!("expected a Runtime error, got {other:?}"),
-        };
-        assert!(
-            message.contains("date") && message.contains("number"),
-            "the refusal must name both kinds, got `{message}`"
-        );
+            let error = equality(Span::new(1, 1), left, right, false)
+                .expect_err("a date inside a cyclic record compared with a number must be refused");
+            let message = match error {
+                Error::Runtime(message, _) => message,
+                other => panic!("expected a Runtime error, got {other:?}"),
+            };
+            assert!(
+                message.contains("date") && message.contains("number"),
+                "the refusal must name both kinds, got `{message}`"
+            );
 
-        // Two records that are both self-referential and hold no mix compare
-        // equal instead of recursing down the cycle.
-        let one = cyclic_record_holding(Value::Number(1.0));
-        let also_one = cyclic_record_holding(Value::Number(1.0));
-        let equal = equality(Span::new(1, 1), one, also_one, false)
-            .expect("two equal cyclic records are comparable");
-        assert_eq!(equal, Value::YesNo(true));
+            // Two records that are both self-referential and hold no mix compare
+            // equal instead of recursing down the cycle.
+            let one = cyclic_record_holding(Value::Number(1.0));
+            let also_one = cyclic_record_holding(Value::Number(1.0));
+            let equal = equality(Span::new(1, 1), one, also_one, false)
+                .expect("two equal cyclic records are comparable");
+            assert_eq!(equal, Value::YesNo(true));
+        }
+        crate::value::collect_cycles();
     }
 
     /// The same cycle guard through the other two container kinds and through
@@ -8881,51 +8887,54 @@ mod tests {
     #[test]
     fn edge_mixed_kind_scan_terminates_on_cyclic_object_and_list() {
         let _serial = crate::value::cycle_test_lock();
-        let decimal = Value::Decimal(Box::new(
-            crate::decimal::Decimal::parse("1.5").expect("a real decimal must parse"),
-        ));
-        let number = Value::Number(1.5);
-
-        let direct = membership(Span::new(1, 1), &decimal, &number)
-            .expect_err("a decimal compared with a number by membership must be refused");
-        let direct_message = match direct {
-            Error::Runtime(message, _) => message,
-            other => panic!("expected a Runtime error, got {other:?}"),
-        };
-        assert!(
-            direct_message.contains("decimal") && direct_message.contains("number"),
-            "the refusal must name both kinds, got `{direct_message}`"
-        );
-
-        for (shape, left, right) in [
-            (
-                "record",
-                cyclic_record_holding(decimal.clone()),
-                cyclic_record_holding(number.clone()),
-            ),
-            (
-                "object",
-                cyclic_object_holding(decimal.clone()),
-                cyclic_object_holding(number.clone()),
-            ),
-            (
-                "list",
-                cyclic_list_holding(decimal.clone()),
-                cyclic_list_holding(number.clone()),
-            ),
-        ] {
-            let error = membership(Span::new(1, 1), &left, &right).expect_err(&format!(
-                "a decimal inside a cyclic {shape} compared with a number must be refused"
+        {
+            let decimal = Value::Decimal(Box::new(
+                crate::decimal::Decimal::parse("1.5").expect("a real decimal must parse"),
             ));
-            let message = match error {
+            let number = Value::Number(1.5);
+
+            let direct = membership(Span::new(1, 1), &decimal, &number)
+                .expect_err("a decimal compared with a number by membership must be refused");
+            let direct_message = match direct {
                 Error::Runtime(message, _) => message,
-                other => panic!("expected a Runtime error for {shape}, got {other:?}"),
+                other => panic!("expected a Runtime error, got {other:?}"),
             };
             assert!(
-                message.contains("decimal") && message.contains("number"),
-                "{shape} refusal must name both kinds, got `{message}`"
+                direct_message.contains("decimal") && direct_message.contains("number"),
+                "the refusal must name both kinds, got `{direct_message}`"
             );
+
+            for (shape, left, right) in [
+                (
+                    "record",
+                    cyclic_record_holding(decimal.clone()),
+                    cyclic_record_holding(number.clone()),
+                ),
+                (
+                    "object",
+                    cyclic_object_holding(decimal.clone()),
+                    cyclic_object_holding(number.clone()),
+                ),
+                (
+                    "list",
+                    cyclic_list_holding(decimal.clone()),
+                    cyclic_list_holding(number.clone()),
+                ),
+            ] {
+                let error = membership(Span::new(1, 1), &left, &right).expect_err(&format!(
+                    "a decimal inside a cyclic {shape} compared with a number must be refused"
+                ));
+                let message = match error {
+                    Error::Runtime(message, _) => message,
+                    other => panic!("expected a Runtime error for {shape}, got {other:?}"),
+                };
+                assert!(
+                    message.contains("decimal") && message.contains("number"),
+                    "{shape} refusal must name both kinds, got `{message}`"
+                );
+            }
         }
+        crate::value::collect_cycles();
     }
 
     /// The equality walk and the collection hash must agree for values nested
@@ -9091,29 +9100,32 @@ mod tests {
     #[test]
     fn edge_hashes_refuse_cycles_but_allow_shared_substructures() {
         let _serial = crate::value::cycle_test_lock();
-        let cycle = cyclic_record_holding(Value::Number(1.0));
-        let message = group_value_hash(&cycle)
-            .expect_err("a record that contains itself must be refused by the hash walk");
-        assert!(
-            message.contains("contains itself"),
-            "the refusal must say the value contains itself, got `{message}`"
-        );
+        {
+            let cycle = cyclic_record_holding(Value::Number(1.0));
+            let message = group_value_hash(&cycle)
+                .expect_err("a record that contains itself must be refused by the hash walk");
+            assert!(
+                message.contains("contains itself"),
+                "the refusal must say the value contains itself, got `{message}`"
+            );
 
-        let shared = Value::list(vec![Value::Number(1.0), Value::Number(2.0)]);
-        let dag = Value::list(vec![shared.clone(), shared]);
-        assert!(
-            group_value_hash(&dag).is_ok(),
-            "the same substructure reached on two branches is not a cycle"
-        );
-        let twin = Value::list(vec![
-            Value::list(vec![Value::Number(1.0), Value::Number(2.0)]),
-            Value::list(vec![Value::Number(1.0), Value::Number(2.0)]),
-        ]);
-        assert_eq!(
-            group_value_hash(&dag).expect("a shared substructure hashes"),
-            group_value_hash(&twin).expect("an equal twin hashes"),
-            "sharing storage must not change the hash"
-        );
+            let shared = Value::list(vec![Value::Number(1.0), Value::Number(2.0)]);
+            let dag = Value::list(vec![shared.clone(), shared]);
+            assert!(
+                group_value_hash(&dag).is_ok(),
+                "the same substructure reached on two branches is not a cycle"
+            );
+            let twin = Value::list(vec![
+                Value::list(vec![Value::Number(1.0), Value::Number(2.0)]),
+                Value::list(vec![Value::Number(1.0), Value::Number(2.0)]),
+            ]);
+            assert_eq!(
+                group_value_hash(&dag).expect("a shared substructure hashes"),
+                group_value_hash(&twin).expect("an equal twin hashes"),
+                "sharing storage must not change the hash"
+            );
+        }
+        crate::value::collect_cycles();
     }
 }
 
@@ -9152,34 +9164,37 @@ mod module_scope_hash_tests {
     #[test]
     fn edge_module_scope_equality_and_hash_are_consistent() {
         let _serial = crate::value::cycle_test_lock();
-        let mut first = CapturedScope::new();
-        first.insert("late".to_string(), Value::Number(7.0));
-        first.insert("helper".to_string(), Value::Number(1.0));
-        let mut reversed = CapturedScope::new();
-        reversed.insert("helper".to_string(), Value::Number(1.0));
-        reversed.insert("late".to_string(), Value::Number(7.0));
-        let scope = Arc::new(first);
-        let reversed_scope = Arc::new(reversed);
+        {
+            let mut first = CapturedScope::new();
+            first.insert("late".to_string(), Value::Number(7.0));
+            first.insert("helper".to_string(), Value::Number(1.0));
+            let mut reversed = CapturedScope::new();
+            reversed.insert("helper".to_string(), Value::Number(1.0));
+            reversed.insert("late".to_string(), Value::Number(7.0));
+            let scope = Arc::new(first);
+            let reversed_scope = Arc::new(reversed);
 
-        let left = scoped_function(Some(Arc::clone(&scope)));
-        let same = scoped_function(Some(Arc::clone(&scope)));
-        let other = scoped_function(Some(reversed_scope));
-        let plain = scoped_function(None);
+            let left = scoped_function(Some(Arc::clone(&scope)));
+            let same = scoped_function(Some(Arc::clone(&scope)));
+            let other = scoped_function(Some(reversed_scope));
+            let plain = scoped_function(None);
 
-        assert_eq!(left, same, "clones sharing a module scope must be equal");
-        assert_eq!(
-            group_value_hash(&left).expect("a module function has a hash"),
-            group_value_hash(&same).expect("a module function has a hash"),
-            "equal module functions must have the same collection hash"
-        );
-        assert_ne!(
-            left, other,
-            "distinct module scopes are not equal even with the same entries in another order"
-        );
-        assert_ne!(
-            left, plain,
-            "an attached module scope is part of a function's identity"
-        );
+            assert_eq!(left, same, "clones sharing a module scope must be equal");
+            assert_eq!(
+                group_value_hash(&left).expect("a module function has a hash"),
+                group_value_hash(&same).expect("a module function has a hash"),
+                "equal module functions must have the same collection hash"
+            );
+            assert_ne!(
+                left, other,
+                "distinct module scopes are not equal even with the same entries in another order"
+            );
+            assert_ne!(
+                left, plain,
+                "an attached module scope is part of a function's identity"
+            );
+        }
+        crate::value::collect_cycles();
     }
 }
 

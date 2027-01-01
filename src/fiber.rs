@@ -864,26 +864,29 @@ mod tests {
     #[test]
     fn edge_mutating_a_marker_field_cannot_retarget_a_handle() {
         let _serial = crate::value::cycle_test_lock();
-        let program = FiberProgram::<()>::new();
-        let handle = program.make_handle(7);
-        let ValueKind::Record(fields) = handle.kind() else {
-            panic!("a handle must be a record");
-        };
-        let mut marker = fields
-            .get(HANDLE_FIELD)
-            .expect("a handle has the hidden field")
-            .clone();
-        assert!(
-            marker.set_field("id", Value::Number(9.0)),
-            "source can write fields on the marker object"
-        );
-        let mut forged = Fields::new();
-        forged.insert(HANDLE_FIELD.to_string(), marker);
-        assert_eq!(
-            program.handle_id(&Value::record(forged)),
-            Some(7),
-            "a written field must not change the identity behind the marker object"
-        );
+        {
+            let program = FiberProgram::<()>::new();
+            let handle = program.make_handle(7);
+            let ValueKind::Record(fields) = handle.kind() else {
+                panic!("a handle must be a record");
+            };
+            let mut marker = fields
+                .get(HANDLE_FIELD)
+                .expect("a handle has the hidden field")
+                .clone();
+            assert!(
+                marker.set_field("id", Value::Number(9.0)),
+                "source can write fields on the marker object"
+            );
+            let mut forged = Fields::new();
+            forged.insert(HANDLE_FIELD.to_string(), marker);
+            assert_eq!(
+                program.handle_id(&Value::record(forged)),
+                Some(7),
+                "a written field must not change the identity behind the marker object"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]

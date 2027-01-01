@@ -2000,7 +2000,7 @@ fn bootstrap_args(rest: &[String]) -> Result<(), String> {
         index += 1;
     }
 
-    let compiler = compiler.unwrap_or_else(|| "bootstrap/compiler.rb".to_string());
+    let compiler = compiler.unwrap_or_else(|| "bootstrap/compiler.rbl".to_string());
     let out_dir = out_dir.unwrap_or_else(|| "target/bootstrap".to_string());
     let built = bootstrap_command(&compiler, &out_dir)?;
 
@@ -2198,7 +2198,7 @@ fn print_help() {
     println!("  rb vm <file.rbc>  Run bytecode");
     println!("  rb bundle <entry.rb> [-o out]  Bundle local module imports into one runnable file");
     println!("  rb bootstrap [out-dir]  Build the release compiler with the self-hosted compiler");
-    println!("  rb bootstrap [out-dir] --compiler <file>  Build a compiler other than bootstrap/compiler.rb");
+    println!("  rb bootstrap [out-dir] --compiler <file>  Build a compiler other than bootstrap/compiler.rbl");
     println!("  rb bootstrap [out-dir] --rollback  Cut the release from the Rust frontend instead");
     println!("  rb diagnostics <file>  Report errors as JSON for editors");
     println!("  rb grammar  Print the TextMate grammar for .rbl/.rb files");

@@ -1,8 +1,8 @@
-// A probe for the intern table, kept out of `bootstrap/compiler.rb` so the
+// A probe for the intern table, kept out of `bootstrap/compiler.rbl` so the
 // compiler that is compiled by itself does not carry test-only code.
 //
 // This is a fragment, not a program: `tests/bootstrap_selfhost_test.rs` reads
-// `compiler.rb`, removes its final `main()` call, appends this file and calls
+// `compiler.rbl`, removes its final `main()` call, appends this file and calls
 // `intern_selftest()` (or `intern_selftest_type_error()`) instead. The probe
 // therefore runs the same `intern`, `intern_hash` and bucket array the compile
 // path runs, without adding a hidden mode to the compiler's own `main`.

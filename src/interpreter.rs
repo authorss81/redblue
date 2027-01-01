@@ -62,10 +62,10 @@ pub const MAX_ITERATIONS_ENV: &str = "REDBLUE_MAX_ITERATIONS";
 /// one. It is what a test harness lowers to bound a run deterministically.
 ///
 /// It was 10 000 000, and that is below what the project needs its own compiler
-/// to be allowed to do. Ladder stage S3 — `bootstrap/compiler.rb` compiled by
+/// to be allowed to do. Ladder stage S3 — `bootstrap/compiler.rbl` compiled by
 /// itself, run as bytecode — takes **16 062 500** steps on this repository's
-/// `bootstrap/compiler.rb` (measured by bisecting `REDBLUE_MAX_STEPS` until the
-/// run stopped being refused), and `rb vm stage1.rbc bootstrap/compiler.rb
+/// `bootstrap/compiler.rbl` (measured by bisecting `REDBLUE_MAX_STEPS` until the
+/// run stopped being refused), and `rb vm stage1.rbc bootstrap/compiler.rbl
 /// stage2.rbc` is the command the ladder is named for. At 10 000 000 it died
 /// with `Step budget of 10000000 reached before the program finished` after
 /// doing most of the work, which is the worst of both: the guard spent its time
@@ -7526,19 +7526,20 @@ mod tests {
     #[test]
     fn edge_a_fresh_vm_releases_the_readers_the_previous_program_leaked() {
         let _serial = crate::value::cycle_test_lock();
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target/tmp/p177-vm-reset")
-            .join(format!("vm-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("scratch directory");
-        let path = dir.join("two.txt");
-        std::fs::write(&path, "one\ntwo\n").expect("fixture written");
-        let path_text = path
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
+        {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target/tmp/p177-vm-reset")
+                .join(format!("vm-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("scratch directory");
+            let path = dir.join("two.txt");
+            std::fs::write(&path, "one\ntwo\n").expect("fixture written");
+            let path_text = path
+                .to_string_lossy()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"");
 
-        let leaky = crate::lexer::Lexer::tokenize(&format!(
-            "set path to \"{path_text}\"\n\
+            let leaky = crate::lexer::Lexer::tokenize(&format!(
+                "set path to \"{path_text}\"\n\
              set held to []\n\
              repeat 64 times\n\
                  set handle to files.open_lines(path)\n\
@@ -7552,67 +7553,69 @@ mod tests {
                  set message to failure.message\n\
              end\n\
              contains(message, \"open file readers\")"
-        ))
-        .and_then(crate::parser::parse)
-        .expect("the leaky fixture is a valid program");
-        let next = crate::lexer::Lexer::tokenize(&format!(
-            "set handle to files.open_lines(\"{path_text}\")\n\
+            ))
+            .and_then(crate::parser::parse)
+            .expect("the leaky fixture is a valid program");
+            let next = crate::lexer::Lexer::tokenize(&format!(
+                "set handle to files.open_lines(\"{path_text}\")\n\
              set line to files.next_line(handle)\n\
              files.close(handle)\n\
              line"
-        ))
-        .and_then(crate::parser::parse)
-        .expect("the second fixture is a valid program");
+            ))
+            .and_then(crate::parser::parse)
+            .expect("the second fixture is a valid program");
 
-        // Both programs run on this test's one thread, each through the
-        // program-VM constructor a host would use. The first leaves all 64
-        // readers open and every handle unreachable when it ends.
-        let mut first = Vm::new();
-        let leaked = first.run(&leaky).expect("the leaky program runs");
-        assert_eq!(
-            leaked.to_string(),
-            "yes",
-            "the leaky program must fill the table and be refused one more"
-        );
+            // Both programs run on this test's one thread, each through the
+            // program-VM constructor a host would use. The first leaves all 64
+            // readers open and every handle unreachable when it ends.
+            let mut first = Vm::new();
+            let leaked = first.run(&leaky).expect("the leaky program runs");
+            assert_eq!(
+                leaked.to_string(),
+                "yes",
+                "the leaky program must fill the table and be refused one more"
+            );
 
-        let mut second = Vm::new();
-        let line = second.run(&next).expect(
-            "the next program on this thread must start with every reader slot free, \
+            let mut second = Vm::new();
+            let line = second.run(&next).expect(
+                "the next program on this thread must start with every reader slot free, \
              not inherit the readers the leaky program left open",
-        );
-        assert_eq!(line.to_string(), "one");
+            );
+            assert_eq!(line.to_string(), "one");
 
-        // The leaky program again, then check the two directory-rooted
-        // constructors. `new_in` is the session/scratch constructor: it shares
-        // the running program's thread and must leave its live readers alone.
-        let mut third = Vm::new();
-        let leaked = third.run(&leaky).expect("the leaky program runs again");
-        assert_eq!(
-            leaked.to_string(),
-            "yes",
-            "the leaky program must fill the table and be refused one more"
-        );
-        let mut scratch = Vm::new_in(&dir);
-        let refused = scratch.run(&next).expect_err(
-            "a non-program VM must not reset the reader table and release the \
+            // The leaky program again, then check the two directory-rooted
+            // constructors. `new_in` is the session/scratch constructor: it shares
+            // the running program's thread and must leave its live readers alone.
+            let mut third = Vm::new();
+            let leaked = third.run(&leaky).expect("the leaky program runs again");
+            assert_eq!(
+                leaked.to_string(),
+                "yes",
+                "the leaky program must fill the table and be refused one more"
+            );
+            let mut scratch = Vm::new_in(&dir);
+            let refused = scratch.run(&next).expect_err(
+                "a non-program VM must not reset the reader table and release the \
              running program's readers",
-        );
-        assert!(
-            format!("{refused}").contains("open file readers"),
-            "expected the 64-reader limit to hold, got: {refused}"
-        );
+            );
+            assert!(
+                format!("{refused}").contains("open file readers"),
+                "expected the 64-reader limit to hold, got: {refused}"
+            );
 
-        // A host starting a program found in a directory uses the
-        // program-boundary constructor, which does release the readers the
-        // previous program left open.
-        let mut fourth = Vm::new_program_in(&dir);
-        let line = fourth.run(&next).expect(
-            "a program VM in a directory must start with every reader slot free, \
+            // A host starting a program found in a directory uses the
+            // program-boundary constructor, which does release the readers the
+            // previous program left open.
+            let mut fourth = Vm::new_program_in(&dir);
+            let line = fourth.run(&next).expect(
+                "a program VM in a directory must start with every reader slot free, \
              not inherit the readers the previous program left open",
-        );
-        assert_eq!(line.to_string(), "one");
+            );
+            assert_eq!(line.to_string(), "one");
 
-        let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        crate::value::collect_cycles();
     }
 
     /// A user function's body is not part of the block being profiled, so its
@@ -7621,7 +7624,8 @@ mod tests {
     #[test]
     fn profile_keeps_a_user_function_body_at_its_call_site() {
         let _serial = crate::value::cycle_test_lock();
-        let source = "\
+        {
+            let source = "\
 to add_up(n)
     set total to 0
     for each i from 1 to n
@@ -7631,30 +7635,32 @@ to add_up(n)
 end
 set answer to add_up(20000)
 ";
-        let program = crate::lexer::Lexer::tokenize(source)
-            .and_then(|tokens| crate::parser::Parser::new(tokens).parse())
-            .expect("the profiling fixture is a valid program");
+            let program = crate::lexer::Lexer::tokenize(source)
+                .and_then(|tokens| crate::parser::Parser::new(tokens).parse())
+                .expect("the profiling fixture is a valid program");
 
-        let mut vm = Vm::new();
-        vm.start_line_profile();
-        vm.run(&program).expect("the fixture runs");
+            let mut vm = Vm::new();
+            vm.start_line_profile();
+            vm.run(&program).expect("the fixture runs");
 
-        let timings = vm
-            .take_line_profile()
-            .expect("a profile was started and not yet taken");
-        assert!(
-            timings.iter().any(|(line, _)| *line == 8),
-            "the call-site line is timed: {:?}",
-            timings
-        );
-        for body_line in 2..=6 {
+            let timings = vm
+                .take_line_profile()
+                .expect("a profile was started and not yet taken");
             assert!(
-                !timings.iter().any(|(line, _)| *line == body_line),
-                "line {body_line} is inside the function body and must stay \
-                 attributed to the call site, not itself: {:?}",
+                timings.iter().any(|(line, _)| *line == 8),
+                "the call-site line is timed: {:?}",
                 timings
             );
+            for body_line in 2..=6 {
+                assert!(
+                    !timings.iter().any(|(line, _)| *line == body_line),
+                    "line {body_line} is inside the function body and must stay \
+                 attributed to the call site, not itself: {:?}",
+                    timings
+                );
+            }
         }
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -7679,6 +7685,7 @@ classify({})
                 "classify({argument}) should answer {expected:?}, not {value:?}"
             );
         }
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -7718,6 +7725,7 @@ classify({})
             error.message().contains("Division by zero"),
             "the failure should name the division, not be swallowed: {error:?}"
         );
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -7762,6 +7770,7 @@ classify({})
             matches!(value.kind(), ValueKind::Nothing),
             "a valueless return from a loop must answer nothing, not the trailing answer: {value:?}"
         );
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -7780,6 +7789,7 @@ classify({})
             error.message().contains("Division by zero"),
             "the loop return's failure should name the division, not be swallowed: {error:?}"
         );
+        crate::value::collect_cycles();
     }
 
     /// Builds a record whose `self` field holds a closure that captures the
@@ -7957,29 +7967,33 @@ classify({})
         assert_eq!(vm.max_call_depth, 7);
         assert_eq!(vm.max_iterations, 11);
         assert_eq!(vm.max_steps, 13);
+        crate::value::collect_cycles();
     }
 
     #[test]
     fn edge_a_fiber_handle_from_another_vm_is_refused() {
         let _serial = crate::value::cycle_test_lock();
-        let source = "set f to fiber.spawn(to () give back 1 end)\n";
-        let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
-        let program = crate::parser::parse(tokens).expect("source parses");
-        let mut first = Vm::new();
-        first.run(&program).expect("the program spawns a fiber");
-        let handle = first.get_var("f").expect("f is bound to a fiber handle");
-        drop(first);
+        {
+            let source = "set f to fiber.spawn(to () give back 1 end)\n";
+            let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
+            let program = crate::parser::parse(tokens).expect("source parses");
+            let mut first = Vm::new();
+            first.run(&program).expect("the program spawns a fiber");
+            let handle = first.get_var("f").expect("f is bound to a fiber handle");
+            drop(first);
 
-        let mut second = Vm::new();
-        let error = second
-            .resume_fiber(vec![handle])
-            .expect_err("a handle from another VM must be refused");
-        assert!(
-            error
-                .to_string()
-                .contains("fiber.resume requires a fiber handle"),
-            "a foreign VM's handle must not resolve in this VM, got: {error}"
-        );
+            let mut second = Vm::new();
+            let error = second
+                .resume_fiber(vec![handle])
+                .expect_err("a handle from another VM must be refused");
+            assert!(
+                error
+                    .to_string()
+                    .contains("fiber.resume requires a fiber handle"),
+                "a foreign VM's handle must not resolve in this VM, got: {error}"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -8055,108 +8069,118 @@ classify({})
     #[test]
     fn edge_parallel_map_workers_charge_the_enclosing_step_budget_in_flight() {
         let _serial = crate::value::cycle_test_lock();
-        let source = "set c to channel.create()\n\
+        {
+            let source = "set c to channel.create()\n\
             set work to to (x)\n\
                 channel.send(c, x)\n\
                 give back x\n\
             end\n";
-        let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
-        let program = crate::parser::parse(tokens).expect("source parses");
-        let mut vm = Vm::new();
-        vm.set_echo(false);
-        vm.run(&program).expect("definitions run");
-        let work = vm.get_var("work").expect("work is defined");
-        let used = vm.steps;
-        vm.max_steps = used;
-        vm.shared_steps = Some(Arc::new(std::sync::atomic::AtomicUsize::new(used)));
-        let error = vm
-            .run_parallel_collection(
-                "map",
-                vec![
-                    Value::list(vec![Value::Number(1.0), Value::Number(2.0)]),
-                    work,
-                ],
-            )
-            .expect_err("workers must observe the enclosing shared step budget");
-        assert!(
-            error.to_string().contains("Step budget"),
-            "unexpected budget error: {error}"
-        );
-        assert!(
-            matches!(error, Error::Limit(..)),
-            "step budget exhaustion must be a Limit error"
-        );
-        assert_eq!(
-            vm.channel_program.debug_buffered_bytes(),
-            0,
-            "no worker may execute its body after the enclosing budget is exhausted"
-        );
+            let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
+            let program = crate::parser::parse(tokens).expect("source parses");
+            let mut vm = Vm::new();
+            vm.set_echo(false);
+            vm.run(&program).expect("definitions run");
+            let work = vm.get_var("work").expect("work is defined");
+            let used = vm.steps;
+            vm.max_steps = used;
+            vm.shared_steps = Some(Arc::new(std::sync::atomic::AtomicUsize::new(used)));
+            let error = vm
+                .run_parallel_collection(
+                    "map",
+                    vec![
+                        Value::list(vec![Value::Number(1.0), Value::Number(2.0)]),
+                        work,
+                    ],
+                )
+                .expect_err("workers must observe the enclosing shared step budget");
+            assert!(
+                error.to_string().contains("Step budget"),
+                "unexpected budget error: {error}"
+            );
+            assert!(
+                matches!(error, Error::Limit(..)),
+                "step budget exhaustion must be a Limit error"
+            );
+            assert_eq!(
+                vm.channel_program.debug_buffered_bytes(),
+                0,
+                "no worker may execute its body after the enclosing budget is exhausted"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]
     fn edge_parallel_single_granted_worker_prints_multi_chunk_output_in_order() {
         let _serial = crate::value::cycle_test_lock();
-        let source = r#"
+        {
+            let source = r#"
 parallel for each x in [1, 2, 3]
     say to_text(x)
 end
 "#;
-        let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
-        let program = crate::parser::parse(tokens).expect("source parses");
-        let cap = crate::parallel::MAX_LIVE_PARALLEL_WORKERS;
-        let mut vm = Vm::new();
-        let reservation = vm
-            .channel_program
-            .reserve_collection_workers(cap - 1)
-            .expect("reserving all but one live worker slot succeeds");
-        let outcome = vm.run_quietly(&program);
-        let output = vm.take_output();
-        drop(reservation);
-        assert!(
-            outcome.is_ok(),
-            "single-worker multi-chunk output must not deadlock or fail: {outcome:?}"
-        );
-        assert_eq!(
-            output,
-            vec!["1", "2", "3"],
-            "the one granted worker must run chunks in ascending index order"
-        );
+            let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
+            let program = crate::parser::parse(tokens).expect("source parses");
+            let cap = crate::parallel::MAX_LIVE_PARALLEL_WORKERS;
+            let mut vm = Vm::new();
+            let reservation = vm
+                .channel_program
+                .reserve_collection_workers(cap - 1)
+                .expect("reserving all but one live worker slot succeeds");
+            let outcome = vm.run_quietly(&program);
+            let output = vm.take_output();
+            drop(reservation);
+            assert!(
+                outcome.is_ok(),
+                "single-worker multi-chunk output must not deadlock or fail: {outcome:?}"
+            );
+            assert_eq!(
+                output,
+                vec!["1", "2", "3"],
+                "the one granted worker must run chunks in ascending index order"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]
     fn edge_parallel_live_worker_cap_is_enforced_through_the_tree_walking_engine() {
         let _serial = crate::value::cycle_test_lock();
-        let source = "parallel.run([to () give back 1 end])\n";
-        let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
-        let program = crate::parser::parse(tokens).expect("source parses");
-        let cap = crate::parallel::MAX_LIVE_PARALLEL_WORKERS;
-        let mut vm = Vm::new();
-        vm.channel_program
-            .enter_parallel_scope(cap, false)
-            .expect("the program can reserve exactly the live-worker cap");
-        let error = vm
-            .run(&program)
-            .expect_err("a new scope past the live-worker cap must be refused");
-        let message = error.to_string();
-        assert!(
-            message.contains("parallel workers may be live"),
-            "the live-worker cap must be a clean Limit error, got: {message}"
-        );
-        assert!(
-            matches!(error, Error::Limit(..)),
-            "the live-worker cap must use the Limit failure kind"
-        );
-        assert_eq!(
-            vm.channel_program.debug_counts().2,
-            cap,
-            "a refused scope must not consume live-worker slots"
-        );
+        {
+            let source = "parallel.run([to () give back 1 end])\n";
+            let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
+            let program = crate::parser::parse(tokens).expect("source parses");
+            let cap = crate::parallel::MAX_LIVE_PARALLEL_WORKERS;
+            let mut vm = Vm::new();
+            vm.channel_program
+                .enter_parallel_scope(cap, false)
+                .expect("the program can reserve exactly the live-worker cap");
+            let error = vm
+                .run(&program)
+                .expect_err("a new scope past the live-worker cap must be refused");
+            let message = error.to_string();
+            assert!(
+                message.contains("parallel workers may be live"),
+                "the live-worker cap must be a clean Limit error, got: {message}"
+            );
+            assert!(
+                matches!(error, Error::Limit(..)),
+                "the live-worker cap must use the Limit failure kind"
+            );
+            assert_eq!(
+                vm.channel_program.debug_counts().2,
+                cap,
+                "a refused scope must not consume live-worker slots"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]
     fn edge_parallel_cancelled_merge_steps_match_sequential_and_parallel_paths() {
         let _serial = crate::value::cycle_test_lock();
-        let source = r#"set started to channel.create()
+        {
+            let source = r#"set started to channel.create()
 set waiting to channel.create()
 set waiter to to ()
   channel.send(started, 1)
@@ -8181,86 +8205,91 @@ catch error
   say "caught"
 end
 "#;
-        let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
-        let program = crate::parser::parse(tokens).expect("source parses");
+            let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
+            let program = crate::parser::parse(tokens).expect("source parses");
 
-        let mut parallel = Vm::new();
-        let parallel_outcome = parallel.run_quietly(&program);
-        let parallel_output = parallel.take_output();
+            let mut parallel = Vm::new();
+            let parallel_outcome = parallel.run_quietly(&program);
+            let parallel_output = parallel.take_output();
 
-        let mut sequential = Vm::new();
-        sequential.collection_work = Some(crate::parallel::CollectionWorkBudget::new(0));
-        let sequential_outcome = sequential.run_quietly(&program);
-        let sequential_output = sequential.take_output();
+            let mut sequential = Vm::new();
+            sequential.collection_work = Some(crate::parallel::CollectionWorkBudget::new(0));
+            let sequential_outcome = sequential.run_quietly(&program);
+            let sequential_output = sequential.take_output();
 
-        assert_eq!(
-            parallel_outcome.is_ok(),
-            sequential_outcome.is_ok(),
-            "both the parallel and forced-sequential collection paths must finish the same way"
-        );
-        assert_eq!(
-            parallel_output, sequential_output,
-            "both merge paths must admit the same output prefix before stopping"
-        );
-        assert_eq!(
-            sequential_output,
-            vec!["item 1".to_string(), "caught".to_string()]
-        );
-        assert_eq!(
-            parallel.steps, sequential.steps,
-            "both merge paths must charge the same steps through the cancelled item"
-        );
+            assert_eq!(
+                parallel_outcome.is_ok(),
+                sequential_outcome.is_ok(),
+                "both the parallel and forced-sequential collection paths must finish the same way"
+            );
+            assert_eq!(
+                parallel_output, sequential_output,
+                "both merge paths must admit the same output prefix before stopping"
+            );
+            assert_eq!(
+                sequential_output,
+                vec!["item 1".to_string(), "caught".to_string()]
+            );
+            assert_eq!(
+                parallel.steps, sequential.steps,
+                "both merge paths must charge the same steps through the cancelled item"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]
     fn edge_module_runtime_scope_cache_does_not_retain_dead_raw_scope() {
         let _serial = crate::value::cycle_test_lock();
-        let mut vm = Vm::new();
-        let mut scope = CapturedScope::new();
-        let sibling = FunctionValue::new(
-            "sibling".to_string(),
-            Vec::new(),
-            FunctionBody::Statements(Arc::new(Vec::new())),
-            Arc::new(Vec::new()),
-        );
-        scope.insert("sibling".to_string(), Value::Function(Box::new(sibling)));
-        let raw = Arc::new(scope);
-        let weak_raw = Arc::downgrade(&raw);
-
-        let expanded = vm.module_runtime_scope(&raw);
-        assert_eq!(
-            vm.module_runtime_scopes.len(),
-            1,
-            "expanding a module scope should populate the cache"
-        );
-        match expanded
-            .get("sibling")
-            .expect("the expanded scope should hold the module function")
-            .kind()
         {
-            ValueKind::Function(function) => assert!(
-                function
-                    .module_scope()
-                    .is_some_and(|scope| Arc::ptr_eq(scope, &raw)),
-                "the expanded sibling should carry the raw module scope"
-            ),
-            other => panic!("expected a function sibling, got {other:?}"),
-        }
-        drop(expanded);
-        drop(raw);
-        assert!(
+            let mut vm = Vm::new();
+            let mut scope = CapturedScope::new();
+            let sibling = FunctionValue::new(
+                "sibling".to_string(),
+                Vec::new(),
+                FunctionBody::Statements(Arc::new(Vec::new())),
+                Arc::new(Vec::new()),
+            );
+            scope.insert("sibling".to_string(), Value::Function(Box::new(sibling)));
+            let raw = Arc::new(scope);
+            let weak_raw = Arc::downgrade(&raw);
+
+            let expanded = vm.module_runtime_scope(&raw);
+            assert_eq!(
+                vm.module_runtime_scopes.len(),
+                1,
+                "expanding a module scope should populate the cache"
+            );
+            match expanded
+                .get("sibling")
+                .expect("the expanded scope should hold the module function")
+                .kind()
+            {
+                ValueKind::Function(function) => assert!(
+                    function
+                        .module_scope()
+                        .is_some_and(|scope| Arc::ptr_eq(scope, &raw)),
+                    "the expanded sibling should carry the raw module scope"
+                ),
+                other => panic!("expected a function sibling, got {other:?}"),
+            }
+            drop(expanded);
+            drop(raw);
+            assert!(
             weak_raw.upgrade().is_none(),
             "the module runtime scope cache must not keep the raw module scope alive through a cached expanded view"
         );
 
-        let fresh = Arc::new(CapturedScope::new());
-        let fresh_expanded = vm.module_runtime_scope(&fresh);
-        assert_eq!(
-            vm.module_runtime_scopes.len(),
-            1,
-            "a cache miss must prune dead entries instead of retaining them"
-        );
-        drop(fresh_expanded);
+            let fresh = Arc::new(CapturedScope::new());
+            let fresh_expanded = vm.module_runtime_scope(&fresh);
+            assert_eq!(
+                vm.module_runtime_scopes.len(),
+                1,
+                "a cache miss must prune dead entries instead of retaining them"
+            );
+            drop(fresh_expanded);
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -8307,7 +8336,8 @@ end
     #[test]
     fn edge_parallel_cancelled_reduce_stops_ordered_merge() {
         let _serial = crate::value::cycle_test_lock();
-        let source = r#"set started to channel.create()
+        {
+            let source = r#"set started to channel.create()
 set waiting to channel.create()
 set waiter to to ()
   channel.send(started, 1)
@@ -8332,34 +8362,36 @@ catch error
   say "caught"
 end
 "#;
-        let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
-        let program = crate::parser::parse(tokens).expect("source parses");
+            let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
+            let program = crate::parser::parse(tokens).expect("source parses");
 
-        let mut parallel = Vm::new();
-        let parallel_outcome = parallel.run_quietly(&program);
-        let parallel_output = parallel.take_output();
+            let mut parallel = Vm::new();
+            let parallel_outcome = parallel.run_quietly(&program);
+            let parallel_output = parallel.take_output();
 
-        let mut sequential = Vm::new();
-        sequential.collection_work = Some(crate::parallel::CollectionWorkBudget::new(0));
-        let sequential_outcome = sequential.run_quietly(&program);
-        let sequential_output = sequential.take_output();
+            let mut sequential = Vm::new();
+            sequential.collection_work = Some(crate::parallel::CollectionWorkBudget::new(0));
+            let sequential_outcome = sequential.run_quietly(&program);
+            let sequential_output = sequential.take_output();
 
-        assert_eq!(
-            parallel_outcome.is_ok(),
-            sequential_outcome.is_ok(),
-            "both reduce paths must finish the same way"
-        );
-        assert_eq!(
-            parallel_output, sequential_output,
-            "both reduce merge paths must admit the same output prefix before stopping"
-        );
-        assert_eq!(
-            sequential_output,
-            vec!["item 1".to_string(), "caught".to_string()]
-        );
-        assert_eq!(
-            parallel.steps, sequential.steps,
-            "both reduce merge paths must charge the same steps through the cancelled item"
-        );
+            assert_eq!(
+                parallel_outcome.is_ok(),
+                sequential_outcome.is_ok(),
+                "both reduce paths must finish the same way"
+            );
+            assert_eq!(
+                parallel_output, sequential_output,
+                "both reduce merge paths must admit the same output prefix before stopping"
+            );
+            assert_eq!(
+                sequential_output,
+                vec!["item 1".to_string(), "caught".to_string()]
+            );
+            assert_eq!(
+                parallel.steps, sequential.steps,
+                "both reduce merge paths must charge the same steps through the cancelled item"
+            );
+        }
+        crate::value::collect_cycles();
     }
 }

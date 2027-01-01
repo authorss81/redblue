@@ -1,8 +1,8 @@
-//! `bootstrap/compiler.rb` — the compiler written in Redblue (ladder stage S2).
+//! `bootstrap/compiler.rbl` — the compiler written in Redblue (ladder stage S2).
 //!
 //! Stage 1 is the Rust `rb compile`: `src/lexer.rs` -> `src/parser.rs` ->
 //! `src/bytecode/codegen.rs` -> `Chunk::encode`. Stage 2 is
-//! `bootstrap/compiler.rb`: the same four stages, written in Redblue and run by
+//! `bootstrap/compiler.rbl`: the same four stages, written in Redblue and run by
 //! the Rust `rb`. The ladder's rule is that stage 2 is not a *second* compiler
 //! but the *same* one, and the only evidence that says so is the bytes: for a
 //! program both engines accept, the two must produce one file, byte for byte.
@@ -22,7 +22,7 @@ use std::process::Command;
 
 /// The self-hosted compiler under test.
 fn compiler() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap/compiler.rb")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap/compiler.rbl")
 }
 
 /// A path under `target/tmp/`. Nothing is ever written to `corpus/` or
@@ -87,7 +87,7 @@ fn clear_output(path: &Path) {
     }
 }
 
-/// Compiles `source` by running `bootstrap/compiler.rb` under the Rust `rb`.
+/// Compiles `source` by running `bootstrap/compiler.rbl` under the Rust `rb`.
 fn stage2(name: &str, source: &str) -> Stage2 {
     let input = scratch(&format!("{name}.rb"));
     let output = scratch(&format!("{name}.rbc"));
@@ -477,7 +477,7 @@ fn stage2_walks_a_deep_unfoldable_chain_once() {
 
 /// The `else if` chain, in the compiler that is written in Redblue.
 ///
-/// `bootstrap/compiler.rb` had the same defect the Rust parser had: it read an
+/// `bootstrap/compiler.rbl` had the same defect the Rust parser had: it read an
 /// `if` after `else` as a nested statement, so the inner block consumed the one
 /// `end` the chain shares and the outer `if` failed at end of input. The three
 /// corpus programs that write the form now exercise the single-arm case; these
@@ -523,7 +523,7 @@ fn stage2_is_byte_identical_for_an_else_if_chain() {
 /// *different program* rather than reporting a difference.
 ///
 /// `Parser::kind_starts_expression` (`src/parser.rs`) and `is_expression_start`
-/// (`bootstrap/compiler.rb`) are the same table and have to be answered by the
+/// (`bootstrap/compiler.rbl`) are the same table and have to be answered by the
 /// same entries. `Nothing` was in the Rust one and missing from the Redblue one,
 /// and the result was silence on both sides: `say xs at nothing` was one `say`
 /// of one `index` under stage 1 — 213 bytes — and a `say xs` followed by two
@@ -1708,7 +1708,7 @@ fn edge_the_bytecode_vm_reports_a_bad_invocation_as_a_failure() {
 /// Ladder stage **S3**: the compiler, compiled by itself, still emits the same
 /// bytes.
 ///
-/// `stage1.rbc` is `bootstrap/compiler.rb` compiled by stage 1. Running that
+/// `stage1.rbc` is `bootstrap/compiler.rbl` compiled by stage 1. Running that
 /// `.rbc` under `rb vm` makes it stage 2 the long way round — no Rust fast path,
 /// no tree-walker, nothing but the bytecode VM executing Redblue that compiles
 /// Redblue. Its output for a program must equal what stage 1 wrote for the same
@@ -1748,23 +1748,23 @@ fn stage3(name: &str, path: &Path) -> Stage2 {
     }
 }
 
-/// `bootstrap/compiler.rb` compiled by stage 1 — the self-hosted compiler, built
+/// `bootstrap/compiler.rbl` compiled by stage 1 — the self-hosted compiler, built
 /// once per test process so the S3 tests do not each pay for it.
 fn stage1_of_the_compiler() -> PathBuf {
     use std::sync::OnceLock;
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
         let path = scratch("stage1.rbc");
-        let bytes = stage1("bootstrap/compiler.rb", &compiler_contents());
+        let bytes = stage1("bootstrap/compiler.rbl", &compiler_contents());
         fs::write(&path, bytes).expect("stage 1 writes the compiler's .rbc");
         path
     })
     .clone()
 }
 
-/// The source of `bootstrap/compiler.rb`.
+/// The source of `bootstrap/compiler.rbl`.
 fn compiler_contents() -> String {
-    fs::read_to_string(compiler()).expect("bootstrap/compiler.rb is UTF-8")
+    fs::read_to_string(compiler()).expect("bootstrap/compiler.rbl is UTF-8")
 }
 
 /// One program per corpus family, named. A fixed sample rather than a slice, so
@@ -1843,7 +1843,7 @@ fn edge_stage3_is_byte_identical_on_a_sample_of_every_family() {
 /// a loop, a call, a closure, a record, an object, a `try` — because the risk on
 /// this path is not the compiler's lexer but the bytecode VM mis-executing one
 /// construct and the compiler encoding the wrong result. A stage 2 that ran the
-/// `for each` of `bootstrap/compiler.rb` wrongly wrote bytes here too, which is
+/// `for each` of `bootstrap/compiler.rbl` wrongly wrote bytes here too, which is
 /// what the sample test above caught.
 #[test]
 fn edge_stage3_is_byte_identical_on_the_awkward_shapes() {
@@ -2120,7 +2120,7 @@ fn edge_stage3_refuses_every_malformed_corpus_program() {
                 refusals += 1;
             }
             // An analyzer refusal is a *name* rule — an unbound variable, a parent
-            // that does not exist — and `bootstrap/compiler.rb` implements no
+            // that does not exist — and `bootstrap/compiler.rbl` implements no
             // analyzer, so it compiles these. That is a gap, not a disagreement.
             //
             // It used to be counted and nothing else, which threw away the run
@@ -2331,7 +2331,7 @@ fn self_compilations() -> &'static [Stage2; 3] {
 
 /// Starts one self-compilation and leaves it running.
 ///
-/// `bootstrap/compiler.rb`, compiled by itself, run as bytecode. Stage 1 is the
+/// `bootstrap/compiler.rbl`, compiled by itself, run as bytecode. Stage 1 is the
 /// Rust `rb compile`. This is stage 2 obtained the long way round: the *same*
 /// Redblue compiler, but its `.rbc` executed by the bytecode VM instead of its
 /// source executed by the tree-walker. Nothing here reads
@@ -2359,7 +2359,7 @@ fn self_compile(run: usize) -> io::Result<std::process::Child> {
 
 /// Ladder stage **S3**: `stage1.rbc == stage2.rbc`.
 ///
-/// `stage1.rbc` is `bootstrap/compiler.rb` compiled by the Rust frontend.
+/// `stage1.rbc` is `bootstrap/compiler.rbl` compiled by the Rust frontend.
 /// `stage2.rbc` is the same source compiled by that very file, running as
 /// bytecode. The two must be one file, byte for byte — which is the only
 /// statement the ladder makes about stage 3, and the only one that cannot be
@@ -2503,7 +2503,7 @@ fn edge_the_self_compilation_still_obeys_the_step_budget() {
 /// the outer loop's slot and patched the wrong jump. The compiler's own lexer
 /// has exactly this shape, which is why nothing but compiling the compiler
 /// found it: the outer loop then pointed at the end of its block instead of the
-/// instruction after itself, and `bootstrap/compiler.rb` came back 15 bytes
+/// instruction after itself, and `bootstrap/compiler.rbl` came back 15 bytes
 /// longer than stage 1 wrote for it.
 ///
 /// Each `while` is one statement, so the shape is reproduced here with nested
@@ -2674,12 +2674,12 @@ fn edge_a_while_loop_nested_in_another_patches_its_own_jump() {
 }
 
 // Phase 074: the compiler's intern table is internal to
-// `bootstrap/compiler.rb`, so the direct tests build the compiler's own source
-// with the fragment in `bootstrap/intern_selftest.rb` appended in place of its
+// `bootstrap/compiler.rbl`, so the direct tests build the compiler's own source
+// with the fragment in `bootstrap/intern_selftest.rbl` appended in place of its
 // final `main()` call. The probe runs the same `intern` and `intern_hash` the
 // normal compile path runs; it only gives a test a way to call them without a
 // source file that happens to use every shape needed. The probe stays out of
-// `bootstrap/compiler.rb` so the self-compilation fixed point does not include
+// `bootstrap/compiler.rbl` so the self-compilation fixed point does not include
 // test-only code, and the compiler keeps its unmodified usage check.
 //
 // The byte-equality test is the real gate: a hash table that answers a name
@@ -2694,20 +2694,18 @@ struct InternOutput {
     succeeded: bool,
 }
 
-/// The compiler source with its `main()` call replaced by `entry`, after the
-/// probe fragment. `compiler.rb` ends with `main()`, so cutting at the last one
+/// The compiler source with its `main()` call replaced by `entry`, after
+/// `fragment`. `compiler.rbl` ends with `main()`, so cutting at the last one
 /// leaves every declaration and no call.
-fn intern_probe_source(entry: &str) -> String {
+fn compiler_probe_source(entry: &str, fragment: &str) -> String {
     let source = compiler_contents();
     let main_call = "\nmain()\n";
     let cut = source.rfind(main_call).unwrap_or_else(|| {
-        panic!("bootstrap/compiler.rb no longer ends with a main() call:\n{source}")
+        panic!("bootstrap/compiler.rbl no longer ends with a main() call:\n{source}")
     });
 
-    let fixture = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap/intern_selftest.rb"),
-    )
-    .expect("the intern probe fragment is readable");
+    let fixture = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fragment))
+        .unwrap_or_else(|error| panic!("probe fragment {fragment} is readable: {error}"));
 
     let mut combined = String::with_capacity(source.len() + fixture.len() + entry.len() + 16);
     combined.push_str(&source[..cut]);
@@ -2717,6 +2715,10 @@ fn intern_probe_source(entry: &str) -> String {
     combined.push_str(entry);
     combined.push('\n');
     combined
+}
+
+fn intern_probe_source(entry: &str) -> String {
+    compiler_probe_source(entry, "bootstrap/intern_selftest.rbl")
 }
 
 fn run_intern_probe(entry: &str, name: &str) -> InternOutput {
@@ -2740,7 +2742,7 @@ fn run_intern_probe(entry: &str, name: &str) -> InternOutput {
 fn intern_selftest() -> &'static InternOutput {
     static RUN: std::sync::OnceLock<InternOutput> = std::sync::OnceLock::new();
     RUN.get_or_init(|| {
-        let run = run_intern_probe("intern_selftest()", "intern_selftest.rb");
+        let run = run_intern_probe("intern_selftest()", "intern_selftest.rbl");
         assert!(
             run.succeeded,
             "the intern self-test failed:\n{}",
@@ -4081,7 +4083,7 @@ fn edge_post_135_when_nesting_shares_the_block_budget() {
     );
     assert!(
         run.stderr.contains(&format!(
-            "bootstrap/compiler.rb: {stage1_line}: blocks nest more than 64 levels deep"
+            "bootstrap/compiler.rbl: {stage1_line}: blocks nest more than 64 levels deep"
         )),
         "stage 2 reported the block budget on a different line than stage 1 (line {stage1_line}):\n{}",
         run.stderr
@@ -4159,7 +4161,7 @@ fn edge_post_135_nested_pattern_depth_boundary_is_identical_and_refused() {
         );
         assert!(
             run.stderr.contains(&format!(
-                "bootstrap/compiler.rb: {stage1_line}: pattern nests more than 64 levels deep"
+                "bootstrap/compiler.rbl: {stage1_line}: pattern nests more than 64 levels deep"
             )),
             "stage 2 reported {name}'s pattern budget on a different line than stage 1 (line {stage1_line}):\n{}",
             run.stderr
@@ -4415,5 +4417,597 @@ fn edge_post_135_when_empty_text_record_key_compiles_identically() {
     assert_identical(
         "when_empty_text_record_key",
         "when 1 matches {\"\": v} then\n    say v\nend\n",
+    );
+}
+
+/// Scans one block for a jump whose target is itself an unconditional `JUMP`:
+/// such a chain is a duplicate target the compiler should have threaded away.
+fn assert_block_has_no_jump_to_jump_targets(block: &redblue::bytecode::Block, source_name: &str) {
+    for (index, instruction) in block.code.iter().enumerate() {
+        if matches!(
+            instruction.opcode,
+            redblue::Opcode::Jump | redblue::Opcode::JumpIfFalse
+        ) {
+            let target = instruction.arg as usize;
+            if let Some(next) = block.code.get(target) {
+                assert!(
+                    !matches!(next.opcode, redblue::Opcode::Jump),
+                    "{source_name}: block '{}' instruction {index} ({:?}) jumps to \\
+                     instruction {target}, which is another JUMP to {}: a jump-to-jump \\
+                     chain survived code generation",
+                    block.name,
+                    instruction.opcode,
+                    next.arg
+                );
+            }
+        }
+    }
+}
+
+/// Collects `block` and every nested block into `out`, so a test can assert on
+/// each compilation unit explicitly and prove none was skipped.
+fn collect_block_tree<'a>(
+    block: &'a redblue::bytecode::Block,
+    out: &mut Vec<&'a redblue::bytecode::Block>,
+) {
+    out.push(block);
+    for child in &block.blocks {
+        collect_block_tree(child, out);
+    }
+}
+
+/// Whether `block` contains an earlier and a later unconditional `JUMP` that
+/// share one forward destination: the collapsed-chain shape jump threading
+/// produces from a nested ladder.
+fn block_has_shared_forward_target(block: &redblue::bytecode::Block) -> bool {
+    block.code.iter().enumerate().any(|(at, jump)| {
+        if jump.opcode != redblue::Opcode::Jump {
+            return false;
+        }
+        let target = jump.arg as usize;
+        if target <= at + 1 || target > block.code.len() {
+            return false;
+        }
+        block.code[at + 1..target]
+            .iter()
+            .any(|later| later.opcode == redblue::Opcode::Jump && later.arg as usize == target)
+    })
+}
+
+/// The nested-`else if` shape that used to leave a `JUMP` pointing at the
+/// outer branch's trailing `JUMP`: an inner `if ... else ... end` is the last
+/// statement of an outer branch that itself has an `else`. The fixture carries
+/// the shape in `main`, a function, a module body and a `test` block so every
+/// block-compilation path is covered.
+const NESTED_ELSE_IF_LADDER: &str = "\
+set a to 1
+if a is 1 then
+    if a is 2 then
+        say \"one\"
+    else
+        say \"two\"
+    end
+else
+    say \"three\"
+end
+to pick(x)
+    if x is 1 then
+        if x is 2 then
+            say \"f1\"
+        else
+            say \"f2\"
+        end
+    else
+        say \"f3\"
+    end
+end
+say pick(1)
+module Mod
+    export pick
+    if a is 1 then
+        if a is 2 then
+            say \"m1\"
+        else
+            say \"m2\"
+        end
+    else
+        say \"m3\"
+    end
+    to pick(x)
+        if x is 1 then
+            if x is 2 then
+                say \"mf1\"
+            else
+                say \"mf2\"
+            end
+        else
+            say \"mf3\"
+        end
+    end
+end
+test \"nested jumps\"
+    if a is 1 then
+        if a is 2 then
+            expect 1 to be 1
+        else
+            expect 2 to be 2
+        end
+    else
+        expect 3 to be 3
+    end
+end
+";
+
+/// F-037-02: nested `else if` ladders must not emit `JUMP` instructions whose
+/// target is another `JUMP`, and the Stage-1 and Stage-2 compilers must agree
+/// on the threaded bytes.
+#[test]
+fn edge_nested_else_if_ladders_have_no_jump_to_jump_targets() {
+    let expected = stage1("nested_else_if_ladder", NESTED_ELSE_IF_LADDER);
+    let actual = stage2("nested_else_if_ladder", NESTED_ELSE_IF_LADDER);
+    assert!(
+        actual.succeeded,
+        "stage 2 refused the nested else-if ladder:\n{}",
+        actual.stderr
+    );
+    assert_eq!(
+        actual.bytes, expected,
+        "stage 2 and stage 1 disagree on the nested else-if ladder after jump threading"
+    );
+
+    let decoded =
+        redblue::Chunk::decode(&actual.bytes).expect("the threaded nested ladder decodes");
+    let mut blocks = Vec::new();
+    collect_block_tree(&decoded.main, &mut blocks);
+    for kind in [
+        redblue::bytecode::BlockKind::Main,
+        redblue::bytecode::BlockKind::Function,
+        redblue::bytecode::BlockKind::Module,
+        redblue::bytecode::BlockKind::Test,
+    ] {
+        assert!(
+            blocks.iter().any(|block| block.kind == kind),
+            "the nested ladder fixture must compile a {kind:?} block; found {:?}",
+            blocks.iter().map(|block| block.kind).collect::<Vec<_>>()
+        );
+    }
+
+    // Every block the fixture compiles — main, the function, the module body
+    // and the test body — must be threaded independently: each has the
+    // collapsed-chain shape that threading removes, and none retains a jump
+    // whose target is another unconditional `JUMP`.
+    for block in &blocks {
+        assert!(
+            block_has_shared_forward_target(block),
+            "block '{}' ({:?}) has no earlier/later JUMP pair sharing a forward \
+             destination, so the no-chain assertion would not exercise jump threading there",
+            block.name,
+            block.kind
+        );
+        assert_block_has_no_jump_to_jump_targets(block, "nested_else_if_ladder");
+    }
+}
+
+/// F-037-02 failure channel: a malformed nested ladder is refused cleanly and
+/// leaves no output file, just as before jump threading changed codegen.
+#[test]
+fn edge_a_malformed_nested_else_if_ladder_is_refused_without_bytecode() {
+    let source = "\
+if 1 is 1 then
+    if 2 is 2 then
+        say \"inner\"
+    else
+        say \"other\"
+    end
+else
+    say \"outer\"
+";
+    assert!(
+        redblue::compile_source(source).is_err(),
+        "stage 1 accepted a nested else-if ladder with no outer end"
+    );
+    let run = stage2("malformed_nested_else_if", source);
+    assert!(
+        !run.succeeded,
+        "stage 2 accepted a nested else-if ladder with no outer end"
+    );
+    assert!(
+        run.bytes.is_empty(),
+        "stage 2 wrote {} bytes for a malformed nested ladder",
+        run.bytes.len()
+    );
+    assert!(
+        run.stderr.contains("Error"),
+        "stage 2 refused the malformed ladder without printing an error:\n{}",
+        run.stderr
+    );
+}
+
+/// F-074-01: long list literals must parse in a loop, not one call frame per
+/// item, and must be quadratic-copy-free. The lowered call-depth limit makes a
+/// recursive item parser fail immediately; the source is still large enough to
+/// pin a real multi-item list.
+#[test]
+fn edge_a_long_list_literal_compiles_without_a_frame_per_element() {
+    let call_depth = 64usize;
+    let count = 128usize;
+    let items = vec!["1"; count].join(", ");
+    let source = format!("set xs to [{items}]\nsay length(xs)\n");
+
+    let expected = stage1("long_list_literal", &source);
+    let run = stage2_with_call_depth("long_list_literal", &source, call_depth);
+    assert!(
+        run.succeeded,
+        "stage 2 failed on a {count}-item list literal under call-depth limit \
+         {call_depth}:\n{}",
+        run.stderr
+    );
+    assert_eq!(
+        run.bytes, expected,
+        "stage 2's bytes differ from stage 1's for a {count}-item list literal"
+    );
+}
+
+/// F-074-01: wide record literals and object bodies use the same iterative
+/// list-building path, so neither may consume one call frame per field or
+/// member.
+#[test]
+fn edge_wide_records_and_objects_do_not_exhaust_call_depth() {
+    let call_depth = 64usize;
+    let count = 128usize;
+    let fields: Vec<String> = (0..count).map(|i| format!("f{i}: 1")).collect();
+    let record_source = format!("set r to {{{}}}\nsay r.f0\n", fields.join(", "));
+    let mut object_source = String::from("object Wide\n");
+    for i in 0..count {
+        object_source.push_str(&format!("    has f{i} default 1\n"));
+    }
+    object_source.push_str("end\nsay Wide.f0\n");
+
+    for (name, source) in [
+        ("wide_record_literal", record_source),
+        ("wide_object_body", object_source),
+    ] {
+        let expected = stage1(name, &source);
+        let run = stage2_with_call_depth(name, &source, call_depth);
+        assert!(
+            run.succeeded,
+            "stage 2 failed on {name} under call-depth limit {call_depth}:\n{}\nsource:\n{source}",
+            run.stderr
+        );
+        assert_eq!(
+            run.bytes, expected,
+            "stage 2's bytes differ from stage 1's for {name} under call-depth limit {call_depth}"
+        );
+    }
+}
+
+/// F-074-01: a flat program of 10,000 statements compiles in bounded call
+/// depth and remains byte-identical to stage 1. Every statement is a `skip`,
+/// the smallest valid statement, so the test measures compiler loops rather
+/// than expression or numeric-literal work. The decoded instruction count is a
+/// deterministic proxy that every statement was compiled, without a wall-clock
+/// assertion that depends on machine speed.
+#[test]
+fn edge_ten_thousand_flat_statements_compile_in_bounded_call_depth() {
+    let call_depth = 64usize;
+    let count = 10_000usize;
+    let source = "skip\n".repeat(count);
+    let actual = stage2_with_call_depth("ten_thousand_flat_statements", &source, call_depth);
+    assert!(
+        actual.succeeded,
+        "stage 2 failed on {count} flat statements under call-depth limit {call_depth}:\n{}",
+        actual.stderr
+    );
+    let expected = stage1("ten_thousand_flat_statements", &source);
+    assert_eq!(
+        actual.bytes, expected,
+        "stage 2's bytes differ from stage 1's for {count} flat statements"
+    );
+    let decoded =
+        redblue::Chunk::decode(&actual.bytes).expect("the threaded flat-statement program decodes");
+    assert_eq!(
+        decoded.main.code.len(),
+        count * 2,
+        "each of the {count} skip statements must emit one NOP and one SKIP"
+    );
+    assert!(
+        decoded
+            .main
+            .code
+            .iter()
+            .enumerate()
+            .all(|(position, instruction)| {
+                let expected = if position % 2 == 0 {
+                    redblue::Opcode::Nop
+                } else {
+                    redblue::Opcode::Skip
+                };
+                instruction.opcode == expected
+            }),
+        "the decoded flat program must be {count} NOP/SKIP pairs in source order"
+    );
+    assert_eq!(
+        decoded
+            .main
+            .code
+            .last()
+            .expect("the program has instructions")
+            .line,
+        count as u32,
+        "the last statement must be the {count}th source line"
+    );
+}
+
+/// F-074-01: the import list is iterative, so a wide import list (including
+/// aliases) must compile under call-depth limit 64 and match Stage 1 bytes.
+#[test]
+fn edge_wide_import_lists_compile_in_bounded_call_depth() {
+    let call_depth = 64usize;
+    let count = 96usize;
+    let modules: Vec<String> = (0..count)
+        .map(|i| {
+            if i % 3 == 0 {
+                format!("Module{i} as Alias{i}")
+            } else {
+                format!("Module{i}")
+            }
+        })
+        .collect();
+    let source = format!("import {}\nsay 1\n", modules.join(", "));
+    let expected = stage1("phase284_wide_import_lists", &source);
+    let run = stage2_with_call_depth("phase284_wide_import_lists", &source, call_depth);
+    assert!(
+        run.succeeded,
+        "stage 2 failed on {count} imports under call-depth limit {call_depth}:\n{}",
+        run.stderr
+    );
+    assert_eq!(
+        run.bytes, expected,
+        "stage 2's bytes differ from stage 1's for a {count}-item import list"
+    );
+}
+
+/// F-074-01: callable parameter lists and call argument lists parse in loops,
+/// so both sides of a wide call compile under call-depth limit 64 and agree
+/// with Stage 1 byte-for-byte.
+#[test]
+fn edge_wide_call_arguments_and_parameters_compile_in_bounded_call_depth() {
+    let call_depth = 64usize;
+    let count = 96usize;
+    let params: Vec<String> = (0..count).map(|i| format!("p{i}")).collect();
+    let args: Vec<String> = (0..count).map(|i| i.to_string()).collect();
+    let source = format!(
+        "to wide({})\n    give back p0\nend\nsay wide({})\n",
+        params.join(", "),
+        args.join(", ")
+    );
+    let expected = stage1("phase284_wide_call_args", &source);
+    let run = stage2_with_call_depth("phase284_wide_call_args", &source, call_depth);
+    assert!(
+        run.succeeded,
+        "stage 2 failed on {count} parameters/arguments under call-depth limit \
+         {call_depth}:\n{}",
+        run.stderr
+    );
+    assert_eq!(
+        run.bytes, expected,
+        "stage 2's bytes differ from stage 1's for {count} parameters and arguments"
+    );
+}
+
+/// F-074-01: list and record patterns parse their elements/fields in loops, so
+/// wide patterns must compile under call-depth limit 64 and match Stage 1.
+#[test]
+fn edge_wide_list_and_record_patterns_compile_in_bounded_call_depth() {
+    let call_depth = 64usize;
+    let count = 96usize;
+    let list_bindings: Vec<String> = (0..count).map(|i| format!("a{i}")).collect();
+    let record_fields: Vec<String> = (0..count).map(|i| format!("f{i}: b{i}")).collect();
+    let list_source = format!(
+        "set xs to []\nwhen xs matches [{}] then\n    say 1\nend\n",
+        list_bindings.join(", ")
+    );
+    let record_source = format!(
+        "set record to {{}}\nwhen record matches {{{}}} then\n    say 1\nend\n",
+        record_fields.join(", ")
+    );
+    for (name, source) in [
+        ("phase284_wide_list_pattern", list_source),
+        ("phase284_wide_record_pattern", record_source),
+    ] {
+        let expected = stage1(name, &source);
+        let run = stage2_with_call_depth(name, &source, call_depth);
+        assert!(
+            run.succeeded,
+            "stage 2 failed on {name} under call-depth limit {call_depth}:\n{}\nsource:\n{source}",
+            run.stderr
+        );
+        assert_eq!(
+            run.bytes, expected,
+            "stage 2's bytes differ from stage 1's for {name} under call-depth limit {call_depth}"
+        );
+    }
+}
+
+/// F-074-01 failure channel: malformed import, call argument, callable
+/// parameter, and list/record pattern tails must be refused cleanly by both
+/// stages without writing an output file.
+#[test]
+fn edge_malformed_parser_loop_tails_are_refused_by_both_stages() {
+    let cases = [
+        ("import_trailing_comma", "import A, B,\nsay 1\n"),
+        ("import_missing_alias", "import A as\nsay 1\n"),
+        (
+            "call_missing_rparen",
+            "to f(a, b)\n    give back a\nend\nsay f(1, 2\n",
+        ),
+        (
+            "callable_missing_rparen",
+            "to f(a, b\n    give back a\nend\n",
+        ),
+        (
+            "callable_missing_comma",
+            "to f(a b)\n    give back a\nend\n",
+        ),
+        (
+            "list_pattern_missing_comma",
+            "set xs to [1, 2]\nwhen xs matches [1 2] then\n    say 1\nend\n",
+        ),
+        (
+            "list_pattern_missing_bracket",
+            "set xs to [1]\nwhen xs matches [1, 2 then\n    say 1\nend\n",
+        ),
+        (
+            "record_pattern_missing_comma",
+            "set record to {a: 1, b: 2}\nwhen record matches {a: 1 b: 2} then\n    say 1\nend\n",
+        ),
+        (
+            "record_pattern_missing_colon",
+            "set record to {a: 1}\nwhen record matches {a 1} then\n    say 1\nend\n",
+        ),
+    ];
+    for (label, source) in cases {
+        assert!(
+            redblue::compile_source(source).is_err(),
+            "stage 1 accepted malformed {label}:\n{source}"
+        );
+        let name = format!("phase284_malformed_{label}");
+        let run = stage2(&name, source);
+        assert!(
+            !run.succeeded,
+            "stage 2 accepted malformed {label}:\n{source}"
+        );
+        assert!(
+            run.bytes.is_empty(),
+            "stage 2 wrote {} bytes for malformed {label}",
+            run.bytes.len()
+        );
+        assert!(
+            run.stderr.contains("Error"),
+            "stage 2 refused malformed {label} without printing an error:\n{}",
+            run.stderr
+        );
+    }
+}
+
+/// Phase 284: the Stage-2 `thread_jumps` mirror's cyclic-chain and
+/// out-of-range restore branches are unreachable from any valid source (code
+/// generation emits only forward, in-range targets). This drives the actual
+/// Stage-2 function through a probe fragment with hand-built decoded
+/// instruction lists and compares every output field against the Rust
+/// `thread_jumps`, covering the same cyclic/out-of-range shapes as
+/// `edge_thread_jumps_restores_original_target_on_cyclic_chain`.
+#[test]
+fn edge_stage2_thread_jumps_mirror_matches_rust_on_cycles_and_out_of_range_targets() {
+    use redblue::bytecode::{thread_jumps_for_test, Instruction, Opcode};
+
+    let path = scratch("thread_jumps_selftest.rbl");
+    let source = compiler_probe_source(
+        "thread_jumps_selftest()",
+        "bootstrap/thread_jumps_selftest.rbl",
+    );
+    fs::write(&path, source).expect("write the compiler and thread_jumps probe");
+    let output = Command::new(env!("CARGO_BIN_EXE_rb"))
+        .arg("run")
+        .arg(&path)
+        .output()
+        .expect("the rb binary runs");
+    assert!(
+        output.status.success(),
+        "the thread_jumps probe failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = String::from_utf8_lossy(&output.stdout).into_owned();
+
+    let instruction = |opcode: Opcode, arg: u32, aux: u32, line: u32, column: u32| Instruction {
+        opcode,
+        arg,
+        aux,
+        line,
+        column,
+    };
+    let cases: Vec<(&str, Vec<Instruction>)> = vec![
+        (
+            "forward_chain",
+            vec![
+                instruction(Opcode::JumpIfFalse, 1, 7, 11, 3),
+                instruction(Opcode::Jump, 2, 8, 12, 4),
+                instruction(Opcode::Jump, 3, 9, 13, 5),
+                instruction(Opcode::Nop, 0, 0, 14, 6),
+            ],
+        ),
+        (
+            "self_and_out_of_range",
+            vec![
+                instruction(Opcode::Jump, 0, 0, 1, 1),
+                instruction(Opcode::JumpIfFalse, 99, 0, 2, 2),
+                instruction(Opcode::Jump, 99, 0, 3, 3),
+                instruction(Opcode::Nop, 0, 0, 4, 4),
+            ],
+        ),
+        (
+            "out_of_range_tail",
+            vec![
+                instruction(Opcode::JumpIfFalse, 1, 0, 1, 1),
+                instruction(Opcode::Jump, 99, 0, 2, 2),
+            ],
+        ),
+        (
+            "backward_edge",
+            vec![
+                instruction(Opcode::Jump, 3, 0, 1, 1),
+                instruction(Opcode::Jump, 0, 0, 2, 2),
+                instruction(Opcode::Nop, 0, 0, 3, 3),
+                instruction(Opcode::Nop, 0, 0, 4, 4),
+            ],
+        ),
+        (
+            "cyclic_chain",
+            vec![
+                instruction(Opcode::Jump, 1, 0, 1, 1),
+                instruction(Opcode::Jump, 2, 0, 2, 2),
+                instruction(Opcode::Jump, 0, 0, 3, 3),
+            ],
+        ),
+        (
+            "unrelated_back_edge",
+            vec![
+                instruction(Opcode::Nop, 0, 0, 1, 1),
+                instruction(Opcode::Nop, 0, 0, 2, 2),
+                instruction(Opcode::JumpIfFalse, 3, 0, 3, 3),
+                instruction(Opcode::Jump, 4, 0, 4, 4),
+                instruction(Opcode::Jump, 1, 0, 5, 5),
+            ],
+        ),
+        (
+            "end_of_block_sentinel",
+            vec![
+                instruction(Opcode::JumpIfFalse, 1, 0, 1, 1),
+                instruction(Opcode::Jump, 2, 0, 2, 2),
+            ],
+        ),
+    ];
+
+    let mut expected = String::new();
+    for (name, mut code) in cases {
+        expected.push_str(name);
+        expected.push('\n');
+        thread_jumps_for_test(&mut code);
+        for instruction in &code {
+            expected.push_str(&format!(
+                "{} {} {} {} {}\n",
+                instruction.opcode.to_byte(),
+                instruction.arg,
+                instruction.aux,
+                instruction.line,
+                instruction.column
+            ));
+        }
+    }
+
+    assert_eq!(
+        actual.trim_end(),
+        expected.trim_end(),
+        "the Stage-2 thread_jumps mirror must match the Rust thread_jumps on hand-built cyclic and out-of-range blocks"
     );
 }

@@ -190,7 +190,7 @@ The following VM and memory optimizations are queued to close the performance ga
 
 ### 4.3 Why Precision Audits, Performance Passes, and World-Class Features Must Precede Full Bootstrapping (Self-Hosting S4)
 
-The project includes a 140 KB compiler written in pure Redblue (`bootstrap/compiler.rb`). The self-hosting milestones follow the ladder defined in `docs/BOOTSTRAP.md`:
+The project includes a 140 KB compiler written in pure Redblue (`bootstrap/compiler.rbl`). The self-hosting milestones follow the ladder defined in `docs/BOOTSTRAP.md`:
 $$\text{Rust Compiler (S1)} \to \text{Self-Compiled Bytecode (S2)} \to \text{Fixed-Point Identity (S3: } \text{stage1.rbc} == \text{stage2.rbc}) \to \text{Shipped Release (S4)}$$
 
 #### Current Status vs S4 Target Milestone (Phase 201)
@@ -198,9 +198,9 @@ $$\text{Rust Compiler (S1)} \to \text{Self-Compiled Bytecode (S2)} \to \text{Fix
 - **S4 (The Shipped Compiler is cut by Redblue itself)** is scheduled to formally take over at **Phase 201** (following the completion of the precision audits, core grammar extensions, JIT velocity passes, and world-class capabilities through Phase 200).
 - **Why S4 Must Take Place at Phase 201 (Rather than Earlier)**:
   1. **Precision & Semantic Integrity (Phases 172–180)**: Bootstrapping before completing the precision audit would bake shallow implementation flaws (such as combining Unicode emoji corruption, float rounding anomalies, or non-deterministic map ordering) directly into the self-hosting compiler's binary output.
-  2. **Core Language Grammar (Phases 181–185)**: Cutting S4 after Phase 185 allows `bootstrap/compiler.rb` to be written using modern, idiomatic Redblue (`using` deterministic cleanup, `when matches` pattern matching, and `needs/guarantees` contracts).
-  3. **Near-Native Execution Speed (Phases 186–193)**: With Hidden Classes, Escape Analysis, Monomorphic Unboxing, and Cranelift JIT compilation, `bootstrap/compiler.rb` compiles at **near-native C/Rust speed (< 150 ms)**. Without these passes, running self-hosting across 84 test suites would cause 10-minute CI build times and pipeline timeouts.
-  4. **World-Class Compiler Features (Phases 194–200)**: Completing module encapsulation (`public`/`private`), generics, zero-config cross-compilation (`--target`), and the 10,000-case conformance suite before S4 ensures `bootstrap/compiler.rb` is clean, type-safe, cross-compiles to all platforms out of the box, and is mathematically proven against the Rust reference compiler before Rust is retired.
+  2. **Core Language Grammar (Phases 181–185)**: Cutting S4 after Phase 185 allows `bootstrap/compiler.rbl` to be written using modern, idiomatic Redblue (`using` deterministic cleanup, `when matches` pattern matching, and `needs/guarantees` contracts).
+  3. **Near-Native Execution Speed (Phases 186–193)**: With Hidden Classes, Escape Analysis, Monomorphic Unboxing, and Cranelift JIT compilation, `bootstrap/compiler.rbl` compiles at **near-native C/Rust speed (< 150 ms)**. Without these passes, running self-hosting across 84 test suites would cause 10-minute CI build times and pipeline timeouts.
+  4. **World-Class Compiler Features (Phases 194–200)**: Completing module encapsulation (`public`/`private`), generics, zero-config cross-compilation (`--target`), and the 10,000-case conformance suite before S4 ensures `bootstrap/compiler.rbl` is clean, type-safe, cross-compiles to all platforms out of the box, and is mathematically proven against the Rust reference compiler before Rust is retired.
 
 #### Will Bootstrapping Make GitHub Actions Workflows Take Much Longer?
 **Without optimization: YES (Catastrophic slowdown). With the phased strategy: NO.**
@@ -211,7 +211,7 @@ $$\text{Rust Compiler (S1)} \to \text{Self-Compiled Bytecode (S2)} \to \text{Fix
    - With an unoptimized tree-walking interpreter and linear table scans, a single self-compilation pass took ~6–10 seconds. Running multiple stages across 84 test binaries would add minutes to every PR, risking CI timeouts.
 2. **How CI Workflow Velocity is Preserved**:
    - **Phase 074 Hash Interning**: Replaces the linear symbol table scan with $\mathcal{O}(1)$ hashing, slashing compiler codegen time by >25%–50%.
-   - **Phases 149–153 (Value Layout, NaN-Boxing & Inline Caching)**: Phase 149 compresses `Value` to an 8-byte one-word handle; Phase 149b adds the still-deferred inline NaN-boxed primitives, and Phases 150–153 add inlining. Together they are the planned path to accelerating the bytecode VM by $3\times\text{--}5\times$, dropping full self-compilation of `bootstrap/compiler.rb` from 6 seconds down to **under 500 ms**.
+   - **Phases 149–153 (Value Layout, NaN-Boxing & Inline Caching)**: Phase 149 compresses `Value` to an 8-byte one-word handle; Phase 149b adds the still-deferred inline NaN-boxed primitives, and Phases 150–153 add inlining. Together they are the planned path to accelerating the bytecode VM by $3\times\text{--}5\times$, dropping full self-compilation of `bootstrap/compiler.rbl` from 6 seconds down to **under 500 ms**.
    - **Phases 186–193 (Monomorphic Unboxing & Cranelift JIT)**: Compiles the self-hosted compiler into raw native machine code, dropping execution time to **under 150 ms** (matching native Rust).
    - **Artifact Caching in CI**: `stage1_of_the_compiler()` caches the compiled artifact in `target/` so it is compiled only **once per test run**, not re-compiled on every individual test function.
    - **Selective CI Execution**: Full 3-stage fixed-point verification (`cmp stage1 stage2`) is triggered only when files in `bootstrap/` or `src/bytecode/` are modified, while everyday stdlib/docs changes run ordinary fast unit tests.
@@ -628,7 +628,7 @@ A major historical failure mode in autonomous coding pipelines is the **"Open-En
 - **Why**: Prevents corrupting multi-byte emoji sequences (👨‍👩‍👧‍👦), accented characters (é formed by `e` + combining acute), and non-Latin scripts.
 
 ### Phase 176: Control Flow Unwinding Integrity, Early Return & Parser Depth Remediation
-- **Goal**: Implement complete call-frame unwinding for `give back` / `return` across `if`, `while`, `for`, `repeat`, and `try/finally` blocks in the tree-walking interpreter ([`src/interpreter.rs`](file:///c:/Users/USER/3D%20Objects/wsl/redblue/src/interpreter.rs)), enforce per-iteration loop variable lexical binding isolation, and make `bootstrap/compiler.rb`'s `parse_statements` iterative.
+- **Goal**: Implement complete call-frame unwinding for `give back` / `return` across `if`, `while`, `for`, `repeat`, and `try/finally` blocks in the tree-walking interpreter ([`src/interpreter.rs`](file:///c:/Users/USER/3D%20Objects/wsl/redblue/src/interpreter.rs)), enforce per-iteration loop variable lexical binding isolation, and make `bootstrap/compiler.rbl`'s `parse_statements` iterative.
 - **Why (Verified Findings)**:
   - **Phase 006 Findings §5 & Phase 073 Findings §1**: `give back` inside an `if` block or loop yields a statement value but does not leave the enclosing block; execution falls through to whatever follows. The tree-walker must propagate an unwinding signal (`return_value: Option<Value>`) across statement blocks, halting iterations immediately while preserving `finally` execution.
   - **Eliminating Go/Python Late-Binding**: Loop variables in `for each` and `repeat` are re-bound per iteration so closures do not mistakenly capture a single mutating pointer.
@@ -673,7 +673,7 @@ A critical architectural question is: **If the shallow implementation audits (Ph
    - The Cranelift JIT compiler and monomorphic unboxing passes (Phases 186–193) rely on deterministic semantic assumptions (e.g. integer ranges, IEEE float behavior, grapheme boundaries).
    - Optimizing a shallow or flawed implementation bakes bugs directly into compiled machine code, causing hard crashes, deoptimization thrashing, or corrupted registers that are nearly impossible to debug.
 2. **Preventing Compiler Self-Infection (The Chicken-and-Egg Bug)**:
-   - If S4 bootstrapping (Phase 201) occurs *before* all shallow bugs are resolved, `bootstrap/compiler.rb` will be compiled into a binary carrying those exact runtime defects.
+   - If S4 bootstrapping (Phase 201) occurs *before* all shallow bugs are resolved, `bootstrap/compiler.rbl` will be compiled into a binary carrying those exact runtime defects.
    - Fixing a compiler bug *after* it has become self-hosting requires modifying a broken compiler that miscompiles itself.
 3. **The `depends_on` Policy for Newly Discovered Audit Defects**:
    - When Phases 172–174 identify defects beyond the planned remediations (Phases 175–180), the new remediation phases are **inserted immediately before Phase 181** with explicit `depends_on` markers.
@@ -848,7 +848,7 @@ To stand shoulder-to-shoulder with mature industry titans (Rust, Go, TypeScript,
       end
   end
   ```
-- **Why Before Bootstrapping**: `bootstrap/compiler.rb` is an extensive program consisting of thousands of lines across lexer, parser, analyzer, and codegen. Building encapsulation before bootstrapping allows the self-hosted compiler to be written with clean, modular boundaries.
+- **Why Before Bootstrapping**: `bootstrap/compiler.rbl` is an extensive program consisting of thousands of lines across lexer, parser, analyzer, and codegen. Building encapsulation before bootstrapping allows the self-hosted compiler to be written with clean, modular boundaries.
 
 ### Phase 195: Parametric Polymorphism & Lightweight Generics (`type Stack of item`)
 - **Goal**: Reusable generic data structures (`Stack of item`, `Result of value or error`, `Tree of node`) that compile to specialized, unboxed machine code variants with zero runtime overhead.
@@ -861,12 +861,12 @@ To stand shoulder-to-shoulder with mature industry titans (Rust, Go, TypeScript,
       set s.elements to s.elements.append(value)
   end
   ```
-- **Why Before Bootstrapping**: Compilers are fundamentally generic AST and symbol-table transformers. Having generics in place before S4 allows `bootstrap/compiler.rb` to be written type-safely without manual dynamic type-casts.
+- **Why Before Bootstrapping**: Compilers are fundamentally generic AST and symbol-table transformers. Having generics in place before S4 allows `bootstrap/compiler.rbl` to be written type-safely without manual dynamic type-casts.
 
 ### Phase 196: Built-In Production Observability, Profiling & Flamegraphs (`rb profile`)
 - **Goal**: Built-in statistical sampling CPU and memory allocation profiling. Emits standard `pprof` protocol buffers and interactive SVG flamegraphs directly from the CLI without external agents.
 - **Usage**: `rb profile script.rb` or `rb test --profile`.
-- **Why Before Bootstrapping**: Provides the exact profiling tool needed to profile `bootstrap/compiler.rb` during the S4 self-compilation benchmark runs to eliminate any remaining CPU bottlenecks.
+- **Why Before Bootstrapping**: Provides the exact profiling tool needed to profile `bootstrap/compiler.rbl` during the S4 self-compilation benchmark runs to eliminate any remaining CPU bottlenecks.
 
 ### Phase 197: Zero-Configuration Cross-Compilation & Target Triples (`rb build --target <arch>`)
 - **Goal**: Compile standalone, statically linked binaries for Linux, macOS, Windows, and ARM from any host platform with a single flag.
@@ -887,7 +887,7 @@ To stand shoulder-to-shoulder with mature industry titans (Rust, Go, TypeScript,
 
 ### Phase 200: Formal Language Specification & 10,000-Case ISO Conformance Suite
 - **Goal**: A formal operational semantics specification paired with a 10,000-case conformance test suite verifying every grammar rule, AST node, arithmetic edge, and error condition.
-- **Why Before Bootstrapping**: This is the ultimate verification gate. The reference Rust compiler (`rb`) and the self-hosted Redblue compiler (`bootstrap/compiler.rb`) must both achieve 100% byte-for-byte pass rates across all 10,000 tests before the Rust compiler is formally retired.
+- **Why Before Bootstrapping**: This is the ultimate verification gate. The reference Rust compiler (`rb`) and the self-hosted Redblue compiler (`bootstrap/compiler.rbl`) must both achieve 100% byte-for-byte pass rates across all 10,000 tests before the Rust compiler is formally retired.
 
 ---
 
@@ -896,7 +896,7 @@ To stand shoulder-to-shoulder with mature industry titans (Rust, Go, TypeScript,
 The culmination of the Redblue compiler roadmap is the transition from a Rust-hosted bootstrap compiler to an autonomous, self-hosting language ecosystem where **Redblue compiles Redblue for all future releases**:
 
 ### Phase 201: Full Self-Hosting Bootstrap S4 (The Shipped Compiler Cut by Redblue)
-- **Goal**: Formally cut the official release binary (`rb`) using the self-hosted compiler `bootstrap/compiler.rb` running on the fully optimized JIT/unboxed Redblue engine.
+- **Goal**: Formally cut the official release binary (`rb`) using the self-hosted compiler `bootstrap/compiler.rbl` running on the fully optimized JIT/unboxed Redblue engine.
 - **Why it is placed here**:
   - The self-hosted compiler benefits from all standard library precision fixes (Phases 172–180), modern expressive grammar (Phases 181–185), and near-native Cranelift JIT velocity (Phases 186–193, <150 ms build times).
   - The compiler source code is structured with formal module encapsulation (Phase 194) and type-safe generics (Phase 195).

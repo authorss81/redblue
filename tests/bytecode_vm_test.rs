@@ -4529,7 +4529,7 @@ say push(["kept"], total([1, 2, 3]))
 }
 
 /// The same truncation, reached through a loop *nested* in another loop, which is
-/// the shape `bootstrap/compiler.rb`'s `apply_patches` has: a `while` whose body
+/// the shape `bootstrap/compiler.rbl`'s `apply_patches` has: a `while` whose body
 /// is a `for each`, both in one function, with a call after them.
 ///
 /// The inner loop leaves by running out of values, and the outer `while` leaves
