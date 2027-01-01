@@ -1339,7 +1339,7 @@ fn compare(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result<Value
                     Ok(compare_bigint_number(b, *a).map(std::cmp::Ordering::reverse))
                 }
                 (ValueKind::Decimal(a), ValueKind::Decimal(b)) => Ok(Some(
-                    a.compare(**b)
+                    a.compare((**b).clone())
                         .map_err(|message| Error::Runtime(message, span))?,
                 )),
                 (ValueKind::Date(a), ValueKind::Date(b)) => Ok(Some(a.cmp(b))),
@@ -3550,7 +3550,7 @@ fn sort_order(span: Span, left: &Value, right: &Value) -> Result<std::cmp::Order
                 (ValueKind::Text(a), ValueKind::Text(b)) => Ok(Some(a.cmp(b))),
                 (ValueKind::YesNo(a), ValueKind::YesNo(b)) => Ok(Some(a.cmp(b))),
                 (ValueKind::Decimal(a), ValueKind::Decimal(b)) => Ok(Some(
-                    a.compare(**b)
+                    a.compare((**b).clone())
                         .map_err(|message| Error::Runtime(message, span))?,
                 )),
                 (ValueKind::BigInt(a), ValueKind::BigInt(b)) => Ok(Some(a.cmp(b))),
@@ -3873,7 +3873,7 @@ fn group_value_hash(value: &Value) -> std::result::Result<u64, &'static str> {
                     ValueKind::Decimal(decimal) => {
                         results.push(hash_tagged_bytes(
                             HASH_DECIMAL,
-                            decimal.to_string().as_bytes(),
+                            decimal.canonical_text().as_bytes(),
                         ));
                     }
                     ValueKind::BigInt(bigint) => {
@@ -5021,6 +5021,7 @@ fn bigint_argument(span: Span, name: &str, args: &[Value]) -> Result<crate::bigi
 /// a number and a decimal never mix in arithmetic, and `from_number` is the one
 /// place a caller says out loud that it is trading exactness for an `f64`.
 fn decimal_builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let decimal_value = |decimal: crate::decimal::Decimal| Value::Decimal(Box::new(decimal));
     let answer = match name {
         "decimal_from_text" => {
             let text = match (args.first()).kind() {
@@ -5042,7 +5043,7 @@ fn decimal_builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Valu
                 }
             };
             crate::decimal::Decimal::parse(&text)
-                .map(|d| Value::Decimal(Box::new(d)))
+                .map(decimal_value)
                 .map_err(|message| Error::Runtime(message, span))?
         }
         "decimal_from_number" => {
@@ -5065,15 +5066,15 @@ fn decimal_builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Valu
                 }
             };
             crate::decimal::Decimal::from_f64(number)
-                .map(|d| Value::Decimal(Box::new(d)))
+                .map(decimal_value)
                 .map_err(|message| Error::Runtime(message, span))?
         }
         "decimal_to_text" => {
-            let decimal = decimal_argument(span, "decimal.to_text", args)?;
+            let decimal = decimal_argument(span, "decimal.to_text", args, 0)?;
             Value::Text(decimal.to_string())
         }
         "decimal_to_number" => {
-            let decimal = decimal_argument(span, "decimal.to_number", args)?;
+            let decimal = decimal_argument(span, "decimal.to_number", args, 0)?;
             Value::number(decimal.to_f64(), span)?
         }
         "decimal_sum" => {
@@ -5106,20 +5107,141 @@ fn decimal_builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Valu
                         span,
                     ));
                 };
-                decimals.push(*decimal);
+                decimals.push((*decimal).clone());
             }
             let total = crate::decimal::Decimal::sum_all(&decimals)
                 .map_err(|message| Error::Runtime(message, span))?;
-            Value::Decimal(Box::new(total))
+            decimal_value(total)
+        }
+        "decimal_sub" => {
+            let left = decimal_argument(span, "decimal.sub", args, 0)?;
+            let right = decimal_argument(span, "decimal.sub", args, 1)?;
+            decimal_value(
+                left.difference(right)
+                    .map_err(|message| Error::Runtime(message, span))?,
+            )
+        }
+        "decimal_mul" => {
+            let left = decimal_argument(span, "decimal.mul", args, 0)?;
+            let right = decimal_argument(span, "decimal.mul", args, 1)?;
+            decimal_value(
+                left.product(right)
+                    .map_err(|message| Error::Runtime(message, span))?,
+            )
+        }
+        "decimal_div" => {
+            let left = decimal_argument(span, "decimal.div", args, 0)?;
+            let right = decimal_argument(span, "decimal.div", args, 1)?;
+            decimal_value(
+                left.quotient(right)
+                    .map_err(|message| Error::Runtime(message, span))?,
+            )
+        }
+        "decimal_div_with_mode" => {
+            let left = decimal_argument(span, "decimal.div_with_mode", args, 0)?;
+            let right = decimal_argument(span, "decimal.div_with_mode", args, 1)?;
+            let mode = rounding_mode_argument(span, "decimal.div_with_mode", args, 2)?;
+            decimal_value(
+                left.divide_with_mode(right, mode)
+                    .map_err(|message| Error::Runtime(message, span))?,
+            )
+        }
+        "decimal_rem" => {
+            let left = decimal_argument(span, "decimal.rem", args, 0)?;
+            let right = decimal_argument(span, "decimal.rem", args, 1)?;
+            decimal_value(
+                left.remainder(right)
+                    .map_err(|message| Error::Runtime(message, span))?,
+            )
+        }
+        "decimal_abs" => {
+            let decimal = decimal_argument(span, "decimal.abs", args, 0)?;
+            decimal_value(
+                decimal
+                    .absolute()
+                    .map_err(|message| Error::Runtime(message, span))?,
+            )
+        }
+        "decimal_neg" => {
+            let decimal = decimal_argument(span, "decimal.neg", args, 0)?;
+            decimal_value(
+                decimal
+                    .negated()
+                    .map_err(|message| Error::Runtime(message, span))?,
+            )
+        }
+        "decimal_cmp" => {
+            let left = decimal_argument(span, "decimal.cmp", args, 0)?;
+            let right = decimal_argument(span, "decimal.cmp", args, 1)?;
+            let ordering = left
+                .compare(right)
+                .map_err(|message| Error::Runtime(message, span))?;
+            let answer = match ordering {
+                std::cmp::Ordering::Less => -1.0,
+                std::cmp::Ordering::Equal => 0.0,
+                std::cmp::Ordering::Greater => 1.0,
+            };
+            Value::number(answer, span)?
+        }
+        "decimal_min" | "decimal_max" => {
+            let label = if name == "decimal_min" {
+                "decimal.min"
+            } else {
+                "decimal.max"
+            };
+            let left = decimal_argument(span, label, args, 0)?;
+            let right = decimal_argument(span, label, args, 1)?;
+            let ordering = left
+                .compare(right.clone())
+                .map_err(|message| Error::Runtime(message, span))?;
+            let chosen = if (name == "decimal_min" && ordering != std::cmp::Ordering::Greater)
+                || (name == "decimal_max" && ordering != std::cmp::Ordering::Less)
+            {
+                left
+            } else {
+                right
+            };
+            decimal_value(chosen)
+        }
+        "decimal_round" => {
+            let decimal = decimal_argument(span, "decimal.round", args, 0)?;
+            let (places, mode) = round_arguments(span, "decimal.round", args)?;
+            decimal_value(
+                decimal
+                    .rounded_with_mode(places, mode)
+                    .map_err(|message| Error::Runtime(message, span))?,
+            )
+        }
+        "decimal_floor" => {
+            let decimal = decimal_argument(span, "decimal.floor", args, 0)?;
+            decimal_value(decimal.floor())
+        }
+        "decimal_ceil" => {
+            let decimal = decimal_argument(span, "decimal.ceil", args, 0)?;
+            decimal_value(decimal.ceil())
+        }
+        "decimal_quantize" => {
+            let decimal = decimal_argument(span, "decimal.quantize", args, 0)?;
+            let (places, mode) = quantize_arguments(span, args)?;
+            decimal_value(
+                decimal
+                    .quantized_with_mode(places, mode)
+                    .map_err(|message| Error::Runtime(message, span))?,
+            )
         }
         _ => return Ok(None),
     };
     Ok(Some(answer))
 }
 
-fn decimal_argument(span: Span, name: &str, args: &[Value]) -> Result<crate::decimal::Decimal> {
-    match (args.first()).kind() {
-        Some(ValueKind::Decimal(decimal)) => Ok(*decimal),
+fn decimal_argument(
+    span: Span,
+    name: &str,
+    args: &[Value],
+    index: usize,
+) -> Result<crate::decimal::Decimal> {
+    match args.get(index).map(|value| value.kind()) {
+        Some(ValueKind::Decimal(decimal)) => Ok((*decimal).clone()),
         Some(other) => Err(Error::Runtime(
             format!(
                 "{name} requires a decimal, but was given {}",
@@ -5131,6 +5253,129 @@ fn decimal_argument(span: Span, name: &str, args: &[Value]) -> Result<crate::dec
             format!("{name} requires a decimal argument"),
             span,
         )),
+    }
+}
+
+fn rounding_mode_argument(
+    span: Span,
+    name: &str,
+    args: &[Value],
+    index: usize,
+) -> std::result::Result<crate::decimal::RoundingMode, Error> {
+    match args.get(index).map(|value| value.kind()) {
+        Some(ValueKind::Text(text)) => {
+            crate::decimal::RoundingMode::parse(text.as_str())
+                .map_err(|message| Error::Runtime(format!("{name}: {message}"), span))
+        }
+        Some(other) => Err(Error::Runtime(
+            format!(
+                "{name} requires a rounding mode as text, but was given {}",
+                other.type_name()
+            ),
+            span,
+        )),
+        None => Err(Error::Runtime(
+            format!(
+                "{name} requires a rounding mode (half_even, half_up, half_down, down, up, floor or ceil)"
+            ),
+            span,
+        )),
+    }
+}
+
+fn decimal_places_argument(
+    span: Span,
+    name: &str,
+    value: &Value,
+) -> std::result::Result<u32, Error> {
+    let number = match Some(value).kind() {
+        Some(ValueKind::Number(number)) => number,
+        Some(other) => {
+            return Err(Error::Runtime(
+                format!(
+                    "{name} requires a whole number of places, but was given {}",
+                    other.type_name()
+                ),
+                span,
+            ))
+        }
+        None => {
+            return Err(Error::Runtime(
+                format!("{name} requires a whole number of places"),
+                span,
+            ))
+        }
+    };
+    if !number.is_finite() || number.fract() != 0.0 {
+        return Err(Error::Runtime(
+            format!("{name} requires a whole number of places, but was given {number}"),
+            span,
+        ));
+    }
+    if number < 0.0 {
+        return Err(Error::Runtime(
+            format!(
+                "{name} requires a whole number of places from 0 upward, but was given {number}"
+            ),
+            span,
+        ));
+    }
+    if number > f64::from(crate::decimal::MAX_PRECISION) {
+        return Err(Error::Runtime(
+            format!(
+                "{name}: a decimal can have at most {} places after the point, but this one has {number}",
+                crate::decimal::MAX_PRECISION
+            ),
+            span,
+        ));
+    }
+    Ok(number as u32)
+}
+
+fn round_arguments(
+    span: Span,
+    name: &str,
+    args: &[Value],
+) -> std::result::Result<(u32, crate::decimal::RoundingMode), Error> {
+    match args.get(1) {
+        None => Ok((0, crate::decimal::RoundingMode::HalfUp)),
+        Some(value) if matches!(value.kind(), ValueKind::Text(_)) => {
+            Ok((0, rounding_mode_argument(span, name, args, 1)?))
+        }
+        Some(value) => {
+            let places = decimal_places_argument(span, name, value)?;
+            let mode = if args.get(2).is_some() {
+                rounding_mode_argument(span, name, args, 2)?
+            } else {
+                crate::decimal::RoundingMode::HalfUp
+            };
+            Ok((places, mode))
+        }
+    }
+}
+
+fn quantize_arguments(
+    span: Span,
+    args: &[Value],
+) -> std::result::Result<(u32, crate::decimal::RoundingMode), Error> {
+    let name = "decimal.quantize";
+    match args.get(1) {
+        None => Err(Error::Runtime(
+            "decimal.quantize requires a whole number of places".to_string(),
+            span,
+        )),
+        Some(value) if matches!(value.kind(), ValueKind::Text(_)) => {
+            Ok((0, rounding_mode_argument(span, name, args, 1)?))
+        }
+        Some(value) => {
+            let places = decimal_places_argument(span, name, value)?;
+            let mode = if args.get(2).is_some() {
+                rounding_mode_argument(span, name, args, 2)?
+            } else {
+                crate::decimal::RoundingMode::HalfUp
+            };
+            Ok((places, mode))
+        }
     }
 }
 

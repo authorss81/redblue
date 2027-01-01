@@ -285,7 +285,27 @@ pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
     ),
     (
         "decimal",
-        &["from_text", "from_number", "to_text", "to_number", "sum"],
+        &[
+            "from_text",
+            "from_number",
+            "to_text",
+            "to_number",
+            "sum",
+            "sub",
+            "mul",
+            "div",
+            "rem",
+            "abs",
+            "neg",
+            "cmp",
+            "min",
+            "max",
+            "round",
+            "floor",
+            "ceil",
+            "quantize",
+            "div_with_mode",
+        ],
     ),
     (
         "matrix",
@@ -725,6 +745,29 @@ pub fn builtin_module(name: &str) -> Option<&'static str> {
     None
 }
 
+/// Every registered builtin name of the `decimal` module.
+pub const DECIMAL_BUILTINS: [&str; 19] = [
+    "decimal_from_text",
+    "decimal_from_number",
+    "decimal_to_text",
+    "decimal_to_number",
+    "decimal_sum",
+    "decimal_sub",
+    "decimal_mul",
+    "decimal_div",
+    "decimal_rem",
+    "decimal_abs",
+    "decimal_neg",
+    "decimal_cmp",
+    "decimal_min",
+    "decimal_max",
+    "decimal_round",
+    "decimal_floor",
+    "decimal_ceil",
+    "decimal_quantize",
+    "decimal_div_with_mode",
+];
+
 fn builtins_full() -> HashMap<String, Value> {
     let mut globals = HashMap::new();
 
@@ -755,13 +798,7 @@ fn builtins_full() -> HashMap<String, Value> {
     ] {
         globals.insert(name.to_string(), Value::Builtin(name.to_string()));
     }
-    for name in [
-        "decimal_from_text",
-        "decimal_from_number",
-        "decimal_to_text",
-        "decimal_to_number",
-        "decimal_sum",
-    ] {
+    for name in DECIMAL_BUILTINS {
         globals.insert(name.to_string(), Value::Builtin(name.to_string()));
     }
     for name in [
@@ -2993,6 +3030,20 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "decimal_to_text",
     "decimal_to_number",
     "decimal_sum",
+    "decimal_sub",
+    "decimal_mul",
+    "decimal_div",
+    "decimal_rem",
+    "decimal_abs",
+    "decimal_neg",
+    "decimal_cmp",
+    "decimal_min",
+    "decimal_max",
+    "decimal_round",
+    "decimal_floor",
+    "decimal_ceil",
+    "decimal_quantize",
+    "decimal_div_with_mode",
     "bigint_from_text",
     "bigint_from_number",
     "bigint_to_text",
@@ -3432,6 +3483,62 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
     (
         "decimal_sum",
         "decimal.sum(list of decimal) -> decimal, exactly; the empty list is zero",
+    ),
+    (
+        "decimal_sub",
+        "decimal.sub(decimal, decimal) -> decimal, exact difference",
+    ),
+    (
+        "decimal_mul",
+        "decimal.mul(decimal, decimal) -> decimal, exact product",
+    ),
+    (
+        "decimal_div",
+        "decimal.div(decimal, decimal) -> decimal, to 18 places rounded half away from zero",
+    ),
+    (
+        "decimal_rem",
+        "decimal.rem(decimal, decimal) -> decimal, exact remainder; refuses a zero divisor",
+    ),
+    (
+        "decimal_abs",
+        "decimal.abs(decimal) -> decimal, the value without its sign",
+    ),
+    (
+        "decimal_neg",
+        "decimal.neg(decimal) -> decimal, the opposite sign",
+    ),
+    (
+        "decimal_cmp",
+        "decimal.cmp(decimal, decimal) -> number, -1, 0 or 1 in exact numeric order",
+    ),
+    (
+        "decimal_min",
+        "decimal.min(decimal, decimal) -> decimal, the smaller of the two",
+    ),
+    (
+        "decimal_max",
+        "decimal.max(decimal, decimal) -> decimal, the larger of the two",
+    ),
+    (
+        "decimal_round",
+        "decimal.round(decimal, places?, mode?) -> decimal, rounded with half_even, half_up, half_down, down, up, floor or ceil",
+    ),
+    (
+        "decimal_floor",
+        "decimal.floor(decimal) -> decimal, the greatest whole value no greater than it",
+    ),
+    (
+        "decimal_ceil",
+        "decimal.ceil(decimal) -> decimal, the least whole value no less than it",
+    ),
+    (
+        "decimal_quantize",
+        "decimal.quantize(decimal, places, mode?) -> decimal, rounded and fixed to that many places",
+    ),
+    (
+        "decimal_div_with_mode",
+        "decimal.div_with_mode(decimal, decimal, mode) -> decimal, division rounded by the named mode",
     ),
     (
         "bigint_from_text",

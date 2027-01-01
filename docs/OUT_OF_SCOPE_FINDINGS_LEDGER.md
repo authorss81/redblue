@@ -66,7 +66,7 @@ Historically, this produced over **416 individual findings scattered across 67 s
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **F-096-01** | `phase-096/FINDINGS.md` §1 | `src/stdlib.rs` (`time`) | `time.from_unix` floored seconds and passed zero nanoseconds to `chrono::DateTime::from_timestamp`, dropping sub-second precision and collapsing pre-epoch fractions. Phase 317 preserves exact nanoseconds with Euclidean floor division, so `time.from_unix(-0.5)` is `1969-12-31 23:59:59.500` with `500000000` nanoseconds and round-trips through `time.unix`. | **Phase 172** | `[RESOLVED]` |
 | **F-048-03** | `phase-048/FINDINGS.md` §3 | `src/statistics.rs` | Extreme floating point arrays ($> 10^{300}$) overflow to `Infinity` on naive mean calculation; needs Welford algorithm. | **Phase 172** | `[OPEN]` |
-| **F-054-02** | `phase-054/FINDINGS.md` §2 | `src/decimal.rs` | Decimal string conversions with trailing zeroes produce non-canonical representation keys in records. | **Phase 172** | `[OPEN]` |
+| **F-054-02** | `phase-054/FINDINGS.md` §2 | `src/decimal.rs` | Decimal string conversions with trailing zeroes produce non-canonical representation keys in records. Phase 319 canonicalizes Display, equality, hashing and record/Counter keys so `1.50` and `1.5` are identical (`decimal_complete_test` pins all four). | **Phase 319** | `[RESOLVED]` |
 
 ### D. Unicode, Text & Collection Semantics (Assigned to Phase 170 & 167)
 

@@ -702,6 +702,76 @@ fn answerable_builtins(address: &str) -> Vec<(String, String, String)> {
             "0.3\n".into(),
         ),
         (
+            "decimal_sub",
+            "say decimal.sub(decimal.from_text(\"5.5\"), decimal.from_text(\"2.25\"))".into(),
+            "3.25\n".into(),
+        ),
+        (
+            "decimal_mul",
+            "say decimal.mul(decimal.from_text(\"1.25\"), decimal.from_text(\"4\"))".into(),
+            "5\n".into(),
+        ),
+        (
+            "decimal_div",
+            "say decimal.div(decimal.from_text(\"1\"), decimal.from_text(\"8\"))".into(),
+            "0.125\n".into(),
+        ),
+        (
+            "decimal_rem",
+            "say decimal.rem(decimal.from_text(\"7.5\"), decimal.from_text(\"2\"))".into(),
+            "1.5\n".into(),
+        ),
+        (
+            "decimal_abs",
+            "say decimal.abs(decimal.from_text(\"-19.99\"))".into(),
+            "19.99\n".into(),
+        ),
+        (
+            "decimal_neg",
+            "say decimal.neg(decimal.from_text(\"19.99\"))".into(),
+            "-19.99\n".into(),
+        ),
+        (
+            "decimal_cmp",
+            "say decimal.cmp(decimal.from_text(\"2.5\"), decimal.from_text(\"2.40\"))".into(),
+            "1\n".into(),
+        ),
+        (
+            "decimal_min",
+            "say decimal.min(decimal.from_text(\"2.5\"), decimal.from_text(\"2.40\"))".into(),
+            "2.4\n".into(),
+        ),
+        (
+            "decimal_max",
+            "say decimal.max(decimal.from_text(\"2.5\"), decimal.from_text(\"2.40\"))".into(),
+            "2.5\n".into(),
+        ),
+        (
+            "decimal_round",
+            "say decimal.round(decimal.from_text(\"2.5\"), 0, \"half_even\")".into(),
+            "2\n".into(),
+        ),
+        (
+            "decimal_floor",
+            "say decimal.floor(decimal.from_text(\"-1.5\"))".into(),
+            "-2\n".into(),
+        ),
+        (
+            "decimal_ceil",
+            "say decimal.ceil(decimal.from_text(\"-1.5\"))".into(),
+            "-1\n".into(),
+        ),
+        (
+            "decimal_quantize",
+            "say decimal.quantize(decimal.from_text(\"1.005\"), 2, \"half_up\")".into(),
+            "1.01\n".into(),
+        ),
+        (
+            "decimal_div_with_mode",
+            "say decimal.div_with_mode(decimal.from_text(\"1\"), decimal.from_text(\"524288\"), \"up\")".into(),
+            "0.000001907348632813\n".into(),
+        ),
+        (
             "bigint_from_text",
             "say bigint.from_text(\"9007199254740993\")".into(),
             "9007199254740993\n".into(),

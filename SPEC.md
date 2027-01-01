@@ -1772,42 +1772,42 @@ makes a column of invoices add up. A `decimal` is an exact base-10 value for
 that work.
 
 `decimal.from_text(text)` reads ordinary decimal text and keeps every digit.
-The module spells its members `decimal.from_text(text)`,
-`decimal.from_number(number)`, `decimal.to_text(decimal)`,
-`decimal.to_number(decimal)` and `decimal.sum(list of decimal)`.
-A decimal holds at most 18 places after the point. Addition, subtraction,
-multiplication and remainder are exact while the result fits; a result that
-would need more than 18 places, or that leaves the integer range, is a runtime
-error rather than a rounded value. Division is the one exception: `1 / 3` has no
-finite decimal expansion, so it is answered to 18 places, rounded half away from
-zero. `decimal.sum(xs)` adds a list of decimals exactly, and the empty list is
-the decimal zero.
+A decimal normally holds at most 18 places after the point. Addition,
+subtraction, multiplication and remainder are exact while the result fits; a
+result that would need more than 18 places, or that leaves the integer range, is
+a runtime error rather than a rounded value. Division answers to 18 places by
+default, rounded half away from zero. `decimal.sum(xs)` adds a list of decimals
+exactly, and the empty list is the decimal zero.
+
+The module spells its members `decimal.from_text`, `decimal.from_number`,
+`decimal.to_text`, `decimal.to_number`, `decimal.sum`, `decimal.sub`,
+`decimal.mul`, `decimal.div`, `decimal.rem`, `decimal.abs`, `decimal.neg`,
+`decimal.cmp`, `decimal.min`, `decimal.max`, `decimal.round`, `decimal.floor`,
+`decimal.ceil`, `decimal.quantize` and `decimal.div_with_mode`; `decimal.cmp`
+answers -1, 0 or 1 in exact numeric order. Explicit rounding takes one of
+`half_even`, `half_up`, `half_down`, `down`, `up`, `floor` or `ceil`.
+`decimal.quantize(d, places, mode)` fixes the result to exactly that many places
+and holds scales above 18 with a BigInt-backed mantissa, up to 1,000 places; a
+scale past that limit is a catchable runtime error. Division by zero and modulo
+by zero are descriptive runtime errors as well. The flat `abs`, `floor`, `ceil`
+and `round` functions also keep a decimal a decimal, and round ties away from
+zero.
 
 A decimal and a `number` never mix implicitly. `decimal.from_text("0.1") + 0.2`
 is a runtime error naming both kinds, because the number `0.1` is not exactly
 one tenth and treating it as if it were is the defect this type removes. The
-conversions are therefore named and explicit: `decimal.from_number(n)` reads a
-number's shortest round-tripping text, and `decimal.to_number(d)` converts back
-to an `f64`. Both are lossy when the value needs more precision than an `f64`
-holds, and both say so by being functions the program has to call.
-
-`abs`, `floor`, `ceil` and `round` accept a decimal as well as a number, and a
-decimal in gives a decimal out: `abs(decimal.from_text("-19.99"))` is
-`19.99`, and `round(decimal.from_text("19.50"))` is `20`, with a tie rounded
-away from zero. These operate on the decimal's own digits, so they do not turn
-money into an `f64` on the way. `abs` of the one decimal an `i128` cannot make
-positive, `-170141183460469231731687303715884105728`, is a catchable runtime
-error rather than a wrapped value.
+conversions are named and explicit: `decimal.from_number(n)` and
+`decimal.to_number(d)` both say out loud when an `f64` is substituted.
 
 ```redblue
 set price to decimal.from_text("19.99")
 set tax to decimal.from_text("1.60")
-set total to price + tax
-say decimal.to_text(total)                 // 21.59
-set kinds to decimal.sum([price, tax])
-say decimal.to_text(kinds)                 // 21.59
-set as_number to decimal.to_number(total)
-say decimal.to_text(decimal.from_number(as_number))
+set total to decimal.mul(decimal.sub(decimal.from_text("21.59"), tax), decimal.from_number(decimal.to_number(decimal.from_text("1"))))
+say decimal.to_text(decimal.sum([price, tax]))                 // 21.59
+say decimal.to_text(decimal.abs(decimal.neg(decimal.sub(price, tax))))  // 18.39
+say decimal.to_text(decimal.div(decimal.rem(decimal.from_text("7.5"), decimal.from_text("2")), decimal.from_text("3")))  // 0.5
+say decimal.to_text(decimal.min(decimal.max(price, tax), decimal.round(decimal.quantize(decimal.from_text("1.005"), 2, "half_even"), 1, "half_up")))  // 1
+say decimal.cmp(decimal.floor(decimal.ceil(decimal.div_with_mode(decimal.from_text("1"), decimal.from_text("524288"), "up"))), decimal.from_text("0"))  // 1
 ```
 
 **The `number` boundary is 2^53.** A whole `number` is exact only up to
