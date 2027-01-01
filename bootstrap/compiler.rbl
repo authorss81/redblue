@@ -1567,40 +1567,6 @@ to parse_terse_ret(tokens, pos, line, column)
     give back parse_terse_ret_out
 end
 
-// Whether the statement at `pos` is an expression rather than one of the
-// keyword or terse-alias statements `parse_statement` handles. A pure function
-// of the token stream, re-read after a nested parse for the reason
-// `is_statement_keyword` is.
-to is_expression_statement(tokens, pos)
-    set is_expression_statement_yes to no
-    if is_statement_keyword(tokens, pos) is no then
-        set is_expression_statement_yes to yes
-    end
-    if token_kind(tokens, pos) is "id" then
-        if word_at(tokens, pos) is "let" then
-            if terse_let_alias_ahead(tokens, pos) is yes then
-                set is_expression_statement_yes to no
-            end
-        end
-        if word_at(tokens, pos) is "ret" then
-            if terse_ret_alias_ahead(tokens, pos) is yes then
-                set is_expression_statement_yes to no
-            end
-        end
-        if word_at(tokens, pos) is "fn" then
-            if terse_fn_alias_ahead(tokens, pos) is yes then
-                set is_expression_statement_yes to no
-            end
-        end
-        if word_at(tokens, pos) is "when" then
-            if when_statement_ahead(tokens, pos) is yes then
-                set is_expression_statement_yes to no
-            end
-        end
-    end
-    give back is_expression_statement_yes
-end
-
 // The statement dispatch of `Parser::parse_statement_inner`, one flat branch per
 // keyword so that no branch nests inside another. `line` is a parameter because
 // the line is needed after the branch's own parse has run.
@@ -1750,81 +1716,6 @@ to parse_statement(tokens, pos, depth, line, column)
 
     set parse_statement_out to [parse_statement_stmt, parse_statement_pos]
     give back parse_statement_out
-end
-
-// Whether the statement at `pos` begins with a keyword this dispatcher reads,
-// rather than with an expression. A pure function of the token stream, so that
-// asking it after a nested parse gives the same answer as asking it before one.
-to is_statement_keyword(tokens, pos)
-    set is_statement_keyword_k to token_kind(tokens, pos)
-    set is_statement_keyword_yes to no
-    if is_statement_keyword_k is "say" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "print" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "set" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "constant" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "import" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "if" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "unless" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "for" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "repeat" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "while" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "break" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "skip" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "return" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "giveback" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "to" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "object" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "try" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "module" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "export" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "test" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "expect" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "nl" then
-        set is_statement_keyword_yes to yes
-    end
-    give back is_statement_keyword_yes
 end
 
 // `give back` with no value, or the expression after it. Split out because a
@@ -4269,10 +4160,12 @@ end
 // shape can leave an outer branch's jump aiming at another branch's trailing
 // jump, which only forwards to the same place. A loop's back-edge jump is part
 // of the loop protocol (a failing `for each` condition jumps to it so the loop
-// variable is drawn again), so only a forward `JUMP` is followed. `MIGHT_FAIL`
-// names a handler boundary rather than a branch, so it is left alone, and a
-// cycle or out-of-range target is left unchanged. The result is a fresh list in
-// the shape `apply_patches` returns.
+// variable is drawn again), so only a forward `JUMP` is followed. The follow
+// loop advances strictly forward, so its target cannot revisit a chain member;
+// the only cyclic shape is a terminal backward `JUMP` whose destination is
+// already on that chain, and an out-of-range target is left unchanged.
+// `MIGHT_FAIL` names a handler boundary rather than a branch, so it is left
+// alone. The result is a fresh list in the shape `apply_patches` returns.
 to thread_jumps(code)
     set thread_jumps_out to []
     set thread_jumps_i to 0
@@ -4283,12 +4176,13 @@ to thread_jumps(code)
             // JUMP, JUMP_IF_FALSE
             set thread_jumps_original to thread_jumps_arg
             set thread_jumps_target to thread_jumps_arg
-            set thread_jumps_steps to 0
             set thread_jumps_chain to []
             set thread_jumps_cyclic to no
-            if thread_jumps_original > thread_jumps_i then
+            if (thread_jumps_original > thread_jumps_i) and (thread_jumps_original < length(code)) then
                 append("thread_jumps_chain", thread_jumps_i)
                 set thread_jumps_more to yes
+                // Only forward unconditional `JUMP`s are followed, so the
+                // target strictly increases and cannot revisit a chain member.
                 while thread_jumps_more
                     if thread_jumps_target < 0 then
                         set thread_jumps_more to no
@@ -4298,33 +4192,27 @@ to thread_jumps(code)
                         set thread_jumps_more to no
                     else if code[thread_jumps_target].a <= thread_jumps_target then
                         set thread_jumps_more to no
-                    else if contains(thread_jumps_chain, thread_jumps_target) then
-                        set thread_jumps_cyclic to yes
-                        set thread_jumps_more to no
                     else
                         append("thread_jumps_chain", thread_jumps_target)
                         set thread_jumps_target to code[thread_jumps_target].a
-                        set thread_jumps_steps to thread_jumps_steps + 1
-                        if thread_jumps_steps > length(code) then
-                            set thread_jumps_cyclic to yes
-                            set thread_jumps_more to no
-                        end
                     end
                 end
-                if thread_jumps_cyclic is no then
-                    if thread_jumps_target >= 0 then
-                        if thread_jumps_target < length(code) then
-                            if code[thread_jumps_target].o is 34 then
-                                if code[thread_jumps_target].a < thread_jumps_target then
-                                    if contains(thread_jumps_chain, code[thread_jumps_target].a) then
-                                        set thread_jumps_cyclic to yes
-                                    end
+                // Only a terminal backward `JUMP` into this forward chain
+                // closes a cycle; restore the original target in that case.
+                if thread_jumps_target >= 0 then
+                    if thread_jumps_target < length(code) then
+                        if code[thread_jumps_target].o is 34 then
+                            if code[thread_jumps_target].a < thread_jumps_target then
+                                if contains(thread_jumps_chain, code[thread_jumps_target].a) then
+                                    set thread_jumps_cyclic to yes
                                 end
                             end
                         end
                     end
                 end
                 if thread_jumps_cyclic is yes then
+                    set thread_jumps_arg to thread_jumps_original
+                else if (thread_jumps_target < 0) or (thread_jumps_target > length(code)) then
                     set thread_jumps_arg to thread_jumps_original
                 else
                     set thread_jumps_arg to thread_jumps_target

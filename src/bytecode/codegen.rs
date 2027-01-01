@@ -2058,7 +2058,11 @@ fn emit(code: &mut Vec<Instruction>, opcode: Opcode, arg: u32, aux: u32, line: u
 /// (a `for each` condition that fails jumps to it so the loop variable is drawn
 /// again), and retargeting past it would land directly on the loop header and
 /// skip the iterator's state. `MIGHT_FAIL` names a handler boundary rather than
-/// a control-flow transfer. A cycle or an out-of-range target is left alone.
+/// a control-flow transfer. The follow loop advances only through forward
+/// `JUMP`s, so its target strictly increases and cannot revisit a chain
+/// member; the only cyclic shape is a terminal backward `JUMP` whose
+/// destination is already on that chain, and an out-of-range target is left
+/// alone.
 fn thread_jumps(code: &mut [Instruction]) {
     let length = code.len();
     let opcodes: Vec<Opcode> = code.iter().map(|instruction| instruction.opcode).collect();
@@ -2070,43 +2074,31 @@ fn thread_jumps(code: &mut [Instruction]) {
             continue;
         }
         let start = original[index] as usize;
-        // A self-jump or a back-edge is part of a loop protocol; never
-        // retarget the jump itself, even if its target happens to be a
-        // forward unconditional `JUMP`.
-        if start <= index {
+        // A self-jump, a back-edge, or an out-of-range target is part of a
+        // loop protocol or malformed input; leave it alone rather than
+        // retargeting it through a forward chain. A target equal to `length`
+        // is the valid end-of-block sentinel, so it is not followed.
+        if start <= index || start >= length {
             continue;
         }
         let mut target = start;
-        let mut steps = 0usize;
-        let mut cyclic = false;
         chain.clear();
         chain.push(index);
+        // Only forward unconditional `JUMP`s are followed, so `target`
+        // strictly increases and the loop cannot revisit a chain member.
         while target < length && opcodes[target] == Opcode::Jump && original[target] > target as u32
         {
-            if chain.contains(&target) {
-                cyclic = true;
-                break;
-            }
             chain.push(target);
             target = original[target] as usize;
-            steps += 1;
-            if steps > length {
-                cyclic = true;
-                break;
-            }
         }
-        // A back-edge at the end of a forward chain closes a cycle when its
-        // destination is already on this chain. Restore the original target
-        // instead of leaving the chain threaded into that cycle.
-        if !cyclic
-            && target < length
+        // A terminal backward `JUMP` whose destination is already on this
+        // forward chain closes a cycle; restore the original target instead of
+        // leaving the chain threaded into that cycle.
+        let cyclic = target < length
             && opcodes[target] == Opcode::Jump
             && (original[target] as usize) < target
-            && chain.contains(&(original[target] as usize))
-        {
-            cyclic = true;
-        }
-        resolved[index] = if cyclic {
+            && chain.contains(&(original[target] as usize));
+        resolved[index] = if cyclic || target > length {
             original[index]
         } else {
             target as u32
@@ -2176,6 +2168,19 @@ mod tests {
         let original = code.clone();
         thread_jumps(&mut code);
         assert_eq!(code, original);
+
+        // A valid starting jump whose chain terminates at an out-of-range
+        // `JUMP` must keep its own target instead of inheriting the bad one.
+        let mut tail = vec![
+            instruction(Opcode::JumpIfFalse, 1),
+            instruction(Opcode::Jump, 99),
+        ];
+        let original_tail = tail.clone();
+        thread_jumps(&mut tail);
+        assert_eq!(
+            tail, original_tail,
+            "an out-of-range terminal JUMP must leave the starting jump alone"
+        );
     }
 
     #[test]
@@ -2207,5 +2212,28 @@ mod tests {
             code, original,
             "a cyclic jump chain must be left unchanged instead of threaded"
         );
+    }
+
+    #[test]
+    fn edge_thread_jumps_chain_ending_on_unrelated_back_edge() {
+        let mut code = vec![
+            instruction(Opcode::Nop, 0),
+            instruction(Opcode::Nop, 0),
+            instruction(Opcode::JumpIfFalse, 3),
+            instruction(Opcode::Jump, 4),
+            instruction(Opcode::Jump, 1),
+        ];
+        thread_jumps(&mut code);
+        assert_eq!(
+            code[2].arg, 4,
+            "a forward chain ending on an unrelated back-edge must thread to the back-edge"
+        );
+        assert_eq!(
+            code[4].arg, 1,
+            "the backward loop edge must keep its original target"
+        );
+        assert_eq!(code[0].arg, 0);
+        assert_eq!(code[1].arg, 0);
+        assert_eq!(code[3].arg, 4);
     }
 }

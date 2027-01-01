@@ -1,4 +1,4 @@
-# Phase 284 — Migrate bootstrap/ Compiler to Canonical .rbl and Close F-074-01 and F-037-02
+# Phase 284 — Migrate bootstrap/ Compiler to Canonical .rbl, Close F-074-01 and F-037-02, and Isolate F-343-01 Cycle-Registry Tests
 
 ## Reproduction (before the change)
 
@@ -27,9 +27,9 @@ other unconditional `JUMP`s.
 
 | File | Lines | What |
 |---|---|---|
-| `bootstrap/compiler.rbl` | +426 −271 relative to the starting tree (rename from `compiler.rb`) | Canonical `.rbl` Stage-2 compiler. `parse_statements`, `parse_block_statements`, `parse_list_items`, `parse_record_fields`, `parse_arguments`, `parse_callable_args`, `parse_import_more`, `parse_list_pattern_items` and `parse_record_pattern_fields` iterate in bounded call depth and grow their parameter-owned lists with in-place `append` instead of quadratic `push` copies. `parse_import_more` advances one module (and optional alias) per loop turn so arbitrary import lists compile and trailing commas are refused like Stage 1. `thread_jumps` mirrors the Rust peephole on compiled blocks, including backward-edge and cyclic-chain preservation. |
+| `bootstrap/compiler.rbl` | +426 −271 relative to the starting tree (rename from `compiler.rb`) | Canonical `.rbl` Stage-2 compiler. `parse_statements`, `parse_block_statements`, `parse_list_items`, `parse_record_fields`, `parse_arguments`, `parse_callable_args`, `parse_import_more`, `parse_list_pattern_items` and `parse_record_pattern_fields` iterate in bounded call depth and grow their parameter-owned lists with in-place `append` instead of quadratic `push` copies. `parse_import_more` advances one module (and optional alias) per loop turn so arbitrary import lists compile and trailing commas are refused like Stage 1. `thread_jumps` mirrors the Rust peephole on compiled blocks, including backward-edge and cyclic-chain preservation; both mirrors follow only strictly forward `JUMP`s (no dead in-loop cycle guard or per-step linear scan) and treat only a terminal back-edge into the chain as cyclic. The now-dead `is_expression_statement`/`is_statement_keyword` helpers from the old non-exclusive dispatch are removed. |
 | `src/bytecode/codegen.rs` | +144 | `thread_jumps` retargets forward `JUMP`/`JUMP_IF_FALSE` chains past unconditional `JUMP`s, preserving loop back-edges, `MIGHT_FAIL` handler boundaries and out-of-range/cyclic targets; direct unit tests cover multi-hop chains, self-jumps, backward edges, out-of-range targets and cycle restore. |
-| `src/value.rs` | +16 | Test-only `CycleTestLock::drop` clears per-thread and shared purple handoff buffers while the lock is held, so leftover roots from a finished lib test cannot contaminate the next parallel cycle-registry test. |
+| `src/value.rs` | +164 −11 relative to `HEAD` | Test-only `F-343-01` isolation fix that keeps the production handoff path active in test builds. Correct root cause: `purple_roots_buffered()` counts this thread's `THREAD_PURPLE_STATE` plus `SHARED_PURPLE_BUFFER`, and the leaking path is `ThreadPurpleState::drop` (src/value.rs:6242-6251) → `flush_buffer_to_shared` at libtest worker-thread teardown, not `ThreadCycleRegistry::drop` (which only `publish_registry`s a staged `pending` node into `CYCLE_REGISTRIES` and never touches purple buffers). CI log trace (`fast` job at 07:22:53): `edge_repeated_unique_mutations_keep_registry_and_purple_buffer_bounded` finished at 53.8335Z while still holding two purple roots in its thread-local buffer; its guard released before the libtest thread exited, so `ThreadPurpleState::drop` flushed those two roots into `SHARED_PURPLE_BUFFER` during the next serialized test `edge_step_compacts_dead_roots_after_a_parked_sweep`, whose final `purple_roots_buffered() == 0` assertion observed `left: 2` (07:22:53.8365Z). Production and unit-test builds share the same handoff policy: `purple_handoff_allowed()` returns `true` in `cfg(test)` as well, and `ThreadPurpleState::drop` and `purple_sweep_step_locked` publish unconditionally. Isolation is an explicit test invariant in `cycle_test_lock()`: it records the last test owner, asserts `SHARED_PURPLE_BUFFER` is empty at acquisition (panicking with the owning test's name and draining the leaked roots so later tests do not cascade), and `CycleTestLock::drop` drains only this test thread's private buffer while `CYCLE_TEST_SERIAL` is still held so ordinary leftover candidates never flush at worker teardown after the lock is released. Shared-queue publication from a child thread or another test stays visible and fails the next acquisition loudly; `enable_purple_handoff_for_thread()` remains only as an assertion marker in the two deliberate child-thread handoff tests. No production cycle/collection behavior changed. |
 | `bootstrap/intern_selftest.rbl` | +2 −2 (rename from `.rb`) | Canonical `.rbl` probe path. |
 | `bootstrap/build.sh` | +2 −2 | Build script uses `bootstrap/compiler.rbl` and `bootstrap/intern_selftest.rbl`. |
 | `src/bootstrap.rs` | +4 −4 | Stage-2 driver resolves canonical `bootstrap/compiler.rbl`. |
@@ -42,7 +42,7 @@ other unconditional `JUMP`s.
 | `docs/BOOTSTRAP.md` | +14 −14 | Updated bootstrap ladder commands and descriptions to canonical `.rbl` paths. |
 | `docs/FUTURE_ROADMAP_AND_DEFERRED.md` | +12 −12 | Updated self-hosting roadmap references to `bootstrap/compiler.rbl`. |
 | `docs/MEMORY_AND_PERFORMANCE.md` | +4 −4 | Updated self-hosting memory/performance references to `bootstrap/compiler.rbl`. |
-| `src/interpreter.rs` | +3 −3 | Updated step-budget documentation references to `bootstrap/compiler.rbl`. |
+| `src/interpreter.rs` | +8 −3 | Updated step-budget documentation references to `bootstrap/compiler.rbl`; five interpreter tests that run source on a sized interpreter worker thread drain their own shared purple handoff roots with `crate::value::collect_cycles()` at the end so the serialized cycle-test lock starts with an empty shared queue. |
 | `src/repl/highlight.rs` | +1 −1 | Highlight-performance fixture includes `bootstrap/compiler.rbl`. |
 | `tests/bytecode_vm_test.rs`, `tests/list_append_test.rs`, `tests/list_push_test.rs` | +1 −1 each | Updated comments naming the bootstrap compiler source. |
 | `tests/index_words_test.rs` | +4 −4 | Operand/expression table probes read `bootstrap/compiler.rbl`. |
@@ -54,9 +54,10 @@ other unconditional `JUMP`s.
 | Test | Edge class covered |
 |---|---|
 | `edge_thread_jumps_retargets_a_forward_chain` (`src/bytecode/codegen.rs`) | `F-037-02` / `nesting_recursion`: synthetic forward `JUMP_IF_FALSE`/`JUMP` chain collapses every jump to the final non-jump target. |
-| `edge_thread_jumps_leaves_self_and_out_of_range_targets_alone` (`src/bytecode/codegen.rs`) | `out_of_bounds`: self-jump and out-of-range targets are left byte-for-byte unchanged without panicking. |
+| `edge_thread_jumps_leaves_self_and_out_of_range_targets_alone` (`src/bytecode/codegen.rs`) | `out_of_bounds`: self-jumps, initial out-of-range targets, and a forward chain ending at an out-of-range `JUMP` target are left byte-for-byte unchanged without panicking. |
 | `edge_thread_jumps_does_not_retarget_backward_edges` (`src/bytecode/codegen.rs`) | `nesting_recursion`: a backward loop edge targeting a forward `JUMP` stays a backward loop edge. |
 | `edge_thread_jumps_restores_original_target_on_cyclic_chain` (`src/bytecode/codegen.rs`) | `malformed_input` / cycle guard: a cyclic jump chain is detected and restored to its original targets. |
+| `edge_thread_jumps_chain_ending_on_unrelated_back_edge` (`src/bytecode/codegen.rs`) | `nesting_recursion` / `out_of_bounds`: a forward jump chain ending on a backward `JUMP` whose destination is outside the chain threads into that back-edge while the back-edge keeps its original target; only a terminal back-edge into the chain itself is cyclic. |
 | `edge_nested_else_if_ladders_have_no_jump_to_jump_targets` | `F-037-02` / `nesting_recursion`: nested `else if` in main, function, module and test blocks; recursive block scan proves no jump targets another `JUMP`; non-vacuous assertion requires an earlier and later `JUMP` to share a forward destination; Stage 1 and Stage 2 bytes identical. |
 | `edge_a_malformed_nested_else_if_ladder_is_refused_without_bytecode` | `F-037-02` / `malformed_input`: Stage 1 returns `Err` and Stage 2 exits non-zero, prints `Error`, and writes no output file. |
 | `edge_a_long_list_literal_compiles_without_a_frame_per_element` | `F-074-01` / `resource_limit` / boundary: 128-item list literal compiles in call depth 64 and matches Stage 1 byte-for-byte. |
@@ -66,6 +67,8 @@ other unconditional `JUMP`s.
 | `edge_wide_list_and_record_patterns_compile_in_bounded_call_depth` | `F-074-01` / `resource_limit` / boundary: 96-element list pattern and 96-field record pattern compile in call depth 64 and match Stage 1 byte-for-byte. |
 | `edge_malformed_parser_loop_tails_are_refused_by_both_stages` | `F-074-01` / `malformed_input`: trailing import comma, missing import alias, missing call argument `)`, malformed callable parameter tails, missing list-pattern comma/bracket, and missing record-pattern comma/colon are refused by Stage 1 and Stage 2 without output bytes. |
 | `edge_ten_thousand_flat_statements_compile_in_bounded_call_depth` | `F-074-01` / `resource_limit`: 10,000 `skip` statements compile in call depth 64, remain byte-identical to Stage 1, and decode to exactly 10,000 `NOP`/`SKIP` pairs ending on line 10,000 (deterministic linearity proxy; no wall-clock assertion). |
+| `edge_test_thread_teardown_publishes_through_the_production_handoff` (`src/value.rs`) | `F-343-01` / `resource_limit`: a child thread's teardown publishes its buffered root into `SHARED_PURPLE_BUFFER` (`purple_roots_buffered() == 1`) in the test build, matching production, and the collection drains it back to 0; the explicit handoff marker thread publishes too. |
+| `edge_child_thread_deferred_roots_enter_shared_queue_and_busy_step_refuses` (`src/value.rs`) | `F-343-01` / `resource_limit`: a busy collector still refuses a bounded step with `Err(CycleSweepError::Busy)`; a child thread's parked step hands its deferred live root to the shared queue (`purple_roots_buffered() == 1`) and the explicit drain empties it. |
 
 ## Required edge-case matrix
 
@@ -89,7 +92,7 @@ other unconditional `JUMP`s.
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
-| `cargo test --lib` | default parallel run (repeated 4x): 1205 passed, 0 failed, 0 ignored |
+| `cargo test --lib` | default parallel run (`cargo test --lib`, this review-fix run): 1208 passed, 0 failed, 0 ignored |
 | `cargo test --test bootstrap_selfhost_test edge_nested_else_if_ladders_have_no_jump_to_jump_targets` | 1 passed, 0 failed |
 | `cargo test --test bootstrap_selfhost_test edge_wide_import_lists_compile_in_bounded_call_depth` | 1 passed, 0 failed |
 | `cargo test --test bootstrap_selfhost_test edge_wide_call_arguments_and_parameters_compile_in_bounded_call_depth` | 1 passed, 0 failed |
@@ -111,6 +114,10 @@ other unconditional `JUMP`s.
 ## Known gaps / follow-ups
 
 - None in phase-284 scope. The `F-343-01` cycle-registry test isolation race is
-  fixed in `CycleTestLock::drop`, and the default parallel `cargo test --lib`
-  run is green without `--test-threads=1` (1205 passed, 0 failed, 4 consecutive
-  runs). No follow-ups remain.
+  fixed by keeping the production cross-thread handoff policy enabled in unit
+  tests and making isolation an explicit invariant of `cycle_test_lock()`
+  (shared queue checked at acquisition with the owning test's name; only the
+  acquiring test thread's private buffer drained while the serial lock is
+  held). The default parallel `cargo test --lib` run is green without
+  `--test-threads=1` (1208 passed, 0 failed, same invocation reported in the
+  Gates table). No follow-ups remain.

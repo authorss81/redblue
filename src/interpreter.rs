@@ -7679,6 +7679,7 @@ classify({})
                 "classify({argument}) should answer {expected:?}, not {value:?}"
             );
         }
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -7718,6 +7719,7 @@ classify({})
             error.message().contains("Division by zero"),
             "the failure should name the division, not be swallowed: {error:?}"
         );
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -7762,6 +7764,7 @@ classify({})
             matches!(value.kind(), ValueKind::Nothing),
             "a valueless return from a loop must answer nothing, not the trailing answer: {value:?}"
         );
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -7780,6 +7783,7 @@ classify({})
             error.message().contains("Division by zero"),
             "the loop return's failure should name the division, not be swallowed: {error:?}"
         );
+        crate::value::collect_cycles();
     }
 
     /// Builds a record whose `self` field holds a closure that captures the
@@ -7957,6 +7961,7 @@ classify({})
         assert_eq!(vm.max_call_depth, 7);
         assert_eq!(vm.max_iterations, 11);
         assert_eq!(vm.max_steps, 13);
+        crate::value::collect_cycles();
     }
 
     #[test]
