@@ -62,10 +62,10 @@ pub const MAX_ITERATIONS_ENV: &str = "REDBLUE_MAX_ITERATIONS";
 /// one. It is what a test harness lowers to bound a run deterministically.
 ///
 /// It was 10 000 000, and that is below what the project needs its own compiler
-/// to be allowed to do. Ladder stage S3 — `bootstrap/compiler.rb` compiled by
+/// to be allowed to do. Ladder stage S3 — `bootstrap/compiler.rbl` compiled by
 /// itself, run as bytecode — takes **16 062 500** steps on this repository's
-/// `bootstrap/compiler.rb` (measured by bisecting `REDBLUE_MAX_STEPS` until the
-/// run stopped being refused), and `rb vm stage1.rbc bootstrap/compiler.rb
+/// `bootstrap/compiler.rbl` (measured by bisecting `REDBLUE_MAX_STEPS` until the
+/// run stopped being refused), and `rb vm stage1.rbc bootstrap/compiler.rbl
 /// stage2.rbc` is the command the ladder is named for. At 10 000 000 it died
 /// with `Step budget of 10000000 reached before the program finished` after
 /// doing most of the work, which is the worst of both: the guard spent its time
@@ -7679,6 +7679,7 @@ classify({})
                 "classify({argument}) should answer {expected:?}, not {value:?}"
             );
         }
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -7718,6 +7719,7 @@ classify({})
             error.message().contains("Division by zero"),
             "the failure should name the division, not be swallowed: {error:?}"
         );
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -7762,6 +7764,7 @@ classify({})
             matches!(value.kind(), ValueKind::Nothing),
             "a valueless return from a loop must answer nothing, not the trailing answer: {value:?}"
         );
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -7780,6 +7783,7 @@ classify({})
             error.message().contains("Division by zero"),
             "the loop return's failure should name the division, not be swallowed: {error:?}"
         );
+        crate::value::collect_cycles();
     }
 
     /// Builds a record whose `self` field holds a closure that captures the
@@ -7957,6 +7961,7 @@ classify({})
         assert_eq!(vm.max_call_depth, 7);
         assert_eq!(vm.max_iterations, 11);
         assert_eq!(vm.max_steps, 13);
+        crate::value::collect_cycles();
     }
 
     #[test]
