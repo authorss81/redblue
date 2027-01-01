@@ -12,7 +12,7 @@
 //! the storage was actually freed instead of merely becoming unreachable. No
 //! test reads a wall clock, the network or the filesystem.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use redblue::intrusive::SharedWeak;
 use redblue::parser::Stmt;
@@ -22,19 +22,17 @@ use redblue::{
     PURPLE_SWEEP_NODE_BUDGET,
 };
 
-/// Serialises the tests in this file.
+/// Serialises the tests in this file with the library's process-wide cycle-test
+/// guard.
 ///
 /// The purple buffer and the cycle registry are process-wide, so a step run by
 /// one test can consume a root another test is still building with the raw-map
-/// `force_insert` escape hatch. Running the tests one at a time keeps those
-/// writes from racing a sweep on another test thread; the production code has no
-/// such unsynchronised writer.
-static TEST_LOCK: Mutex<()> = Mutex::new(());
-
-fn test_lock() -> MutexGuard<'static, ()> {
-    TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// `force_insert` escape hatch. The library guard also flushes this thread's
+/// private purple roots to the shared handoff queue before releasing the lock,
+/// so a test thread's TLS destructor cannot inject stale roots after the next
+/// test has started.
+fn test_lock() -> redblue::CycleTestLock {
+    redblue::cycle_test_lock()
 }
 
 /// Drains every root buffered before the measured window, so a test's counts are

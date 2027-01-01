@@ -13,7 +13,6 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
 
 use redblue::intrusive::{
     local_rc_fast_path_operations, rc_promotion_operations, reset_local_rc_fast_path_operations,
@@ -24,7 +23,6 @@ use redblue::{
     Value, ValueKind,
 };
 
-static SERIAL: Mutex<()> = Mutex::new(());
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
@@ -49,10 +47,8 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+fn serial() -> redblue::CycleTestLock {
+    redblue::cycle_test_lock()
 }
 
 struct TrackGuard;
