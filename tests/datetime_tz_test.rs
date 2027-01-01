@@ -383,12 +383,13 @@ fn edge_time_to_zone_refuses_text_with_an_explicit_offset() {
             "{call} should say why the text is refused, got `{tree_message}`"
         );
     }
-    // The formatted text used above really does carry the offset.
+    // The formatted text used above really does carry the offset. The date
+    // value is a UTC instant, so 12:00Z is 08:00 at UTC-04:00.
     assert_eq!(
         eval_text(
             r#"time.format(time.datetime(2024, 6, 1, 12, 0, 0), "%Y-%m-%dT%H:%M:%S%:z", "America/New_York")"#
         ),
-        "2024-06-01T12:00:00-04:00"
+        "2024-06-01T08:00:00-04:00"
     );
 }
 
@@ -423,6 +424,22 @@ fn edge_unknown_timezone_errors_name_the_invalid_zone() {
         let source = format!("time.in_zone(0, \"{invalid}\")");
         let message = runtime_error_message(tree(&source), &source);
         assert!(message.contains(invalid), "got `{message}`");
+    }
+    // A bad zone is reported before the instant beside it is validated, even
+    // when the instant is also out of range or the wrong type.
+    for call in [
+        r#"time.format(1e300, "%Y", "Not/AZone")"#,
+        r#"time.format("nope", "%Y", "Not/AZone")"#,
+    ] {
+        for message in [
+            runtime_error_message(tree(call), call),
+            runtime_error_message(bytecode(call), call),
+        ] {
+            assert!(
+                message.contains("unknown timezone") && message.contains("Not/AZone"),
+                "{call} should name the invalid zone first, got `{message}`"
+            );
+        }
     }
 }
 
@@ -517,6 +534,7 @@ fn edge_monotonic_clocks_never_go_backwards_and_refuse_bad_arguments() {
         "time.monotonic_ns(1)",
         "time.elapsed_ms(\"x\")",
         "time.elapsed_ms(-1)",
+        "time.elapsed_ms(1e300)",
         "time.elapsed_ms(1, 2)",
     ] {
         let message = runtime_error_message(tree(bad), bad);
@@ -687,4 +705,54 @@ fn edge_the_tree_walker_and_bytecode_agree_on_datetime_timezone_features() {
         tree_value, byte_value,
         "the two engines disagree about the datetime/timezone surface"
     );
+}
+
+#[test]
+fn edge_time_format_with_zone_localizes_date_values_as_utc_instants() {
+    assert_eq!(
+        eval_text(
+            r#"time.format(time.datetime(2024, 6, 1, 12, 0, 0), "%Y-%m-%dT%H:%M:%S%:z", "America/New_York")"#
+        ),
+        "2024-06-01T08:00:00-04:00"
+    );
+    assert_eq!(
+        eval_text(
+            r#"time.format(time.parse("2024-06-01T12:00:00.123456789Z"), "%Y-%m-%dT%H:%M:%S%.f%:z", "Asia/Tokyo")"#
+        ),
+        "2024-06-01T21:00:00.123456789+09:00"
+    );
+}
+
+#[test]
+fn edge_timezone_queries_refuse_bad_arguments() {
+    for call in [
+        r#"time.format(0, "%Y", "Not/AZone")"#,
+        r#"time.format(0, 123, "UTC")"#,
+        r#"time.format(0, "%Y", 123)"#,
+        r#"time.in_zone(0, "UTC", 123)"#,
+        r#"time.in_zone("not a timestamp", "UTC")"#,
+        r#"time.to_zone("2024-01-01T00:00:00Z", "UTC")"#,
+    ] {
+        assert!(tree(call).is_err(), "{call} should fail on the tree-walker");
+        assert!(
+            bytecode(call).is_err(),
+            "{call} should fail on the bytecode VM"
+        );
+    }
+}
+
+#[test]
+fn edge_casablanca_is_embedded_as_a_fixed_utc_plus_one_zone() {
+    for instant in [0, 1_704_067_200] {
+        assert_eq!(
+            eval_text(&format!(
+                r#"to_text(time.offset_seconds({instant}, "Africa/Casablanca"))"#
+            )),
+            "3600"
+        );
+        match eval(&format!(r#"time.is_dst({instant}, "Africa/Casablanca")"#)).into_kind() {
+            ValueKind::YesNo(false) => {}
+            other => panic!("Casablanca should never be DST, got {other:?}"),
+        }
+    }
 }

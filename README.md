@@ -348,7 +348,7 @@ time.add_hours(date, hours)
 time.add_minutes(date, minutes)
 time.add_seconds(date, seconds)
 // dates compare with < <= > >=, subtract to a duration, and add a duration
-time.monotonic_ns()                    // Nanoseconds from a fixed monotonic origin
+time.monotonic_ns()                    // Nanoseconds from a fixed monotonic origin (f64-exact to 2^53 ns, ~104 days)
 time.elapsed_ms()                      // Milliseconds from that origin (or from a reading)
 time.in_zone(instant, "America/New_York")   // Local wall-clock date in an IANA zone
 time.to_zone(local_date, "America/New_York") // Wall time read in that zone, as UTC

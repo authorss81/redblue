@@ -1202,6 +1202,7 @@ mod tests {
         let reference: &[(&str, i32, i32)] = &[
             ("Africa/Accra", 0, 0),
             ("Africa/Cairo", 7200, 10800),
+            ("Africa/Casablanca", 3600, 3600),
             ("Africa/Johannesburg", 7200, 7200),
             ("Africa/Lagos", 3600, 3600),
             ("Africa/Nairobi", 10800, 10800),

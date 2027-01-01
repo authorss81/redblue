@@ -6408,6 +6408,14 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                     ))
                 }
             };
+            // Validate the zone before reading the instant so an unknown zone
+            // is always reported as the invalid zone name, matching every
+            // other timezone builtin.
+            if let Some(zone) = &zone {
+                if !crate::tz::has_zone(zone) {
+                    return Err(unknown_zone_error("time.format", zone, span));
+                }
+            }
             let utc = match (args.first()).kind() {
                 Some(ValueKind::Number(timestamp)) => {
                     instant_for_timestamp(timestamp, "time.format", span)?.naive_utc()
@@ -6534,10 +6542,10 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                             span,
                         ));
                     }
-                    if !start.is_finite() || start < 0.0 {
+                    if !start.is_finite() || start < 0.0 || start > u64::MAX as f64 {
                         return Err(Error::Runtime(
                             format!(
-                                "time.elapsed_ms requires a non-negative finite monotonic reading, got {start}"
+                                "time.elapsed_ms requires a non-negative finite monotonic reading within the u64 nanosecond range, got {start}"
                             ),
                             span,
                         ));

@@ -2487,7 +2487,14 @@ Two monotonic clocks measure elapsed time without following wall-clock changes:
 `time.monotonic_ns()` answers nanoseconds since a fixed process origin and never
 moves backwards, and `time.elapsed_ms()` answers milliseconds since the same
 origin (or, given one earlier monotonic reading, the milliseconds elapsed since
-that reading). `time.sleep` is the one call in this section that blocks — the
+that reading). Because Redblue numbers are IEEE-754 `f64`, a nanosecond reading
+is exact only up to `2^53` nanoseconds (about 104 days); past that bound the
+reading is rounded to the nearest representable number, with the spacing growing
+to a few nanoseconds and eventually more, so `time.monotonic_ns()` should be
+treated as a monotonic counter with `f64` precision rather than an exact
+nanosecond count. `time.elapsed_ms()` refuses a negative, non-finite or
+larger-than-`u64` reading with a catchable `Runtime` error. `time.sleep` is the
+one call in this section that blocks — the
 other calls are computed and returned immediately, so `time.format` and
 `time.unix` cost no wall time whatever the clock says. A program that wants a
 timer rather than a pause has to read the clock itself — `time.now()` twice and
