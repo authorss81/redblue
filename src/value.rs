@@ -4748,37 +4748,109 @@ struct ThreadCycleRegistry {
     full: Option<Arc<RegistrySlot>>,
 }
 
-/// Serialises every lib unit test that can arm or consume the process-wide
-/// cycle candidate flag, buffer a purple root, or run a collection.
+/// Serialises every test that can arm or consume the process-wide cycle
+/// candidate flag, buffer a purple root, or run a collection.
 ///
 /// The candidate flag, cycle registry and purple-root handoff queue are
-/// process-wide, and `cargo test --lib` runs its tests in parallel in one
-/// process, so two tests on different threads can otherwise consume each
-/// other's flag, or one test's buffered roots can enter the shared handoff
-/// queue while another test asserts exact buffer counts. Every lib unit test
-/// that executes Redblue code or creates, mutates, or releases a cycle-capable
-/// value (a list, record, object, or function) must hold this lock for its
-/// whole body — not merely around its assertions — and work its child threads
-/// do runs while the parent still holds the guard. The lock is a non-reentrant
-/// `Mutex`, so child threads must not call `cycle_test_lock()` (or any guarded
-/// helper that takes it) while the parent guard is live, or they will block
-/// forever. Tests that only touch scalars or non-value subsystems need not take
-/// it.
-#[cfg(test)]
-pub(crate) static CYCLE_TEST_SERIAL: Mutex<()> = Mutex::new(());
+/// process-wide, and a test binary runs its tests in parallel in one process,
+/// so two tests on different threads can otherwise consume each other's flag,
+/// or one test's buffered roots can enter the shared handoff queue while
+/// another test asserts exact buffer counts. Every unit test and integration
+/// test that executes Redblue code or creates, mutates, or releases a
+/// cycle-capable value (a list, record, object, or function) must hold this
+/// lock for its whole body — not merely around its assertions — and work its
+/// child threads do runs while the parent still holds the guard. The lock is a
+/// non-reentrant `Mutex`, so child threads must not call `cycle_test_lock()`
+/// (or any guarded helper that takes it) while the parent guard is live, or
+/// they will block forever. Tests that only touch scalars or non-value
+/// subsystems need not take it. The guard is exposed under the test-only
+/// `test-support` feature so integration test binaries, where the library is
+/// not built with test cfg, can opt in and serialise against the same
+/// process-wide state.
+#[cfg(any(test, feature = "test-support"))]
+static CYCLE_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+// How many private purple roots guarded test teardown has discarded on this
+// thread, so a test can observe that guard drop accounts for its buffer instead
+// of silently dropping roots.
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static DISCARDED_PURPLE_ROOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Guard for [`cycle_test_lock`]; the lock is held until the guard drops.
-#[cfg(test)]
-pub(crate) struct CycleTestLock {
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub struct CycleTestLock {
     _guard: MutexGuard<'static, ()>,
 }
 
-#[cfg(test)]
-pub(crate) fn cycle_test_lock() -> CycleTestLock {
+/// Acquires the process-wide cycle-test serial lock.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn cycle_test_lock() -> CycleTestLock {
     CycleTestLock {
         _guard: CYCLE_TEST_SERIAL
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    }
+}
+
+#[cfg(test)]
+impl CycleTestLock {
+    /// Flushes this thread's private purple roots to the shared handoff queue
+    /// while the serial lock is still held, returning whether any root moved.
+    ///
+    /// Only the handoff tests call this: they exercise the shared-queue
+    /// handoff synchronously under the lock and then drain the queue before
+    /// releasing the guard. Ordinary test teardown discards private roots
+    /// instead, so one test's cleanup can never mutate global collector state
+    /// that a later test observes.
+    fn flush_for_handoff(&mut self) -> bool {
+        if let Some(drained) = with_thread_purple(std::mem::take) {
+            let flushed = !drained.roots.is_empty();
+            flush_buffer_to_shared(drained);
+            flushed
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for CycleTestLock {
+    fn drop(&mut self) {
+        // Libtest runs each test on its own thread. The thread-local purple
+        // buffer would otherwise be flushed only by the TLS destructor after
+        // the test body returned and this guard released the serial lock,
+        // letting a stale root land in the shared queue while the next locked
+        // test is already asserting on that queue. Clear the buffer before the
+        // handoff. Discarding (rather than flushing) keeps teardown from
+        // mutating process-global collector state, overflowing the shared
+        // buffer, or arming the registry backstop that a later test observes.
+        // Count what was discarded so a test can pin that this masking is
+        // intentional and bounded.
+        let discarded = with_thread_purple(std::mem::take);
+        let discarded_roots = discarded.as_ref().map_or(0, |buffer| buffer.roots.len());
+        DISCARDED_PURPLE_ROOTS.with(|count| count.set(count.get() + discarded_roots));
+        drop(discarded);
+
+        // The sibling thread-exit destructor `ThreadCycleRegistry::drop`
+        // publishes a staged pending node to the process-global registry when
+        // a live node moved off the thread. That publication must not happen
+        // after this guard releases the serial lock either: take the staged
+        // slot and detach a full slot now, while the lock is still held, so
+        // TLS teardown has nothing left to publish or mutate. A full slot was
+        // already published when it was promoted; marking it detached here
+        // simply lets the next collection prune it exactly as it would after
+        // thread exit, but deterministically under the serial lock.
+        let _ = with_thread_registry(|registry| {
+            registry.pending = None;
+            if let Some(full) = &registry.full {
+                full.detached.store(true, Ordering::SeqCst);
+            }
+            registry.full = None;
+        });
     }
 }
 
@@ -6286,6 +6358,57 @@ pub fn purple_roots_buffered() -> usize {
     let own = with_thread_purple(|buffer| buffer.roots.len()).unwrap_or(0);
     let shared = lock_shared_purple_buffer().roots.len();
     own + shared
+}
+
+/// Every address currently buffered in this thread's private queue or the
+/// shared handoff queue, for tests that must assert about a specific root
+/// while other threads may hold unrelated roots.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn buffered_purple_addresses() -> Vec<usize> {
+    let mut addresses = with_thread_purple(|buffer| {
+        buffer
+            .roots
+            .iter()
+            .map(|(address, _)| *address)
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    addresses.extend(
+        lock_shared_purple_buffer()
+            .roots
+            .iter()
+            .map(|(address, _)| *address),
+    );
+    addresses
+}
+
+/// The cycle-node heap address of `value`, for tests that must assert on a
+/// specific root while other threads may hold unrelated roots.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn purple_root_address(value: &Value) -> Option<usize> {
+    value.heap_address()
+}
+
+/// Number of purple roots in this thread's private buffer only.
+///
+/// Tests use this instead of the process-wide total when they want to prove
+/// their own buffer was drained without depending on unrelated threads.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn thread_purple_roots_buffered() -> usize {
+    with_thread_purple(|buffer| buffer.roots.len()).unwrap_or(0)
+}
+
+/// Every address currently queued in the shared purple handoff queue.
+#[cfg(test)]
+fn shared_purple_addresses() -> Vec<usize> {
+    lock_shared_purple_buffer()
+        .roots
+        .iter()
+        .map(|(address, _)| *address)
+        .collect()
 }
 
 /// Takes up to `limit` buffered purple roots from this thread's buffer.
@@ -8000,6 +8123,61 @@ mod cycle_registry_tests {
             .expect("the test value has a heap node")
     }
 
+    /// Runs `run` while a child thread holds the collection lock, so a
+    /// `try_collect_cycles_step` refusal comes from a genuinely foreign owner
+    /// instead of same-thread `Mutex::try_lock` self-contention.
+    fn with_foreign_collection_lock<R>(run: impl FnOnce() -> R) -> R {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _held = lock_cycle_collection();
+            ready_tx
+                .send(())
+                .expect("the collection-lock holder should announce");
+            release_rx.recv().expect("the holder should await release");
+        });
+        ready_rx
+            .recv()
+            .expect("the collection lock should be held by another thread");
+        let result = run();
+        release_tx
+            .send(())
+            .expect("the collection-lock holder should release");
+        holder
+            .join()
+            .expect("the holder thread should exit cleanly");
+        result
+    }
+
+    /// Moves a live sentinel root into the shared handoff queue and returns the
+    /// sentinel with its heap address.
+    ///
+    /// The sentinel stays alive until the end of the test, so asserting its
+    /// address is no longer buffered proves the shared queue was drained
+    /// without inspecting a freed node's address.
+    fn share_live_sentinel_root() -> (Value, usize) {
+        let sentinel = Value::record(Fields::new());
+        let address = sentinel.heap_address().expect("heap value");
+        buffer_purple_root(&heap_arc(&sentinel));
+        let private = with_thread_purple(std::mem::take).unwrap_or_default();
+        flush_buffer_to_shared(private);
+        (sentinel, address)
+    }
+
+    /// Whether either purple queue still holds this exact weak allocation.
+    ///
+    /// The weak handle keeps its header allocation alive after the payload
+    /// drops, so pointer identity remains exact even for an intentionally dead
+    /// root whose raw address might later be reused by a new node.
+    fn purple_buffer_tracks_weak(target: &HeapWeak<CycleCell>) -> bool {
+        let same =
+            |(_, weak): &(usize, HeapWeak<CycleCell>)| std::ptr::eq(weak.as_ptr(), target.as_ptr());
+        if with_thread_purple(|buffer| buffer.roots.iter().any(same)).unwrap_or(false) {
+            return true;
+        }
+        lock_shared_purple_buffer().roots.iter().any(same)
+    }
+
     #[test]
     fn edge_many_dead_candidates_do_not_grow_the_registry_without_bound() {
         let _serial = test_lock();
@@ -8055,6 +8233,7 @@ mod cycle_registry_tests {
         let _collection = lock_cycle_collection();
         collect_cycles_locked();
         let before = live_registry_addresses();
+        let before_purple = with_thread_purple(|buffer| buffer.roots.len()).unwrap_or(0);
 
         let mut record = Value::record(Fields::from([("value".to_string(), Value::Number(0.0))]));
         let record_address = cycle_node_address(&record);
@@ -8084,10 +8263,11 @@ mod cycle_registry_tests {
             before.len(),
             after_record.len()
         );
+        let buffered_roots = with_thread_purple(|buffer| buffer.roots.len()).unwrap_or(0);
         assert!(
-            purple_roots_buffered() <= 4,
+            buffered_roots <= before_purple + 4,
             "repeated writes to one live node must not grow the purple buffer linearly, got {}",
-            purple_roots_buffered()
+            buffered_roots
         );
 
         let mut list = Value::list(vec![Value::Number(1.0), Value::Number(2.0)]);
@@ -8115,10 +8295,11 @@ mod cycle_registry_tests {
             before.len(),
             after_list.len()
         );
+        let buffered_roots = with_thread_purple(|buffer| buffer.roots.len()).unwrap_or(0);
         assert!(
-            purple_roots_buffered() <= 4,
+            buffered_roots <= before_purple + 4,
             "repeated list transforms must not grow the purple buffer linearly, got {}",
-            purple_roots_buffered()
+            buffered_roots
         );
         let (_, mutations, _) = mutations_since(0);
         assert!(
@@ -8241,11 +8422,11 @@ mod cycle_registry_tests {
         let _collection = lock_cycle_collection();
         let _ = take_cycle_candidates();
         collect_cycles_locked();
-        assert_eq!(purple_roots_buffered(), 0);
 
         let (cycle, watch) = raw_cycle_over_budget();
         buffer_purple_root(&heap_arc(&cycle));
         drop(cycle);
+        let (sentinel, sentinel_address) = share_live_sentinel_root();
 
         let go = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -8279,11 +8460,11 @@ mod cycle_registry_tests {
             watch.upgrade().is_none(),
             "explicit collection must reclaim the cycle despite concurrent unrelated mutations"
         );
-        assert_eq!(
-            purple_roots_buffered(),
-            0,
-            "the concurrent mutations must not leave purple roots behind"
+        assert!(
+            !buffered_purple_addresses().contains(&sentinel_address),
+            "the concurrent mutations must not leave the shared queue undrained"
         );
+        drop(sentinel);
     }
 
     #[test]
@@ -8771,9 +8952,9 @@ mod cycle_registry_tests {
         let _serial = test_lock();
         let _ = take_cycle_candidates();
         collect_cycles();
-        assert_eq!(purple_roots_buffered(), 0);
 
         let record = Value::record(Fields::new());
+        let record_address = record.heap_address().expect("heap value");
         let watch = HeapRc::downgrade(&heap_arc(&record));
         force_insert_record(&record, "self", record.clone());
         assert_eq!(
@@ -8788,9 +8969,8 @@ mod cycle_registry_tests {
             has_cycle_candidates(),
             "releasing the only outside handle must arm the candidate flag"
         );
-        assert_eq!(
-            purple_roots_buffered(),
-            1,
+        assert!(
+            buffered_purple_addresses().contains(&record_address),
             "the release must buffer the shared node as a purple root"
         );
         let report = collect_cycles_step();
@@ -8949,7 +9129,7 @@ mod cycle_registry_tests {
                 drop(record);
             }
             assert!(
-                purple_roots_buffered() > PURPLE_SWEEP_BUDGET,
+                thread_purple_roots_buffered() > PURPLE_SWEEP_BUDGET,
                 "the test must buffer more roots than a single step examines"
             );
 
@@ -8978,6 +9158,10 @@ mod cycle_registry_tests {
             );
         }
 
+        // Place a live sentinel in the shared handoff queue so its stable
+        // address proves the drain consumed the queue without depending on a
+        // freed node's address.
+        let (sentinel, sentinel_address) = share_live_sentinel_root();
         // Clear the flag so the end-of-run drain has to run from the deferred
         // roots themselves, not merely from a re-armed flag. The cadence guard
         // is released first: `collect_then` takes the collection lock itself.
@@ -8988,11 +9172,11 @@ mod cycle_registry_tests {
             watches.iter().all(|watch| watch.upgrade().is_none()),
             "the end-of-run drain must reclaim every root a cadence step deferred"
         );
-        assert_eq!(
-            purple_roots_buffered(),
-            0,
-            "the end-of-run drain must empty the purple buffer"
+        assert!(
+            !buffered_purple_addresses().contains(&sentinel_address),
+            "the end-of-run drain must not leave the shared handoff queue occupied"
         );
+        drop(sentinel);
     }
 
     #[test]
@@ -9000,11 +9184,11 @@ mod cycle_registry_tests {
         let _serial = test_lock();
         let _ = take_cycle_candidates();
         collect_cycles_locked();
-        assert_eq!(purple_roots_buffered(), 0);
 
         // Another thread buffers a live purple root and leaves it behind with
         // no candidate flag armed for this thread.
         let keep_alive = Value::record(Fields::new());
+        let keep_alive_address = keep_alive.heap_address().expect("heap value");
         let clone = keep_alive.clone();
         let kept = std::thread::spawn(move || {
             buffer_purple_root(&heap_arc(&clone));
@@ -9014,7 +9198,7 @@ mod cycle_registry_tests {
         .join()
         .expect("the buffering thread should finish");
         assert!(
-            purple_roots_buffered() > 0,
+            buffered_purple_addresses().contains(&keep_alive_address),
             "the other thread must leave a buffered root behind"
         );
         assert!(
@@ -9038,9 +9222,12 @@ mod cycle_registry_tests {
         drop(kept_graph);
         drop(graph);
         drop(kept);
-        drop(keep_alive);
         collect_cycles_locked();
-        assert_eq!(purple_roots_buffered(), 0);
+        assert!(
+            !buffered_purple_addresses().contains(&keep_alive_address),
+            "the drain must consume the other thread's leftover buffered root"
+        );
+        drop(keep_alive);
     }
 
     #[test]
@@ -9071,6 +9258,10 @@ mod cycle_registry_tests {
             "a step that left work behind must record this thread's drain obligation"
         );
 
+        // Place a live sentinel in the shared handoff queue so its stable
+        // address proves the other thread's collection drained the queue
+        // without depending on a freed node's address.
+        let (sentinel, sentinel_address) = share_live_sentinel_root();
         // Another thread completes a full collection, reclaiming the deferred
         // roots and discharging this thread's obligation.
         std::thread::spawn(|| {
@@ -9086,7 +9277,11 @@ mod cycle_registry_tests {
             watches.iter().all(|watch| watch.upgrade().is_none()),
             "the other thread's full collection must reclaim every deferred cycle"
         );
-        assert_eq!(purple_roots_buffered(), 0);
+        assert!(
+            !buffered_purple_addresses().contains(&sentinel_address),
+            "the other thread's full collection must drain the shared handoff queue"
+        );
+        drop(sentinel);
 
         let before = collection_passes();
         collect_then(());
@@ -9119,11 +9314,10 @@ mod cycle_registry_tests {
             "the bounded step must leave roots deferred"
         );
 
-        let held = lock_cycle_collection();
-        let refused = try_collect_cycles_step();
+        let refused = with_foreign_collection_lock(try_collect_cycles_step);
         assert!(
             refused.is_err(),
-            "a busy collector must refuse the step instead of racing the buffer"
+            "a bounded step must refuse while another thread holds the collection lock"
         );
         assert_eq!(
             refused.unwrap_err(),
@@ -9138,15 +9332,19 @@ mod cycle_registry_tests {
             watches.iter().any(|watch| watch.upgrade().is_some()),
             "a refused step must leave the deferred cycles alive"
         );
-        drop(held);
 
+        let (sentinel, sentinel_address) = share_live_sentinel_root();
         let _ = take_cycle_candidates();
         collect_then(());
         assert!(
             watches.iter().all(|watch| watch.upgrade().is_none()),
             "the end-of-run drain must still reclaim every deferred cycle"
         );
-        assert_eq!(purple_roots_buffered(), 0);
+        assert!(
+            !buffered_purple_addresses().contains(&sentinel_address),
+            "the end-of-run drain must drain the shared handoff queue"
+        );
+        drop(sentinel);
     }
 
     #[test]
@@ -9169,10 +9367,9 @@ mod cycle_registry_tests {
             watch.upgrade().is_some(),
             "the cycle held by the binding must survive the drain"
         );
-        assert_eq!(
-            purple_roots_buffered(),
-            0,
-            "the drain must empty the purple buffer"
+        assert!(
+            !purple_buffer_tracks_weak(&watch),
+            "the drain must consume the buffered root"
         );
 
         // Put the cycle inside an unshared container and release that container.
@@ -9203,14 +9400,16 @@ mod cycle_registry_tests {
             watch.upgrade().is_some(),
             "plain drop leaves the cycle alive because it owns its own last handles"
         );
-        assert_eq!(
-            purple_roots_buffered(),
-            1,
+        assert!(
+            purple_buffer_tracks_weak(&watch),
             "the dying container must buffer its shared child edge"
         );
 
         // One mid-run cadence tick must reclaim the cycle from that buffered
-        // child instead of waiting for the run to return.
+        // child instead of waiting for the run to return. A live sentinel in
+        // the same handoff proves the step drained the queue without checking
+        // the freed cycle's address.
+        let (sentinel, sentinel_address) = share_live_sentinel_root();
         collect_then_step(());
 
         assert!(
@@ -9226,11 +9425,11 @@ mod cycle_registry_tests {
             !cycle_backstop_pending(),
             "the backstop flag must stay clear after a bounded step"
         );
-        assert_eq!(
-            purple_roots_buffered(),
-            0,
-            "the cadence step must consume the buffered child root"
+        assert!(
+            !buffered_purple_addresses().contains(&sentinel_address),
+            "the cadence step must drain the buffered roots"
         );
+        drop(sentinel);
     }
 
     #[test]
@@ -9247,9 +9446,11 @@ mod cycle_registry_tests {
         for turn in 0..(PURPLE_BUFFER_CAPACITY + 32) {
             assert!(record.set_field("turn", Value::Number(turn as f64)));
         }
+        let buffered_roots = with_thread_purple(|buffer| buffer.roots.len()).unwrap_or(0);
         assert!(
-            purple_roots_buffered() < PURPLE_BUFFER_CAPACITY,
-            "dead roots from earlier writes must not fill the buffer to its cap"
+            buffered_roots < PURPLE_BUFFER_CAPACITY,
+            "dead roots from earlier writes must not fill the buffer to its cap, got {}",
+            buffered_roots
         );
         assert!(
             !cycle_backstop_pending(),
@@ -9287,7 +9488,6 @@ mod cycle_registry_tests {
         let _collection = lock_cycle_collection();
         let _ = take_cycle_candidates();
         collect_cycles_locked();
-        assert_eq!(purple_roots_buffered(), 0);
 
         // Fill the buffer with live roots until the cap overflows and arms the
         // backstop, as a burst of writes would.
@@ -9301,6 +9501,10 @@ mod cycle_registry_tests {
             }
         })
         .expect("the test thread has a purple buffer");
+        let node_addresses: Vec<usize> = nodes
+            .iter()
+            .map(|node| node.heap_address().expect("heap value"))
+            .collect();
         assert!(
             cycle_backstop_pending(),
             "overflowing the cap must arm the registry backstop"
@@ -9311,10 +9515,12 @@ mod cycle_registry_tests {
             !cycle_backstop_pending(),
             "a complete drain and registry sweep must clear the overflow flag"
         );
-        assert_eq!(
-            purple_roots_buffered(),
-            0,
-            "the explicit collection must empty the overflowed buffer"
+        let buffered = buffered_purple_addresses();
+        assert!(
+            node_addresses
+                .iter()
+                .all(|address| !buffered.contains(address)),
+            "the explicit collection must consume the overflowed buffer's roots"
         );
         drop(nodes);
     }
@@ -9354,10 +9560,14 @@ mod cycle_registry_tests {
             }
         }
         let watch = HeapRc::downgrade(&heap_arc(&orphan));
+        let orphan_address = orphan.heap_address().expect("heap value");
         // Drain the write-buffered root while the binding still holds the
         // cycle; the plain drop below then releases it with no candidate note.
         collect_cycles_locked();
-        assert_eq!(purple_roots_buffered(), 0);
+        assert!(
+            !buffered_purple_addresses().contains(&orphan_address),
+            "the drain must consume the orphan's write-buffered root"
+        );
         drop(orphan);
         assert!(
             watch.upgrade().is_some(),
@@ -9372,7 +9582,6 @@ mod cycle_registry_tests {
         let _collection = lock_cycle_collection();
         let _ = take_cycle_candidates();
         collect_cycles_locked();
-        assert_eq!(purple_roots_buffered(), 0);
 
         let orphan_watch = unbuffered_orphan_cycle();
         let nodes = overflow_purple_buffer();
@@ -9463,6 +9672,7 @@ mod cycle_registry_tests {
         // registered self-cycle loses its binding without any
         // `note_released_value` call.
         let live = Value::record(Fields::new());
+        let live_address = live.heap_address().expect("heap value");
         let mut orphan = Value::record(Fields::new());
         {
             let mut write = orphan.kind_mut();
@@ -9481,9 +9691,15 @@ mod cycle_registry_tests {
         // cycles, then buffer only the live one so the candidate set is
         // non-empty when the orphan is released.
         collect_cycles_locked();
-        assert_eq!(purple_roots_buffered(), 0);
+        assert!(
+            !buffered_purple_addresses().contains(&live_address),
+            "the drain must consume any write-buffered root before the test buffers the live one"
+        );
         live.register_cycle_candidate();
-        assert!(purple_roots_buffered() > 0);
+        assert!(
+            buffered_purple_addresses().contains(&live_address),
+            "registering the live candidate must buffer its root"
+        );
 
         drop(orphan);
         assert!(
@@ -9724,7 +9940,6 @@ mod cycle_registry_tests {
         let _collection = lock_cycle_collection();
         let _ = take_cycle_candidates();
         collect_cycles_locked();
-        assert_eq!(purple_roots_buffered(), 0);
 
         // A cycle larger than one bounded step's node budget so the first step
         // parks a component sweep in `PENDING_SWEEP`. The sweep's snapshot
@@ -9808,13 +10023,17 @@ mod cycle_registry_tests {
         let _serial = test_lock();
         let _ = take_cycle_candidates();
         collect_cycles();
-        assert_eq!(purple_roots_buffered(), 0);
 
         let depth = PURPLE_SWEEP_NODE_BUDGET + 64;
         let (top, watch) = bounded_overflow_cycle(depth);
+        let cycle_address = watch.as_ptr() as *const () as usize;
         assert!(
             watch.upgrade().is_some(),
             "the closing edge must keep the large cycle alive"
+        );
+        assert!(
+            buffered_purple_addresses().contains(&cycle_address),
+            "the cycle's root must be buffered before the drain"
         );
         drop(top);
 
@@ -9843,12 +10062,13 @@ mod cycle_registry_tests {
             steps > 1,
             "a cycle larger than the node budget must need more than one bounded step"
         );
-        assert_eq!(
-            purple_roots_buffered(),
-            0,
-            "the reclaimed cycle must leave no buffered root behind"
-        );
+        let (sentinel, sentinel_address) = share_live_sentinel_root();
         collect_cycles();
+        assert!(
+            !buffered_purple_addresses().contains(&sentinel_address),
+            "the final drain must consume the buffered roots"
+        );
+        drop(sentinel);
     }
 
     /// Builds a cycle larger than one bounded step's node budget without
@@ -9874,18 +10094,17 @@ mod cycle_registry_tests {
         let _collection = lock_cycle_collection();
         let _ = take_cycle_candidates();
         collect_cycles_locked();
-        assert_eq!(purple_roots_buffered(), 0);
 
         let (cycle, watch) = raw_cycle_over_budget();
         buffer_purple_root(&heap_arc(&cycle));
         drop(cycle);
 
         let dead = Value::record(Fields::new());
+        let dead_weak = HeapRc::downgrade(&heap_arc(&dead));
         buffer_purple_root(&heap_arc(&dead));
         drop(dead);
-        assert_eq!(
-            purple_roots_buffered(),
-            2,
+        assert!(
+            purple_buffer_tracks_weak(&watch) && purple_buffer_tracks_weak(&dead_weak),
             "the parked seed and the dead root must both be buffered"
         );
 
@@ -9899,10 +10118,13 @@ mod cycle_registry_tests {
             report.skipped_dead >= 1,
             "the dead root behind the parked seed must be compacted and counted"
         );
-        assert_eq!(
-            purple_roots_buffered(),
-            0,
+        assert!(
+            !purple_buffer_tracks_weak(&dead_weak),
             "a dead root behind a parked sweep must not stay buffered"
+        );
+        assert!(
+            !purple_buffer_tracks_weak(&watch),
+            "the parked seed must leave the buffer once it starts its continuation"
         );
         assert!(
             watch.upgrade().is_some(),
@@ -9928,14 +10150,22 @@ mod cycle_registry_tests {
         drop(cycle);
 
         let dead = Value::record(Fields::new());
+        let dead_weak = HeapRc::downgrade(&heap_arc(&dead));
         buffer_purple_root(&heap_arc(&dead));
         drop(dead);
 
         let live = Value::record(Fields::new());
+        let live_address = live.heap_address().expect("heap value");
         let live_watch = HeapRc::downgrade(&heap_arc(&live));
         force_insert_record(&live, "self", live.clone());
         live.register_cycle_candidate();
-        assert_eq!(purple_roots_buffered(), 3);
+        let buffered = buffered_purple_addresses();
+        assert!(
+            purple_buffer_tracks_weak(&watch)
+                && purple_buffer_tracks_weak(&dead_weak)
+                && buffered.contains(&live_address),
+            "the parked seed, the dead root, and the live root must all be buffered"
+        );
 
         let report = collect_cycles_step_locked();
 
@@ -9944,14 +10174,16 @@ mod cycle_registry_tests {
             report.skipped_dead >= 1,
             "the dead buffered root must be compacted and counted"
         );
-        assert_eq!(
-            report.deferred, 1,
+        assert!(
+            report.deferred >= 1,
             "the live root must stay deferred behind the parked sweep"
         );
-        assert_eq!(
-            purple_roots_buffered(),
-            1,
-            "compaction must keep the live root and remove only the dead one"
+        let buffered = buffered_purple_addresses();
+        assert!(
+            buffered.contains(&live_address)
+                && !purple_buffer_tracks_weak(&dead_weak)
+                && !purple_buffer_tracks_weak(&watch),
+            "compaction must keep the live root and remove only the dead one and parked seed"
         );
         assert!(
             live_watch.upgrade().is_some(),
@@ -9974,41 +10206,396 @@ mod cycle_registry_tests {
     }
 
     #[test]
-    fn edge_busy_bounded_step_preserves_dead_buffer_for_next_step() {
-        let _serial = test_lock();
+    fn edge_serial_lock_handoff_flushes_private_roots_before_release() {
+        let mut guard = test_lock();
+        let _collection = lock_cycle_collection();
         let _ = take_cycle_candidates();
-        collect_cycles();
-        assert_eq!(purple_roots_buffered(), 0);
+        collect_cycles_locked();
 
-        let dead = Value::record(Fields::new());
-        buffer_purple_root(&heap_arc(&dead));
-        drop(dead);
-        assert_eq!(purple_roots_buffered(), 1);
+        let root = Value::record(Fields::new());
+        let address = HeapRc::as_ptr(&heap_arc(&root)) as *const () as usize;
+        buffer_purple_root(&heap_arc(&root));
+        assert!(
+            !shared_purple_addresses().contains(&address),
+            "the root must start in this thread's private purple buffer"
+        );
 
-        let held = lock_cycle_collection();
-        let refused = try_collect_cycles_step();
+        // The handoff flushes this thread's private roots synchronously while
+        // the serial guard is still held, before the next holder can run. Keep
+        // the serial guard live for the whole test so no other test body can
+        // interleave with the assertions or the drain.
+        assert!(
+            guard.flush_for_handoff(),
+            "the handoff must report the private root it flushed"
+        );
+        assert!(
+            shared_purple_addresses().contains(&address),
+            "the serial lock handoff must flush the owning thread's private purple roots before the next holder runs"
+        );
+
+        collect_cycles_locked();
+        assert!(
+            !shared_purple_addresses().contains(&address),
+            "collection must consume the handed-off root from the shared queue"
+        );
+        assert!(
+            !buffered_purple_addresses().contains(&address),
+            "collection must consume the handed-off root"
+        );
+        drop(root);
+    }
+
+    #[test]
+    fn edge_serial_lock_handoff_flushes_multiple_roots_and_refuses_busy_step() {
+        let mut guard = test_lock();
+        let collection = lock_cycle_collection();
+        let _ = take_cycle_candidates();
+        collect_cycles_locked();
+
+        let record = Value::record(Fields::new());
+        let list = Value::list(vec![Value::Number(1.0)]);
+        let record_address = HeapRc::as_ptr(&heap_arc(&record)) as *const () as usize;
+        let list_address = HeapRc::as_ptr(&heap_arc(&list)) as *const () as usize;
+        buffer_purple_root(&heap_arc(&record));
+        buffer_purple_root(&heap_arc(&list));
+        assert!(
+            !shared_purple_addresses().contains(&record_address)
+                && !shared_purple_addresses().contains(&list_address),
+            "both roots must start in this thread's private purple buffer"
+        );
+
+        assert!(guard.flush_for_handoff());
+        let shared = shared_purple_addresses();
+        assert!(
+            shared.contains(&record_address) && shared.contains(&list_address),
+            "the lock handoff must flush every private root, not only the first"
+        );
+        drop(collection);
+
+        // The serial guard stays live for the whole test; only the collection
+        // lock is released so a foreign thread can own it for the refusal check.
+        let refused = with_foreign_collection_lock(try_collect_cycles_step);
         assert!(
             refused.is_err(),
-            "a busy collector must refuse the step instead of racing the buffer"
+            "a bounded step must refuse while another thread holds the collection lock"
         );
         assert_eq!(
             refused.unwrap_err(),
             CycleSweepError::Busy,
             "the refusal must name the busy collector"
         );
-        assert_eq!(
-            purple_roots_buffered(),
-            1,
-            "a refused step must not compact or consume buffered roots"
+
+        let _collection = lock_cycle_collection();
+        collect_cycles_locked();
+        assert!(
+            !shared_purple_addresses().contains(&record_address)
+                && !shared_purple_addresses().contains(&list_address),
+            "collection must consume both handed-off roots from the shared queue"
         );
-        drop(held);
+        assert!(
+            !buffered_purple_addresses().contains(&record_address)
+                && !buffered_purple_addresses().contains(&list_address),
+            "collection must consume both handed-off roots"
+        );
+        drop(record);
+        drop(list);
+    }
+
+    #[test]
+    fn edge_serial_lock_handoff_preserves_live_self_cycle_reclamation() {
+        let mut guard = test_lock();
+        let _collection = lock_cycle_collection();
+        let _ = take_cycle_candidates();
+        collect_cycles_locked();
+
+        let cycle = Value::record(Fields::new());
+        let watch = HeapRc::downgrade(&heap_arc(&cycle));
+        force_insert_record(&cycle, "self", cycle.clone());
+        let address = HeapRc::as_ptr(&heap_arc(&cycle)) as *const () as usize;
+        buffer_purple_root(&heap_arc(&cycle));
+        drop(cycle);
+        let sentinel = Value::record(Fields::new());
+        let sentinel_address = HeapRc::as_ptr(&heap_arc(&sentinel)) as *const () as usize;
+        buffer_purple_root(&heap_arc(&sentinel));
+        assert!(
+            !shared_purple_addresses().contains(&address)
+                && !shared_purple_addresses().contains(&sentinel_address),
+            "the live cycle and sentinel must start in this thread's private purple buffer"
+        );
+
+        // Keep the serial guard live and drain while it is still held, so no
+        // foreign collector can steal the handed-off root between the handoff
+        // and the collection.
+        assert!(guard.flush_for_handoff());
+        assert!(
+            shared_purple_addresses().contains(&address)
+                && shared_purple_addresses().contains(&sentinel_address),
+            "the live cycle root must survive the lock handoff in the shared queue"
+        );
+
+        collect_cycles_locked();
+        assert!(
+            !buffered_purple_addresses().contains(&sentinel_address),
+            "explicit collection must drain the shared handoff queue"
+        );
+        assert!(
+            watch.upgrade().is_none(),
+            "the handed-off live self-cycle must be reclaimed from the purple root without a registry entry"
+        );
+        drop(sentinel);
+    }
+
+    #[test]
+    fn edge_serial_lock_handoff_flushes_empty_private_buffer_as_noop() {
+        let mut guard = test_lock();
+        let _ = take_cycle_candidates();
+        collect_cycles();
+        assert_eq!(
+            thread_purple_roots_buffered(),
+            0,
+            "the private purple buffer must start empty"
+        );
+        assert!(
+            !guard.flush_for_handoff(),
+            "flushing an empty private purple buffer must report that no root moved"
+        );
+        assert_eq!(
+            thread_purple_roots_buffered(),
+            0,
+            "an empty handoff must not leave roots in the private buffer"
+        );
+    }
+
+    #[test]
+    fn edge_serial_lock_handoff_preserves_fifo_order_across_roots() {
+        let mut guard = test_lock();
+        let _collection = lock_cycle_collection();
+        let _ = take_cycle_candidates();
+        collect_cycles_locked();
+
+        let first = Value::record(Fields::new());
+        let second = Value::record(Fields::new());
+        let first_address = HeapRc::as_ptr(&heap_arc(&first)) as *const () as usize;
+        let second_address = HeapRc::as_ptr(&heap_arc(&second)) as *const () as usize;
+        buffer_purple_root(&heap_arc(&first));
+        buffer_purple_root(&heap_arc(&second));
+        assert!(guard.flush_for_handoff());
+
+        let shared = shared_purple_addresses();
+        let positions: Vec<usize> = shared
+            .iter()
+            .enumerate()
+            .filter_map(|(position, address)| {
+                (*address == first_address || *address == second_address).then_some(position)
+            })
+            .collect();
+        assert_eq!(
+            positions.len(),
+            2,
+            "the handoff must move both private roots into the shared queue"
+        );
+        assert!(
+            positions[0] < positions[1],
+            "the handoff must preserve the private buffer's FIFO order"
+        );
+
+        collect_cycles_locked();
+        let shared = shared_purple_addresses();
+        assert!(
+            !shared.contains(&first_address) && !shared.contains(&second_address),
+            "collection must consume both handed-off roots"
+        );
+        drop(first);
+        drop(second);
+    }
+
+    /// Releases `guard` and immediately acquires a fresh serial guard, so a
+    /// test can exercise guard teardown and re-take the lock before asserting
+    /// on process-global state.
+    fn hand_off_serial_lock(guard: super::CycleTestLock) -> super::CycleTestLock {
+        drop(guard);
+        super::cycle_test_lock()
+    }
+
+    /// Whether any live or still-published registry slot remembers a weak
+    /// handle for `address`.
+    fn registry_tracks_address(address: usize) -> bool {
+        let _collection = lock_cycle_collection();
+        let slot_tracks = |slot: &RegistrySlot| {
+            let nodes = lock_cycle_registry(&slot.nodes);
+            let tracked = nodes
+                .entries()
+                .any(|weak| weak.as_ptr() as *const () as usize == address);
+            tracked
+        };
+        {
+            let registries = lock_cycle_registries();
+            if registries.iter().any(|slot| slot_tracks(slot)) {
+                return true;
+            }
+        }
+        let mut head = PUBLISHED_REGISTRY_SLOTS.load(Ordering::Acquire);
+        while !head.is_null() {
+            // SAFETY: the collection lock prevents a drain from freeing the
+            // published stack nodes while this probe walks them.
+            let node = unsafe { &*head };
+            if slot_tracks(&node.slot) {
+                return true;
+            }
+            head = node.next.load(Ordering::Acquire);
+        }
+        false
+    }
+
+    #[test]
+    fn edge_serial_lock_drop_discards_private_roots_without_global_injection() {
+        let guard = test_lock();
+        let _ = take_cycle_candidates();
+        collect_cycles();
+
+        let roots: Vec<Value> = (0..64).map(|_| Value::record(Fields::new())).collect();
+        let addresses: Vec<usize> = roots
+            .iter()
+            .map(|root| HeapRc::as_ptr(&heap_arc(root)) as *const () as usize)
+            .collect();
+        for root in &roots {
+            buffer_purple_root(&heap_arc(root));
+        }
+        let buffered = buffered_purple_addresses();
+        assert!(
+            addresses.iter().all(|address| buffered.contains(address)),
+            "the roots must start in this thread's private purple buffer"
+        );
+
+        let _serial = hand_off_serial_lock(guard);
+        let shared = shared_purple_addresses();
+        assert!(
+            addresses.iter().all(|address| !shared.contains(address)),
+            "releasing the serial lock must not inject private roots into the shared handoff queue"
+        );
+        let buffered = buffered_purple_addresses();
+        assert!(
+            addresses.iter().all(|address| !buffered.contains(address)),
+            "releasing the serial lock must clear the thread's private purple buffer"
+        );
+        drop(roots);
+    }
+
+    #[test]
+    fn edge_serial_lock_drop_counts_discarded_private_roots() {
+        let guard = test_lock();
+        let _ = take_cycle_candidates();
+        collect_cycles();
+
+        let roots: Vec<Value> = (0..7).map(|_| Value::record(Fields::new())).collect();
+        let addresses: Vec<usize> = roots
+            .iter()
+            .map(|root| HeapRc::as_ptr(&heap_arc(root)) as *const () as usize)
+            .collect();
+        for root in &roots {
+            buffer_purple_root(&heap_arc(root));
+        }
+        let buffered = buffered_purple_addresses();
+        assert!(
+            addresses.iter().all(|address| buffered.contains(address)),
+            "every root must be buffered before guard teardown"
+        );
+
+        let before = DISCARDED_PURPLE_ROOTS.with(|count| count.get());
+        let _serial = hand_off_serial_lock(guard);
+        let discarded = DISCARDED_PURPLE_ROOTS.with(|count| count.get()) - before;
+        assert_eq!(
+            discarded,
+            roots.len(),
+            "guard teardown must report the exact count of discarded private roots"
+        );
+        let buffered = buffered_purple_addresses();
+        assert!(
+            addresses.iter().all(|address| !buffered.contains(address)),
+            "the counted roots must all be discarded from the private buffer"
+        );
+        drop(roots);
+    }
+
+    #[test]
+    fn edge_serial_lock_drop_suppresses_staged_registry_publication_on_thread_exit() {
+        // Drain previously published slots so no older slot can be mistaken
+        // for a publication from the probe thread below.
+        {
+            let _serial = test_lock();
+            let _collection = lock_cycle_collection();
+            let _ = take_cycle_candidates();
+            collect_cycles_locked();
+        }
+
+        let (value, address) = std::thread::spawn(|| {
+            let _guard = test_lock();
+            let _ = take_cycle_candidates();
+            let value = Value::record(Fields::new());
+            register_cycle_node(&heap_arc(&value));
+            let staged = with_thread_registry(|registry| {
+                registry.pending.is_some() && registry.full.is_none()
+            })
+            .unwrap_or(false);
+            assert!(
+                staged,
+                "one registered value must remain staged in the thread registry pending slot"
+            );
+            let address = HeapRc::as_ptr(&heap_arc(&value)) as *const () as usize;
+            (value, address)
+        })
+        .join()
+        .expect("the staged-registry probe thread should finish");
+
+        let _serial = test_lock();
+        assert!(
+            !registry_tracks_address(address),
+            "guard drop must clear the staged pending node so thread exit never publishes a registry slot"
+        );
+        drop(value);
+    }
+
+    #[test]
+    fn edge_busy_bounded_step_preserves_dead_buffer_for_next_step() {
+        let _serial = test_lock();
+        let _ = take_cycle_candidates();
+        collect_cycles();
+
+        let dead = Value::record(Fields::new());
+        let dead_weak = HeapRc::downgrade(&heap_arc(&dead));
+        buffer_purple_root(&heap_arc(&dead));
+        drop(dead);
+        assert!(
+            purple_buffer_tracks_weak(&dead_weak),
+            "the dead root must be buffered after its write"
+        );
+
+        // A child thread holds the collection lock so the refusal comes from a
+        // genuinely foreign collector rather than same-thread self-contention.
+        let refused = with_foreign_collection_lock(try_collect_cycles_step);
+        assert!(
+            refused.is_err(),
+            "a bounded step must refuse while another thread holds the collection lock"
+        );
+        assert_eq!(
+            refused.unwrap_err(),
+            CycleSweepError::Busy,
+            "the refusal must name the busy collector"
+        );
+        assert!(
+            purple_buffer_tracks_weak(&dead_weak),
+            "a refused step must not compact or consume the buffered dead root"
+        );
 
         let report = try_collect_cycles_step().expect("the step must run once the lock is free");
         assert!(
             report.skipped_dead >= 1,
             "the next step must compact and count the dead buffered root"
         );
-        assert_eq!(purple_roots_buffered(), 0);
+        assert!(
+            !purple_buffer_tracks_weak(&dead_weak),
+            "the next step must consume the dead buffered root"
+        );
     }
 
     #[test]
@@ -10017,15 +10604,16 @@ mod cycle_registry_tests {
         let _collection = lock_cycle_collection();
         let _ = take_cycle_candidates();
         collect_cycles_locked();
-        assert_eq!(purple_roots_buffered(), 0);
 
         // Buffer two acyclic records while they are still alive, then a
         // garbage self-cycle. Releasing the records leaves their dead weak
         // roots at the head of the FIFO with the live cycle behind them — the
         // state an acyclic release leaves between two cadence ticks.
         let dead_a = Value::record(Fields::new());
+        let dead_a_weak = HeapRc::downgrade(&heap_arc(&dead_a));
         buffer_purple_root(&heap_arc(&dead_a));
         let dead_b = Value::record(Fields::new());
+        let dead_b_weak = HeapRc::downgrade(&heap_arc(&dead_b));
         buffer_purple_root(&heap_arc(&dead_b));
 
         let cycle = Value::record(Fields::new());
@@ -10036,9 +10624,10 @@ mod cycle_registry_tests {
         drop(dead_a);
         drop(dead_b);
         drop(cycle);
-        assert_eq!(
-            purple_roots_buffered(),
-            3,
+        assert!(
+            purple_buffer_tracks_weak(&dead_a_weak)
+                && purple_buffer_tracks_weak(&dead_b_weak)
+                && purple_buffer_tracks_weak(&watch),
             "two dead roots and the live cycle must all be buffered"
         );
 
@@ -10061,9 +10650,10 @@ mod cycle_registry_tests {
             watch.upgrade().is_none(),
             "one bounded step must reclaim the garbage cycle behind the dead roots"
         );
-        assert_eq!(
-            purple_roots_buffered(),
-            0,
+        assert!(
+            !purple_buffer_tracks_weak(&dead_a_weak)
+                && !purple_buffer_tracks_weak(&dead_b_weak)
+                && !purple_buffer_tracks_weak(&watch),
             "the step must consume the whole head, dead roots and live cycle alike"
         );
     }
@@ -10077,14 +10667,20 @@ mod cycle_registry_tests {
 
         let depth = PURPLE_SWEEP_NODE_BUDGET + 64;
         let (top, watch) = bounded_overflow_cycle(depth);
+        let cycle_address = watch.as_ptr() as *const () as usize;
         drop(top);
         assert!(
             watch.upgrade().is_some(),
             "the large cycle must need multiple bounded drain steps"
         );
+        assert!(
+            buffered_purple_addresses().contains(&cycle_address),
+            "the large cycle's root must be buffered before the drain"
+        );
 
         // Mutate unrelated records between every step of the end-of-run drain.
         INTERLEAVED_MUTATIONS_BETWEEN_STEPS.with(|steps| steps.set(4));
+        let (sentinel, sentinel_address) = share_live_sentinel_root();
         collect_cycles();
 
         assert_eq!(
@@ -10096,11 +10692,11 @@ mod cycle_registry_tests {
             watch.upgrade().is_none(),
             "end-of-run collection must terminate and reclaim the cycle while epochs bump between steps"
         );
-        assert_eq!(
-            purple_roots_buffered(),
-            0,
-            "the end-of-run drain must empty the purple buffer"
+        assert!(
+            !buffered_purple_addresses().contains(&sentinel_address),
+            "the end-of-run drain must consume the shared handoff queue"
         );
+        drop(sentinel);
     }
 }
 

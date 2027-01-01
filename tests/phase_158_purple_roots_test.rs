@@ -12,35 +12,53 @@
 //! the storage was actually freed instead of merely becoming unreachable. No
 //! test reads a wall clock, the network or the filesystem.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use redblue::intrusive::SharedWeak;
 use redblue::parser::Stmt;
 use redblue::{
-    collect_cycles, collect_cycles_step, purple_roots_buffered, CapturedScope, Fields,
-    FunctionBody, FunctionValue, Shared, Value, ValueKind, PURPLE_SWEEP_BUDGET,
-    PURPLE_SWEEP_NODE_BUDGET,
+    buffered_purple_addresses, collect_cycles, collect_cycles_step, purple_root_address,
+    thread_purple_roots_buffered, CapturedScope, Fields, FunctionBody, FunctionValue, Shared,
+    Value, ValueKind, PURPLE_SWEEP_BUDGET, PURPLE_SWEEP_NODE_BUDGET,
 };
 
-/// Serialises the tests in this file.
+/// Serialises the tests in this file with the library's process-wide cycle-test
+/// guard.
 ///
 /// The purple buffer and the cycle registry are process-wide, so a step run by
 /// one test can consume a root another test is still building with the raw-map
-/// `force_insert` escape hatch. Running the tests one at a time keeps those
-/// writes from racing a sweep on another test thread; the production code has no
-/// such unsynchronised writer.
-static TEST_LOCK: Mutex<()> = Mutex::new(());
-
-fn test_lock() -> MutexGuard<'static, ()> {
-    TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// `force_insert` escape hatch. On drop the library guard clears this thread's
+/// private purple roots and its staged cycle registry before releasing the
+/// lock, so a test thread's TLS destructors cannot inject stale roots or a
+/// registry slot after the next test has started. The shared handoff path is
+/// exercised explicitly by the library's own handoff and thread-teardown tests.
+fn test_lock() -> redblue::CycleTestLock {
+    redblue::cycle_test_lock()
 }
 
 /// Drains every root buffered before the measured window, so a test's counts are
 /// its own and not another test's leftovers.
 fn settle() {
     collect_cycles();
+}
+
+/// Creates a live record on a finished worker thread so its write-buffered
+/// purple root is flushed to the shared handoff queue, returning the value and
+/// its heap address. The sentinel stays alive until the caller drops it, so its
+/// address remains stable for buffer-presence assertions.
+fn shared_live_sentinel() -> (Value, usize) {
+    let sentinel = std::thread::spawn(|| {
+        let mut record = Value::record(Fields::new());
+        assert!(
+            record.set_field("mark", Value::Number(1.0)),
+            "the sentinel record must accept its field write"
+        );
+        record
+    })
+    .join()
+    .expect("the sentinel thread should finish");
+    let address = purple_root_address(&sentinel).expect("heap value");
+    (sentinel, address)
 }
 
 /// The fields storage behind a record value.
@@ -126,25 +144,35 @@ fn deep_cycle(depth: usize) -> (Value, SharedWeak<Fields>) {
 fn edge_purple_sweep_is_bounded_per_step() {
     let _serial = test_lock();
     settle();
-    assert_eq!(
-        purple_roots_buffered(),
-        0,
+    assert!(
+        buffered_purple_addresses().is_empty(),
         "the measured window must start with an empty purple buffer"
+    );
+    assert_eq!(
+        thread_purple_roots_buffered(),
+        0,
+        "the measured window must start with an empty private purple buffer"
     );
 
     // More independent self-cycles than one bounded step can examine, even if a
     // cycle contributes a single purple root, so the step must leave work behind.
     let cycles = PURPLE_SWEEP_BUDGET + 22;
     let mut watches = Vec::with_capacity(cycles);
+    let mut addresses = Vec::with_capacity(cycles);
     for _ in 0..cycles {
         let (record, watch) = self_cycle();
+        addresses.push(purple_root_address(&record).expect("heap value"));
         watches.push(watch);
         drop(record);
     }
-    let buffered = purple_roots_buffered();
+    let own_roots = buffered_purple_addresses();
+    let own_buffered = addresses
+        .iter()
+        .filter(|address| own_roots.contains(address))
+        .count();
     assert!(
-        buffered > PURPLE_SWEEP_BUDGET,
-        "the test must buffer more roots than a single step can examine"
+        own_buffered > PURPLE_SWEEP_BUDGET,
+        "the test must buffer more roots than a single step can examine, buffered {own_buffered}"
     );
 
     let report = collect_cycles_step();
@@ -158,10 +186,25 @@ fn edge_purple_sweep_is_bounded_per_step() {
         "one step must stay inside its node budget, visited {} nodes",
         report.nodes_visited
     );
+    let buffered_after = buffered_purple_addresses();
+    assert!(
+        buffered_after
+            .iter()
+            .all(|address| own_roots.contains(address)),
+        "the step must not introduce roots from outside this test's measured window"
+    );
+    let own_after = own_roots
+        .iter()
+        .filter(|address| buffered_after.contains(address))
+        .count();
+    assert_eq!(
+        report.deferred, own_after,
+        "the deferred count must exactly match this test's roots left buffered"
+    );
     assert_eq!(
         report.examined + report.skipped_dead + report.deferred,
-        buffered,
-        "every buffered root must be examined, skipped as dead, or deferred"
+        own_roots.len(),
+        "every buffered root must be examined, skipped as dead, or deferred exactly once"
     );
     assert!(
         report.deferred > 0,
@@ -181,16 +224,23 @@ fn edge_purple_sweep_is_bounded_per_step() {
         "a bounded step must leave some deferred cycles unreclaimed"
     );
 
+    // Put a live sentinel in the shared handoff queue so its stable address
+    // proves the drain consumed the queue without consulting freed addresses.
+    let (sentinel, sentinel_address) = shared_live_sentinel();
+    assert!(
+        buffered_purple_addresses().contains(&sentinel_address),
+        "the sentinel worker must flush its root to the shared handoff queue"
+    );
     collect_cycles();
     assert!(
         watches.iter().all(|watch| watch.upgrade().is_none()),
         "draining the buffer must reclaim every buffered cycle"
     );
-    assert_eq!(
-        purple_roots_buffered(),
-        0,
+    assert!(
+        !buffered_purple_addresses().contains(&sentinel_address),
         "a drained buffer must hold no roots"
     );
+    drop(sentinel);
 }
 
 #[test]
@@ -262,24 +312,55 @@ fn edge_thousand_node_cycle_is_reclaimed_by_a_bounded_sweep() {
 fn edge_live_cycle_reachable_from_a_root_survives_bounded_sweeps() {
     let _serial = test_lock();
     settle();
+    assert!(
+        buffered_purple_addresses().is_empty(),
+        "the measured window must start with an empty purple buffer"
+    );
 
     let (record, watch) = self_cycle();
+    let address = purple_root_address(&record).expect("heap value");
+    let own_roots = buffered_purple_addresses();
+    assert!(
+        own_roots.contains(&address),
+        "the live cycle's root must be buffered for the bounded sweeps"
+    );
 
     for _ in 0..4 {
-        let buffered = purple_roots_buffered();
-        let report = collect_cycles_step();
+        let buffered_before = buffered_purple_addresses();
         assert!(
-            report.examined <= buffered,
-            "a step cannot examine more roots than were buffered"
+            buffered_before
+                .iter()
+                .all(|buffered| own_roots.contains(buffered)),
+            "no root outside this test's measured window may enter the buffer"
+        );
+        let own_before = own_roots
+            .iter()
+            .filter(|root| buffered_before.contains(root))
+            .count();
+        let report = collect_cycles_step();
+        let buffered_after = buffered_purple_addresses();
+        assert!(
+            buffered_after
+                .iter()
+                .all(|buffered| own_roots.contains(buffered)),
+            "a step must not introduce roots outside this test's measured window"
+        );
+        let own_after = own_roots
+            .iter()
+            .filter(|root| buffered_after.contains(root))
+            .count();
+        assert!(
+            report.examined <= PURPLE_SWEEP_BUDGET,
+            "a step cannot examine more roots than its candidate budget"
         );
         assert_eq!(
-            report.deferred,
-            purple_roots_buffered(),
-            "the deferred count must equal the roots left buffered"
+            report.deferred, own_after,
+            "the deferred count must exactly match this test's roots left buffered"
         );
-        assert!(
-            report.examined + report.skipped_dead + report.deferred == buffered,
-            "every buffered root must be examined, skipped as dead, or deferred"
+        assert_eq!(
+            report.examined + report.skipped_dead + report.deferred,
+            own_before,
+            "every buffered root must be examined, skipped as dead, or deferred exactly once"
         );
         assert!(
             watch.upgrade().is_some(),
@@ -354,8 +435,8 @@ fn edge_an_empty_purple_buffer_makes_a_step_a_noop() {
     assert_eq!(report.skipped_dead, 0, "an empty buffer skips nothing");
     assert_eq!(report.deferred, 0, "an empty buffer defers nothing");
     assert_eq!(
-        purple_roots_buffered(),
+        thread_purple_roots_buffered(),
         0,
-        "a no-op step must not buffer anything"
+        "a no-op step must not leave roots in this thread's buffer"
     );
 }

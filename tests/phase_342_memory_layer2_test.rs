@@ -13,18 +13,16 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
 
 use redblue::intrusive::{
     local_rc_fast_path_operations, rc_promotion_operations, reset_local_rc_fast_path_operations,
     shared_rc_atomic_operations, Shared, TYPE_LIST,
 };
 use redblue::{
-    collect_cycles, purple_roots_buffered, run_isolated_in, Error, Fields, LeakVerification, Span,
-    Value, ValueKind,
+    buffered_purple_addresses, collect_cycles, purple_root_address, run_isolated_in,
+    thread_purple_roots_buffered, Error, Fields, LeakVerification, Span, Value, ValueKind,
 };
 
-static SERIAL: Mutex<()> = Mutex::new(());
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
@@ -49,10 +47,27 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+fn serial() -> redblue::CycleTestLock {
+    redblue::cycle_test_lock()
+}
+
+/// Creates a live record on a finished worker thread so its write-buffered
+/// purple root is flushed to the shared handoff queue, returning the value and
+/// its heap address. The sentinel stays alive until the caller drops it, so its
+/// address remains stable for buffer-presence assertions.
+fn shared_live_sentinel() -> (Value, usize) {
+    let sentinel = std::thread::spawn(|| {
+        let mut record = Value::record(Fields::new());
+        assert!(
+            record.set_field("mark", Value::Number(1.0)),
+            "the sentinel record must accept its field write"
+        );
+        record
+    })
+    .join()
+    .expect("the sentinel thread should finish");
+    let address = purple_root_address(&sentinel).expect("heap value");
+    (sentinel, address)
 }
 
 struct TrackGuard;
@@ -1181,24 +1196,30 @@ fn edge_explicit_collection_unions_buffered_roots_for_deep_chain() {
         ValueKind::Record(fields) => Shared::downgrade(&fields),
         other => panic!("expected a record, got {other:?}"),
     };
+    let mut parent_addresses = Vec::with_capacity(depth);
     for step in 0..depth {
         let mut parent = Value::record(Fields::new());
         assert!(
             parent.set_field("next", root),
             "unique parent field write {step} must succeed"
         );
+        parent_addresses.push(purple_root_address(&parent).expect("heap value"));
         root = parent;
     }
-    assert_eq!(
-        purple_roots_buffered(),
-        depth,
+    let buffered = buffered_purple_addresses();
+    assert!(
+        parent_addresses
+            .iter()
+            .all(|address| buffered.contains(address)),
         "each unique field write must buffer its parent root"
     );
 
     collect_cycles();
-    assert_eq!(
-        purple_roots_buffered(),
-        0,
+    let buffered = buffered_purple_addresses();
+    assert!(
+        parent_addresses
+            .iter()
+            .all(|address| !buffered.contains(address)),
         "union snapshot collection must drain every buffered root"
     );
     assert!(
@@ -1243,12 +1264,26 @@ fn edge_shared_alias_in_deep_chain_survives_until_the_alias_drops() {
         "the chain must survive while the outside alias remains bound"
     );
     drop(kept);
+    let (sentinel, sentinel_address) = shared_live_sentinel();
+    assert!(
+        buffered_purple_addresses().contains(&sentinel_address),
+        "the sentinel must be buffered in the shared handoff queue"
+    );
     collect_cycles();
-    assert_eq!(purple_roots_buffered(), 0);
+    assert!(
+        !buffered_purple_addresses().contains(&sentinel_address),
+        "collection must drain the shared handoff queue"
+    );
+    assert_eq!(
+        thread_purple_roots_buffered(),
+        0,
+        "collection must drain this thread's private purple buffer"
+    );
     assert!(
         watch.upgrade().is_none(),
         "dropping the last outside alias must let collection reclaim the chain"
     );
+    drop(sentinel);
 }
 
 #[test]

@@ -2246,6 +2246,15 @@ pub use value::{
     PURPLE_SWEEP_BUDGET, PURPLE_SWEEP_NODE_BUDGET,
 };
 
+/// Test-only handoff guard and cycle-buffer inspection helpers shared by unit
+/// and integration tests.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use value::{
+    buffered_purple_addresses, cycle_test_lock, purple_root_address, thread_purple_roots_buffered,
+    CycleTestLock,
+};
+
 #[cfg(test)]
 mod version_tests {
     use super::*;
