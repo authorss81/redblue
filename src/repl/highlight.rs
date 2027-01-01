@@ -879,7 +879,7 @@ mod tests {
 
     #[test]
     fn two_thousand_lines_of_real_code_highlight_in_under_a_second() {
-        let source = include_str!("../../bootstrap/compiler.rb");
+        let source = include_str!("../../bootstrap/compiler.rbl");
         let lines: Vec<&str> = source.lines().collect();
         assert!(
             !lines.is_empty(),

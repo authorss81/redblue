@@ -12,17 +12,17 @@ is about who writes it.
 |---|---|---|
 | **S0** | The Rust `rb`: a tree-walking interpreter | `cargo test` is green and `rb run` runs every `examples/*.rb` |
 | **S1** | `rb compile` — a bytecode compiler written in Rust | it emits `.rbc`, and `rb vm file.rbc` runs it |
-| **S2** | `bootstrap/compiler.rb` — the same compiler written in Redblue | `rb run bootstrap/compiler.rb in.rb out.rbc` emits the same bytes as `rb compile` does |
+| **S2** | `bootstrap/compiler.rbl` — the same compiler written in Redblue | `rb run bootstrap/compiler.rbl in.rb out.rbc` emits the same bytes as `rb compile` does |
 | **S3** | **done** — the compiler, compiled by itself | `stage1.rbc` and `stage2.rbc` are byte-identical |
 | **S4** | **done** — the shipped compiler is built by the self-hosted compiler | `rb bootstrap` writes `compiler.rbc` only when `stage1.rbc == stage2.rbc`, and `bootstrap/build.sh` re-checks it from the files on disk |
 
 Two names are used throughout, and they are always the same two files:
 
-- **stage 1** is `bootstrap/compiler.rb` compiled by the Rust frontend:
-  `rb compile bootstrap/compiler.rb -o stage1.rbc`. The compiler, running on a
+- **stage 1** is `bootstrap/compiler.rbl` compiled by the Rust frontend:
+  `rb compile bootstrap/compiler.rbl -o stage1.rbc`. The compiler, running on a
   machine it cannot itself produce.
 - **stage 2** is what that file writes when it is given its own source:
-  `rb vm stage1.rbc bootstrap/compiler.rb stage2.rbc`. The same compiler, its
+  `rb vm stage1.rbc bootstrap/compiler.rbl stage2.rbc`. The same compiler, its
   Redblue source compiled to bytecode, executed by `rb vm`.
 
 ## S4: who writes the file that ships
@@ -30,7 +30,7 @@ Two names are used throughout, and they are always the same two files:
 `rb` is a Rust binary and no Redblue program emits a machine code executable, so
 "the release is built by Redblue" cannot mean the executable. It means the
 compiler the release carries: `compiler.rbc` is stage 2's bytes, written by
-`bootstrap/compiler.rb` running as bytecode, and the build refuses to write it
+`bootstrap/compiler.rbl` running as bytecode, and the build refuses to write it
 unless it is byte-identical to what the Rust frontend produced.
 
 ```bash
@@ -79,13 +79,13 @@ rb vm target/release-bootstrap/compiler.rbc examples/hello.rb hello.rbc
 There is no weaker version of this that counts. "The output is a valid `.rbc`"
 is satisfied by a compiler that writes nonsense; "the output is plausible" is
 satisfied by one that is *almost* right. The claim S3 makes is that compiling
-`bootstrap/compiler.rb` with a compiler that was itself compiled from
-`bootstrap/compiler.rb` produces exactly the bytes that compiling it with the
+`bootstrap/compiler.rbl` with a compiler that was itself compiled from
+`bootstrap/compiler.rbl` produces exactly the bytes that compiling it with the
 Rust frontend does — so the file contains nothing that only the Rust build knows,
 and nothing that is a coincidence of this one input.
 
 No shimming is permitted on the way to it. There is no Rust fast path that a
-Redblue program silently falls back to: if `bootstrap/compiler.rb` does not do
+Redblue program silently falls back to: if `bootstrap/compiler.rbl` does not do
 something, then stage 2 does not do it either, and the comparison above says so.
 And the language is not changed to make self-hosting easier — a grammar change
 needed for S2 or S3 has to be justified on its own merits, in its own phase, and
@@ -103,7 +103,7 @@ That is one program instead of hundreds, and it is much harder for three reasons
 
 **It is the only input with the compiler's own shape.** Every corpus program is
 small enough that a mistake in the code generator lands somewhere the tests
-already look. `bootstrap/compiler.rb` is 2 800 lines of deeply nested
+already look. `bootstrap/compiler.rbl` is 2 800 lines of deeply nested
 if/else chains and loops within loops, so it exercises code paths nothing else
 does. Two of its bugs were found only here and are named below.
 
@@ -119,7 +119,7 @@ today; one self-compilation takes about 16 000 000 of them.
 
 ## What the fixed point has already caught
 
-Two defects in `bootstrap/compiler.rb` were invisible to every S2 test and
+Two defects in `bootstrap/compiler.rbl` were invisible to every S2 test and
 were found by compiling the compiler:
 
 1. **A `while` inside a `while`.** `compile_while` kept the slot of its own
@@ -182,10 +182,10 @@ Everything below runs in `cargo test`, so it runs on every push:
 
 ```bash
 # stage 1: the Rust frontend compiles the compiler
-cargo run --release -- compile bootstrap/compiler.rb -o stage1.rbc
+cargo run --release -- compile bootstrap/compiler.rbl -o stage1.rbc
 
 # stage 2: that file compiles itself
-cargo run --release -- vm stage1.rbc bootstrap/compiler.rb stage2.rbc
+cargo run --release -- vm stage1.rbc bootstrap/compiler.rbl stage2.rbc
 
 # the fixed point
 cmp stage1.rbc stage2.rbc && echo fixed point
@@ -205,7 +205,7 @@ diff /tmp/s1.txt /tmp/s2.txt
 ```
 
 A difference in the disassembly names the instruction that disagrees, and the
-`: line N:` annotation on every line says which line of `bootstrap/compiler.rb`
+`: line N:` annotation on every line says which line of `bootstrap/compiler.rbl`
 produced it — which is usually enough to find the construct that was compiled
 wrong without a debugger.
 
@@ -215,7 +215,7 @@ constant, and the measurement that justifies it, in the same commit. To watch a
 run's cost without editing anything:
 
 ```bash
-REDBLUE_MAX_STEPS=200000000 rb vm stage1.rbc bootstrap/compiler.rb stage2.rbc
+REDBLUE_MAX_STEPS=200000000 rb vm stage1.rbc bootstrap/compiler.rbl stage2.rbc
 ```
 
 ## Determinism

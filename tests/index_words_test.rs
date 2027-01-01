@@ -1165,9 +1165,9 @@ fn operand_kinds_from_parser() -> std::collections::BTreeSet<String> {
 fn operand_kinds_from_bootstrap() -> std::collections::BTreeSet<String> {
     let source = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/bootstrap/compiler.rb"
+        "/bootstrap/compiler.rbl"
     ))
-    .expect("bootstrap/compiler.rb should be readable");
+    .expect("bootstrap/compiler.rbl should be readable");
     let start = source
         .find("to is_operand_start(tokens, pos)")
         .expect("the stage-2 operand table should exist");
@@ -1293,9 +1293,9 @@ fn expression_kinds_from_parser() -> std::collections::BTreeSet<String> {
 fn expression_kinds_from_bootstrap() -> std::collections::BTreeSet<String> {
     let source = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/bootstrap/compiler.rb"
+        "/bootstrap/compiler.rbl"
     ))
-    .expect("bootstrap/compiler.rb should be readable");
+    .expect("bootstrap/compiler.rbl should be readable");
     let start = source
         .find("to is_expression_start(tokens, pos)")
         .expect("the stage-2 expression table should exist");

@@ -2129,7 +2129,7 @@ fn stage2_bytes(name: &str, source: &str) -> Result<Vec<u8>, String> {
     let input = dir.join(format!("{name}.rb"));
     let output = dir.join(format!("{name}.rbc"));
     fs::write(&input, source).expect("stage2 source should be writable");
-    let compiler = Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap/compiler.rb");
+    let compiler = Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap/compiler.rbl");
     let run = Command::new(env!("CARGO_BIN_EXE_rb"))
         .arg("run")
         .arg(&compiler)
