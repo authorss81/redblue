@@ -115,6 +115,43 @@ impl BigInt {
         answer
     }
 
+    /// Converts a 128-bit signed integer exactly.
+    pub fn from_i128(value: i128) -> BigInt {
+        let negative = value < 0;
+        let mut magnitude = value.unsigned_abs();
+        let mut digits = Vec::new();
+        while magnitude > 0 {
+            digits.push((magnitude % BASE as u128) as u32);
+            magnitude /= BASE as u128;
+        }
+        let mut answer = BigInt { negative, digits };
+        answer.normalize();
+        answer
+    }
+
+    /// The `i128` this integer fits in, or `None` when it is outside the range.
+    pub fn to_i128(&self) -> Option<i128> {
+        let mut magnitude = 0u128;
+        for &limb in self.digits.iter().rev() {
+            magnitude = magnitude
+                .checked_mul(BASE as u128)?
+                .checked_add(u128::from(limb))?;
+        }
+        if self.negative {
+            if magnitude == i128::MAX as u128 + 1 {
+                Some(i128::MIN)
+            } else if magnitude <= i128::MAX as u128 {
+                Some(-(magnitude as i128))
+            } else {
+                None
+            }
+        } else if magnitude <= i128::MAX as u128 {
+            Some(magnitude as i128)
+        } else {
+            None
+        }
+    }
+
     /// Converts a finite whole `f64` to the exact integer it holds.
     ///
     /// The conversion is explicit and checked: a fraction, `NaN` or an

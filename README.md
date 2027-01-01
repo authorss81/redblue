@@ -424,7 +424,14 @@ decimal.from_number(19.99)     // the number's shortest round-tripping text
 decimal.to_text(d)             // the exact decimal text
 decimal.to_number(d)           // an f64, lossy when d is finer than an f64 holds
 decimal.sum(xs)                // add a list of decimals exactly; [] is decimal zero
-abs(d), floor(d), ceil(d), round(d)  // stay decimal; round ties away from zero
+decimal.sub(a, b), decimal.mul(a, b), decimal.div(a, b), decimal.rem(a, b)
+decimal.abs(d), decimal.neg(d), decimal.cmp(a, b)
+decimal.min(a, b), decimal.max(a, b)
+decimal.round(d, places, mode) // half_even, half_up, half_down, down, up, floor, ceil
+decimal.floor(d), decimal.ceil(d)
+decimal.quantize(d, places, mode)     // fixed scale; above 18 uses BigInt precision
+decimal.div_with_mode(a, b, mode)     // division with an explicit tie rule
+abs(d), floor(d), ceil(d), round(d)   // stay decimal; round ties away from zero
 ```
 
 A decimal never mixes implicitly with a `number`: `decimal.from_text("0.1") + 0.2`

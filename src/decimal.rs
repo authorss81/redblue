@@ -14,8 +14,11 @@
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
-/// The most fractional digits a decimal can hold.
+use crate::bigint::BigInt;
+
+/// The most fractional digits an ordinary decimal holds.
 ///
 /// 18 is enough for every currency in use (a 64-bit cent count covers trillions)
 /// while keeping `10^18` inside an `i128` with room for whole digits. A text or
@@ -23,11 +26,76 @@ use std::fmt;
 /// would be the same silent loss this type exists to prevent.
 pub const MAX_SCALE: u32 = 18;
 
+/// The most fractional digits `decimal.quantize` will hold using the
+/// `BigInt`-backed mantissa for scales above [`MAX_SCALE`].
+pub const MAX_PRECISION: u32 = 1000;
+
+/// An explicit tie-breaking rule for decimal rounding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundingMode {
+    /// Ties go to the even neighbour (banker's rounding).
+    HalfEven,
+    /// Ties go away from zero.
+    HalfUp,
+    /// Ties go toward zero.
+    HalfDown,
+    /// Truncate toward zero.
+    Down,
+    /// Round away from zero when there is any remainder.
+    Up,
+    /// Round toward negative infinity.
+    Floor,
+    /// Round toward positive infinity.
+    Ceil,
+}
+
+impl RoundingMode {
+    /// Reads a rounding mode by its Redblue spelling.
+    pub fn parse(name: &str) -> Result<RoundingMode, String> {
+        match name {
+            "half_even" => Ok(RoundingMode::HalfEven),
+            "half_up" => Ok(RoundingMode::HalfUp),
+            "half_down" => Ok(RoundingMode::HalfDown),
+            "down" => Ok(RoundingMode::Down),
+            "up" => Ok(RoundingMode::Up),
+            "floor" => Ok(RoundingMode::Floor),
+            "ceil" => Ok(RoundingMode::Ceil),
+            other => Err(format!(
+                "'{other}' is not a rounding mode; use half_even, half_up, \
+                 half_down, down, up, floor or ceil"
+            )),
+        }
+    }
+}
+
 /// An exact base-10 number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// The ordinary representation is an `i128` mantissa at a scale up to
+/// [`MAX_SCALE`]. A `quantize` request for a finer scale uses `wide` to hold a
+/// `BigInt` mantissa exactly, so precision above eighteen places is bounded
+/// only by [`MAX_PRECISION`].
+#[derive(Debug, Clone)]
 pub struct Decimal {
     mantissa: i128,
     scale: u32,
+    wide: Option<BigInt>,
+}
+
+impl PartialEq for Decimal {
+    fn eq(&self, other: &Self) -> bool {
+        self.canonical_parts() == other.canonical_parts()
+    }
+}
+
+impl Eq for Decimal {}
+
+impl Hash for Decimal {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (negative, digits, scale) = self.canonical_parts();
+        negative.hash(state);
+        digits.hash(state);
+        scale.hash(state);
+    }
 }
 
 impl Decimal {
@@ -49,7 +117,201 @@ impl Decimal {
         Decimal {
             mantissa: 0,
             scale: 0,
+            wide: None,
         }
+    }
+
+    fn is_negative(&self) -> bool {
+        match &self.wide {
+            Some(value) => value.signum() < 0,
+            None => self.mantissa < 0,
+        }
+    }
+
+    fn magnitude_digits(&self) -> String {
+        match &self.wide {
+            Some(value) => value.abs().to_string(),
+            None => self.mantissa.unsigned_abs().to_string(),
+        }
+    }
+
+    fn canonical_parts(&self) -> (bool, String, u32) {
+        if self.is_zero() {
+            return (false, "0".to_string(), 0);
+        }
+        let mut digits = self.magnitude_digits();
+        let mut scale = self.scale;
+        while scale > 0 && digits.ends_with('0') {
+            digits.pop();
+            scale -= 1;
+        }
+        (self.is_negative(), digits, scale)
+    }
+
+    /// The decimal text without trailing fractional zeros, so two numerically
+    /// equal decimals have one representation key.
+    pub fn canonical_text(&self) -> String {
+        let mut text = self.to_string();
+        if text.contains('.') {
+            while text.ends_with('0') {
+                text.pop();
+            }
+            if text.ends_with('.') {
+                text.pop();
+            }
+        }
+        if text == "-0" {
+            text = "0".to_string();
+        }
+        text
+    }
+
+    fn signed_mantissa(&self) -> BigInt {
+        match &self.wide {
+            Some(value) => value.clone(),
+            None => BigInt::from_i128(self.mantissa),
+        }
+    }
+
+    fn uses_wide_precision(&self) -> bool {
+        self.wide.is_some() || self.scale > MAX_SCALE
+    }
+
+    fn from_big(
+        mut value: BigInt,
+        mut scale: u32,
+        normalize: bool,
+        max_scale: u32,
+        message: &str,
+    ) -> Result<Decimal, String> {
+        if normalize {
+            let ten = BigInt::from_i64(10);
+            while scale > 0 && !value.is_zero() {
+                let remainder = value.remainder(&ten)?;
+                if !remainder.is_zero() {
+                    break;
+                }
+                value = value.quotient(&ten)?;
+                scale -= 1;
+            }
+        }
+        if scale > max_scale {
+            return Err(format!(
+                "{message}; a decimal can have at most {max_scale} places after the point, but this one has {scale}"
+            ));
+        }
+        if value.is_zero() {
+            if !normalize && scale > 0 {
+                return Ok(Decimal {
+                    mantissa: 0,
+                    scale,
+                    wide: None,
+                });
+            }
+            return Ok(Decimal::zero());
+        }
+        match value.to_i128() {
+            Some(mantissa) => Ok(Decimal {
+                mantissa,
+                scale,
+                wide: None,
+            }),
+            None => Ok(Decimal {
+                mantissa: 0,
+                scale,
+                wide: Some(value),
+            }),
+        }
+    }
+
+    fn apply_rounding(
+        quotient: BigInt,
+        remainder: BigInt,
+        denominator: &BigInt,
+        mode: RoundingMode,
+        negative: bool,
+    ) -> Result<BigInt, String> {
+        if remainder.is_zero() {
+            return Ok(quotient);
+        }
+        let twice = remainder.add(&remainder)?;
+        let half_cmp = twice.cmp(denominator);
+        let increment = match mode {
+            RoundingMode::Down => false,
+            RoundingMode::Up => true,
+            RoundingMode::Floor => negative,
+            RoundingMode::Ceil => !negative,
+            RoundingMode::HalfUp => half_cmp != Ordering::Less,
+            RoundingMode::HalfDown => half_cmp == Ordering::Greater,
+            RoundingMode::HalfEven => match half_cmp {
+                Ordering::Greater => true,
+                Ordering::Less => false,
+                Ordering::Equal => {
+                    let two = BigInt::from_i64(2);
+                    !quotient.remainder(&two)?.is_zero()
+                }
+            },
+        };
+        if increment {
+            quotient.add(&BigInt::one())
+        } else {
+            Ok(quotient)
+        }
+    }
+
+    fn round_to_mode(
+        &self,
+        places: u32,
+        mode: RoundingMode,
+        preserve_scale: bool,
+        max_scale: u32,
+    ) -> Result<Decimal, String> {
+        if places > max_scale {
+            return Err(format!(
+                "a decimal can have at most {max_scale} places after the point, but this one has {places}"
+            ));
+        }
+        let signed = self.signed_mantissa();
+        let negative = signed.signum() < 0;
+        let magnitude = signed.abs();
+        let rounded = if places >= self.scale {
+            let shift = places - self.scale;
+            if shift == 0 {
+                magnitude
+            } else {
+                magnitude.mul(&pow10_big(shift)?)?
+            }
+        } else {
+            let divisor = pow10_big(self.scale - places)?;
+            let quotient = magnitude.quotient(&divisor)?;
+            let remainder = magnitude.remainder(&divisor)?;
+            Self::apply_rounding(quotient, remainder, &divisor, mode, negative)?
+        };
+        let signed_result = if negative && !rounded.is_zero() {
+            rounded.negated()
+        } else {
+            rounded
+        };
+        Self::from_big(
+            signed_result,
+            places,
+            !preserve_scale,
+            max_scale,
+            "the rounded decimal is too large to hold",
+        )
+    }
+
+    /// Rounds to `places` fractional digits using `mode`, normalizing trailing
+    /// zeros.
+    pub fn rounded_with_mode(&self, places: u32, mode: RoundingMode) -> Result<Decimal, String> {
+        self.round_to_mode(places, mode, false, MAX_PRECISION)
+    }
+
+    /// Rounds to `places` fractional digits using `mode`, keeping exactly that
+    /// many places. Scales above [`MAX_SCALE`] use the `BigInt`-backed
+    /// mantissa.
+    pub fn quantized_with_mode(&self, places: u32, mode: RoundingMode) -> Result<Decimal, String> {
+        self.round_to_mode(places, mode, true, MAX_PRECISION)
     }
 
     /// Parses ordinary decimal text such as `12`, `-0.75` or `+3.140`.
@@ -141,13 +403,51 @@ impl Decimal {
     /// The conversion is lossy when the decimal needs more precision than an
     /// `f64` has or than its shortest text round-trips, which is why it is a
     /// named function and never an implicit coercion.
-    pub fn to_f64(self) -> f64 {
-        self.mantissa as f64 / 10f64.powi(self.scale as i32)
+    pub fn to_f64(&self) -> f64 {
+        if self.wide.is_some() {
+            let magnitude = self.signed_mantissa().abs().to_f64();
+            let value = magnitude / 10f64.powi(self.scale as i32);
+            if self.is_negative() {
+                -value
+            } else {
+                value
+            }
+        } else {
+            self.mantissa as f64 / 10f64.powi(self.scale as i32)
+        }
     }
 
     /// The decimal as text, without trailing fractional zeros.
-    pub fn text(self) -> String {
+    pub fn text(&self) -> String {
         self.to_string()
+    }
+
+    fn aligned_sum(&self, other: &Decimal, subtract: bool) -> Result<Decimal, String> {
+        let scale = self.scale.max(other.scale);
+        let left = self.signed_mantissa();
+        let left = if self.scale == scale {
+            left
+        } else {
+            left.mul(&pow10_big(scale - self.scale)?)?
+        };
+        let right = other.signed_mantissa();
+        let right = if other.scale == scale {
+            right
+        } else {
+            right.mul(&pow10_big(scale - other.scale)?)?
+        };
+        let total = if subtract {
+            left.sub(&right)?
+        } else {
+            left.add(&right)?
+        };
+        Decimal::from_big(
+            total,
+            scale,
+            true,
+            MAX_PRECISION,
+            "the decimal sum is too large to hold",
+        )
     }
 
     /// `self + other`, exact.
@@ -155,7 +455,10 @@ impl Decimal {
     /// Aligning a wide-mantissa operand to the other's scale can overflow
     /// before the two values cancel, so the sum is accumulated as signed
     /// decimal digits and only the final value has to fit.
-    pub fn sum_with(self, other: Decimal) -> Result<Decimal, String> {
+    pub fn sum_with(&self, other: Decimal) -> Result<Decimal, String> {
+        if self.uses_wide_precision() || other.uses_wide_precision() {
+            return self.aligned_sum(&other, false);
+        }
         let scale = self.scale.max(other.scale);
         let mut total = SignedDigits::zero();
         total.add(self.mantissa, (scale - self.scale) as usize);
@@ -167,7 +470,10 @@ impl Decimal {
     ///
     /// Like [`sum_with`](Self::sum_with), cancellation happens before the
     /// result is checked against the `i128` range.
-    pub fn difference(self, other: Decimal) -> Result<Decimal, String> {
+    pub fn difference(&self, other: Decimal) -> Result<Decimal, String> {
+        if self.uses_wide_precision() || other.uses_wide_precision() {
+            return self.aligned_sum(&other, true);
+        }
         let scale = self.scale.max(other.scale);
         let mut total = SignedDigits::zero();
         total.add(self.mantissa, (scale - self.scale) as usize);
@@ -176,8 +482,22 @@ impl Decimal {
     }
 
     /// `self * other`, exact while the mantissa fits and the scale is at most
-    /// [`MAX_SCALE`].
-    pub fn product(self, other: Decimal) -> Result<Decimal, String> {
+    /// [`MAX_SCALE`], or at most [`MAX_PRECISION`] when an operand already
+    /// uses the wide representation.
+    pub fn product(&self, other: Decimal) -> Result<Decimal, String> {
+        if self.uses_wide_precision() || other.uses_wide_precision() {
+            let scale = self.scale.checked_add(other.scale).ok_or_else(|| {
+                "the decimal product needs too many places after the point".to_string()
+            })?;
+            let product = self.signed_mantissa().mul(&other.signed_mantissa())?;
+            return Decimal::from_big(
+                product,
+                scale,
+                true,
+                MAX_PRECISION,
+                "the decimal product is too large to hold",
+            );
+        }
         let negative = (self.mantissa < 0) != (other.mantissa < 0);
         let mut magnitude =
             Wide::product(self.mantissa.unsigned_abs(), other.mantissa.unsigned_abs());
@@ -205,11 +525,18 @@ impl Decimal {
             magnitude,
             "the decimal product is too large to hold",
         )?;
-        Ok(Decimal { mantissa, scale })
+        Ok(Decimal {
+            mantissa,
+            scale,
+            wide: None,
+        })
     }
 
     /// `self / other`, to [`MAX_SCALE`] places rounded half away from zero.
-    pub fn quotient(self, other: Decimal) -> Result<Decimal, String> {
+    pub fn quotient(&self, other: Decimal) -> Result<Decimal, String> {
+        if self.uses_wide_precision() || other.uses_wide_precision() {
+            return self.divide_with_mode(other, RoundingMode::HalfUp);
+        }
         if other.mantissa == 0 {
             return Err("Division by zero".to_string());
         }
@@ -248,15 +575,86 @@ impl Decimal {
         Decimal::new(mantissa, scale)
     }
 
+    /// `self / other`, rounded at [`MAX_SCALE`] places with an explicit tie
+    /// rule.
+    pub fn divide_with_mode(&self, other: Decimal, mode: RoundingMode) -> Result<Decimal, String> {
+        if other.is_zero() {
+            return Err("Division by zero".to_string());
+        }
+        let wide = self.uses_wide_precision() || other.uses_wide_precision();
+        let target = if wide {
+            MAX_SCALE.max(self.scale).max(other.scale)
+        } else {
+            MAX_SCALE
+        };
+        if target > MAX_PRECISION {
+            return Err(format!(
+                "the decimal quotient needs {target} places after the point; a decimal can have at most {MAX_PRECISION}"
+            ));
+        }
+        if self.is_zero() {
+            return Ok(Decimal::zero());
+        }
+        let negative = self.is_negative() != other.is_negative();
+        let left = self.signed_mantissa().abs();
+        let right = other.signed_mantissa().abs();
+        let exponent = i64::from(other.scale) + i64::from(target) - i64::from(self.scale);
+        let (numerator, denominator) = if exponent >= 0 {
+            (left.mul(&pow10_big(exponent as u32)?)?, right)
+        } else {
+            (left, right.mul(&pow10_big((-exponent) as u32)?)?)
+        };
+        let quotient = numerator.quotient(&denominator)?;
+        let remainder = numerator.remainder(&denominator)?;
+        let rounded = Decimal::apply_rounding(quotient, remainder, &denominator, mode, negative)?;
+        let signed = if negative && !rounded.is_zero() {
+            rounded.negated()
+        } else {
+            rounded
+        };
+        Decimal::from_big(
+            signed,
+            target,
+            true,
+            MAX_PRECISION,
+            "the decimal quotient is too large to hold",
+        )
+    }
+
     /// `self % other`, exact.
     ///
     /// The aligned dividend or divisor can need more than an `i128` even when
     /// the remainder fits, so this uses wide arithmetic rather than scaling
     /// both operands first. The remainder is smaller than one of the two
     /// unaligned mantissas, which is always an `i128`, so the answer fits.
-    pub fn remainder(self, other: Decimal) -> Result<Decimal, String> {
-        if other.mantissa == 0 {
+    pub fn remainder(&self, other: Decimal) -> Result<Decimal, String> {
+        if other.is_zero() {
             return Err("Modulo by zero".to_string());
+        }
+        if self.uses_wide_precision() || other.uses_wide_precision() {
+            let scale = self.scale.max(other.scale);
+            let negative = self.is_negative();
+            let left = self.signed_mantissa().abs();
+            let right = other.signed_mantissa().abs();
+            let remainder = if self.scale >= other.scale {
+                let aligned = right.mul(&pow10_big(self.scale - other.scale)?)?;
+                left.remainder(&aligned)?
+            } else {
+                let numerator = left.mul(&pow10_big(other.scale - self.scale)?)?;
+                numerator.remainder(&right)?
+            };
+            let signed = if negative && !remainder.is_zero() {
+                remainder.negated()
+            } else {
+                remainder
+            };
+            return Decimal::from_big(
+                signed,
+                scale,
+                true,
+                MAX_PRECISION,
+                "the decimal remainder is too large to hold",
+            );
         }
         let scale = self.scale.max(other.scale);
         let negative = self.mantissa < 0;
@@ -292,6 +690,23 @@ impl Decimal {
     /// mantissas as signed decimal digits, so only the final value has to fit.
     pub fn sum_all(values: &[Decimal]) -> Result<Decimal, String> {
         let scale = values.iter().map(|value| value.scale).max().unwrap_or(0);
+        if values.iter().any(Decimal::uses_wide_precision) {
+            let mut total = BigInt::zero();
+            for value in values {
+                let mut aligned = value.signed_mantissa();
+                if value.scale < scale {
+                    aligned = aligned.mul(&pow10_big(scale - value.scale)?)?;
+                }
+                total = total.add(&aligned)?;
+            }
+            return Decimal::from_big(
+                total,
+                scale,
+                true,
+                MAX_PRECISION,
+                "the decimal sum is too large to hold",
+            );
+        }
         let mut total = SignedDigits::zero();
         for value in values {
             total.add(value.mantissa, (scale - value.scale) as usize);
@@ -304,7 +719,41 @@ impl Decimal {
     /// The comparison works from the leading digit and scale rather than
     /// aligning both mantissas to a common scale, so it cannot overflow even
     /// when the values span the whole `i128` range.
-    pub fn compare(self, other: Decimal) -> Result<Ordering, String> {
+    pub fn compare(&self, other: Decimal) -> Result<Ordering, String> {
+        if self.uses_wide_precision() || other.uses_wide_precision() {
+            let (left_negative, left_digits, left_scale) = self.canonical_parts();
+            let (right_negative, right_digits, right_scale) = other.canonical_parts();
+            if left_digits == "0" && right_digits == "0" {
+                return Ok(Ordering::Equal);
+            }
+            if left_digits == "0" {
+                return Ok(if right_negative {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                });
+            }
+            if right_digits == "0" {
+                return Ok(if left_negative {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                });
+            }
+            if left_negative != right_negative {
+                return Ok(if left_negative {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                });
+            }
+            let ordering = compare_digits(&left_digits, left_scale, &right_digits, right_scale);
+            return Ok(if left_negative {
+                ordering.reverse()
+            } else {
+                ordering
+            });
+        }
         if self.mantissa == 0 && other.mantissa == 0 {
             return Ok(Ordering::Equal);
         }
@@ -346,7 +795,14 @@ impl Decimal {
 
     /// The absolute value, exact except for the one value an `i128` cannot
     /// make positive: `-2^127`, whose magnitude is one past `i128::MAX`.
-    pub fn absolute(self) -> Result<Decimal, String> {
+    pub fn absolute(&self) -> Result<Decimal, String> {
+        if let Some(value) = &self.wide {
+            return Ok(Decimal {
+                mantissa: 0,
+                scale: self.scale,
+                wide: Some(value.abs()),
+            });
+        }
         let mantissa = self
             .mantissa
             .checked_abs()
@@ -354,6 +810,7 @@ impl Decimal {
         Ok(Decimal {
             mantissa,
             scale: self.scale,
+            wide: None,
         })
     }
 
@@ -362,12 +819,22 @@ impl Decimal {
     /// A decimal with no fractional part is already whole. Otherwise the
     /// mantissa is divided by its scale, which is exact integer arithmetic:
     /// `floor(-1.2)` is `-2`, not `-1` by truncation.
-    pub fn floor(self) -> Decimal {
+    pub fn floor(&self) -> Decimal {
+        if self.uses_wide_precision() {
+            return self
+                .round_to_mode(0, RoundingMode::Floor, false, MAX_PRECISION)
+                .unwrap_or_else(|_| self.clone());
+        }
         self.whole(Whole::Floor)
     }
 
     /// The least whole decimal no less than this one, exactly.
-    pub fn ceil(self) -> Decimal {
+    pub fn ceil(&self) -> Decimal {
+        if self.uses_wide_precision() {
+            return self
+                .round_to_mode(0, RoundingMode::Ceil, false, MAX_PRECISION)
+                .unwrap_or_else(|_| self.clone());
+        }
         self.whole(Whole::Ceil)
     }
 
@@ -375,13 +842,18 @@ impl Decimal {
     ///
     /// This is the same tie rule as `round` on a `number`, and it never leaves
     /// the decimal kind, so money does not become an `f64` on the way.
-    pub fn round(self) -> Decimal {
+    pub fn round(&self) -> Decimal {
+        if self.uses_wide_precision() {
+            return self
+                .round_to_mode(0, RoundingMode::HalfUp, false, MAX_PRECISION)
+                .unwrap_or_else(|_| self.clone());
+        }
         self.whole(Whole::Round)
     }
 
-    fn whole(self, direction: Whole) -> Decimal {
+    fn whole(&self, direction: Whole) -> Decimal {
         if self.scale == 0 {
-            return self;
+            return self.clone();
         }
         let divisor = pow10_i128(self.scale);
         let quotient = self.mantissa / divisor;
@@ -401,23 +873,35 @@ impl Decimal {
         Decimal {
             mantissa: rounded,
             scale: 0,
+            wide: None,
         }
     }
 
     /// The decimal with the opposite sign.
-    pub fn negated(self) -> Result<Decimal, String> {
+    pub fn negated(&self) -> Result<Decimal, String> {
+        if let Some(value) = &self.wide {
+            return Ok(Decimal {
+                mantissa: 0,
+                scale: self.scale,
+                wide: Some(value.negated()),
+            });
+        }
         Ok(Decimal {
             mantissa: self
                 .mantissa
                 .checked_neg()
                 .ok_or_else(|| "the decimal is too large to negate".to_string())?,
             scale: self.scale,
+            wide: None,
         })
     }
 
     /// Whether this decimal is exactly zero.
-    pub fn is_zero(self) -> bool {
-        self.mantissa == 0
+    pub fn is_zero(&self) -> bool {
+        match &self.wide {
+            Some(value) => value.is_zero(),
+            None => self.mantissa == 0,
+        }
     }
 
     fn normalize(mut mantissa: i128, mut scale: u32) -> Decimal {
@@ -428,7 +912,11 @@ impl Decimal {
             mantissa /= 10;
             scale -= 1;
         }
-        Decimal { mantissa, scale }
+        Decimal {
+            mantissa,
+            scale,
+            wide: None,
+        }
     }
 }
 
@@ -454,6 +942,43 @@ fn compare_unsigned(left: u128, left_scale: u32, right: u128, right_scale: u32) 
         }
         other => other,
     }
+}
+
+fn compare_digits(
+    left_digits: &str,
+    left_scale: u32,
+    right_digits: &str,
+    right_scale: u32,
+) -> Ordering {
+    let left_leading = left_digits.len() as i64 - 1 - i64::from(left_scale);
+    let right_leading = right_digits.len() as i64 - 1 - i64::from(right_scale);
+    match left_leading.cmp(&right_leading) {
+        Ordering::Equal => {
+            let width = left_digits.len().max(right_digits.len());
+            let left = left_digits.as_bytes();
+            let right = right_digits.as_bytes();
+            (0..width)
+                .map(|index| {
+                    left.get(index)
+                        .copied()
+                        .unwrap_or(b'0')
+                        .cmp(&right.get(index).copied().unwrap_or(b'0'))
+                })
+                .find(|ordering| *ordering != Ordering::Equal)
+                .unwrap_or(Ordering::Equal)
+        }
+        other => other,
+    }
+}
+
+fn pow10_big(power: u32) -> Result<BigInt, String> {
+    if power as usize > crate::bigint::MAX_LIMBS * 9 {
+        return Err("the decimal needs too many places after the point".to_string());
+    }
+    let mut text = String::with_capacity(power as usize + 1);
+    text.push('1');
+    text.extend(std::iter::repeat_n('0', power as usize));
+    BigInt::parse(&text)
 }
 
 fn pow10_wide(power: u32) -> Result<u128, String> {
@@ -729,8 +1254,8 @@ fn trim(digits: &mut Vec<u8>) {
 
 impl fmt::Display for Decimal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let negative = self.mantissa < 0;
-        let digits = self.mantissa.unsigned_abs().to_string();
+        let negative = self.is_negative();
+        let digits = self.magnitude_digits();
         let scale = self.scale as usize;
         if scale == 0 {
             return write!(f, "{}{}", if negative { "-" } else { "" }, digits);
@@ -842,9 +1367,9 @@ mod tests {
     #[test]
     fn edge_arithmetic_refuses_overflow_and_scale_overflow() {
         let huge = Decimal::parse("170141183460469231731687303715884105727").unwrap();
-        assert!(huge.sum_with(huge).is_err());
+        assert!(huge.sum_with(huge.clone()).is_err());
         let tiny = d("0.000000000000000001");
-        assert!(tiny.product(tiny).is_err());
+        assert!(tiny.product(tiny.clone()).is_err());
     }
 
     #[test]
@@ -872,7 +1397,7 @@ mod tests {
             d("34028236692093846346337460743176821145")
         );
         let tiny = d("0.000000000000000001");
-        assert!(tiny.product(tiny).is_err());
+        assert!(tiny.product(tiny.clone()).is_err());
     }
 
     #[test]
@@ -880,7 +1405,7 @@ mod tests {
         let large = d("17014118346046923173168730371588410573");
         let negative = d("-17014118346046923173168730371588410572.7");
         let positive = d("17014118346046923173168730371588410572.7");
-        assert_eq!(large.sum_with(negative).unwrap(), d("0.3"));
+        assert_eq!(large.sum_with(negative.clone()).unwrap(), d("0.3"));
         assert_eq!(large.difference(positive).unwrap(), d("0.3"));
         assert_eq!(large.remainder(negative).unwrap(), d("0.3"));
     }
@@ -889,16 +1414,17 @@ mod tests {
     fn edge_sum_all_cancels_before_checking_the_mantissa_range() {
         let maximum = d("170141183460469231731687303715884105727");
         assert_eq!(
-            Decimal::sum_all(&[maximum, maximum, maximum.negated().unwrap()]).unwrap(),
+            Decimal::sum_all(&[maximum.clone(), maximum.clone(), maximum.negated().unwrap()])
+                .unwrap(),
             maximum
         );
         let tiny = d("0.000000000000000001");
         assert_eq!(
-            Decimal::sum_all(&[maximum, maximum.negated().unwrap(), tiny]).unwrap(),
+            Decimal::sum_all(&[maximum.clone(), maximum.negated().unwrap(), tiny.clone()]).unwrap(),
             tiny
         );
         assert_eq!(Decimal::sum_all(&[]).unwrap(), Decimal::zero());
-        assert!(Decimal::sum_all(&[maximum, maximum]).is_err());
+        assert!(Decimal::sum_all(&[maximum.clone(), maximum.clone()]).is_err());
     }
 
     #[test]
@@ -920,8 +1446,8 @@ mod tests {
     fn edge_compare_does_not_overflow_when_scales_differ_widely() {
         let maximum = d("170141183460469231731687303715884105727");
         let tiny = d("0.000000000000000001");
-        assert_eq!(maximum.compare(tiny).unwrap(), Ordering::Greater);
-        assert_eq!(tiny.compare(maximum).unwrap(), Ordering::Less);
+        assert_eq!(maximum.compare(tiny.clone()).unwrap(), Ordering::Greater);
+        assert_eq!(tiny.compare(maximum.clone()).unwrap(), Ordering::Less);
         assert_eq!(
             maximum.negated().unwrap().compare(tiny).unwrap(),
             Ordering::Less
