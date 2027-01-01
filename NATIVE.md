@@ -92,7 +92,7 @@ ignored.
 
 ### 1. The value model is dynamic and boxed
 
-`ValueKind` is a Rust enum with thirteen variants (`src/value.rs:443`), numbers are
+`ValueKind` is a Rust enum with fourteen variants (`src/value.rs:443`), numbers are
 `f64`, text is `String`, and lists/records are `Arc`-shared
 (`src/value.rs:613`). There is no static type for a local and no unboxed integer
 type. Machine code that performs `2 + 3` must still decide at run time whether
@@ -278,7 +278,7 @@ Reasoning that bounds the range:
   dispatch and operand-stack traffic, but it still has to allocate values, look
   up names, check tags, call builtins and preserve failures. The dispatch saving
   alone is a constant factor, not an order of magnitude.
-- **Dynamic values dominate until specialized.** `ValueKind` is an enum of thirteen
+- **Dynamic values dominate until specialized.** `ValueKind` is an enum of fourteen
   variants and numbers are `f64` (`src/value.rs:443`). Without type feedback,
   unboxing or shape checks, native code still performs dynamic tests. The
   performance history already separates these: the roadmap's target of at least

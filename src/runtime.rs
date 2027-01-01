@@ -1131,13 +1131,14 @@ fn mixed_kind_tag(value: &Value) -> u8 {
         ValueKind::Duration(_) => 10,
         ValueKind::Decimal(_) => 11,
         ValueKind::BigInt(_) => 12,
+        ValueKind::Weak(_) => 13,
     })
 }
 
 /// Whether a tag names a scalar, which the mixed-kind checks can compare
 /// directly with another scalar.
 fn is_scalar_tag(tag: u8) -> bool {
-    matches!(tag, 0 | 1 | 2 | 3 | 8 | 9 | 10 | 11 | 12)
+    matches!(tag, 0 | 1 | 2 | 3 | 8 | 9 | 10 | 11 | 12 | 13)
 }
 
 /// Queues one pair while accounting against the scan's pair budget.
@@ -1179,7 +1180,7 @@ fn queue_unpaired<'a>(
     budget: &mut usize,
 ) -> std::result::Result<(), &'static str> {
     let mut kept: Vec<&'a Value> = Vec::new();
-    let mut seen_scalar = [false; 13];
+    let mut seen_scalar = [false; 14];
     for item in &tail_source[common..] {
         let tag = mixed_kind_tag(item);
         if matches!(tag, 4..=6) {
@@ -1190,7 +1191,7 @@ fn queue_unpaired<'a>(
         }
     }
     let mut other_scalars: Vec<&'a Value> = Vec::new();
-    let mut seen_other = [false; 13];
+    let mut seen_other = [false; 14];
     for item in other {
         let tag = mixed_kind_tag(item);
         if is_scalar_tag(tag) && !seen_other[tag as usize] {
@@ -3441,6 +3442,7 @@ const HASH_DURATION: u8 = 16;
 const HASH_DECIMAL: u8 = 17;
 const HASH_BIGINT: u8 = 18;
 const HASH_FUNCTION_MODULE_SCOPE: u8 = 19;
+const HASH_WEAK: u8 = 20;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -3634,6 +3636,16 @@ fn group_value_hash(value: &Value) -> std::result::Result<u64, &'static str> {
                     }
                     ValueKind::Builtin(name) => {
                         results.push(hash_tagged_bytes(HASH_BUILTIN, name.as_bytes()));
+                    }
+                    ValueKind::Weak(weak) => {
+                        // Weak equality is target identity, and the address is
+                        // stable for the target's lifetime, so two weaks to one
+                        // allocation share a bucket. The address is process
+                        // specific, but every consumer (`groupby`, `counter`,
+                        // `collection_pairs_with_hash`) gathers its buckets in
+                        // input order, so the address never selects output
+                        // order; it only decides candidate equality checks.
+                        results.push(hash_tagged_u64(HASH_WEAK, weak.target_address() as u64));
                     }
                     ValueKind::Date(date) => {
                         results.push(hash_tagged_bytes(
@@ -6738,6 +6750,79 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
             let type_name = args.first().map(|v| v.type_name()).unwrap_or("nothing");
             Ok(Some(Value::Text(type_name.to_string())))
         }
+        "weak" => {
+            if args.len() != 1 {
+                return Err(Error::Runtime(
+                    "weak takes exactly one argument".to_string(),
+                    span,
+                ));
+            }
+            let Some(weak) = args[0].downgrade() else {
+                return Err(Error::Runtime(
+                    format!(
+                        "weak requires a list, record, object, function, text, date, duration, \
+                         decimal or bigint, got {}",
+                        args[0].type_name()
+                    ),
+                    span,
+                ));
+            };
+            Ok(Some(Value::Weak(weak)))
+        }
+        "upgrade" => {
+            if args.len() != 1 {
+                return Err(Error::Runtime(
+                    "upgrade takes exactly one weak reference".to_string(),
+                    span,
+                ));
+            }
+            let mut is_weak = false;
+            let upgraded = args[0].with_kind(|kind| {
+                if let ValueKind::Weak(weak) = kind {
+                    is_weak = true;
+                    weak.upgrade()
+                } else {
+                    None
+                }
+            });
+            if !is_weak {
+                return Err(Error::Runtime(
+                    format!(
+                        "upgrade requires a weak reference, got {}",
+                        args[0].type_name()
+                    ),
+                    span,
+                ));
+            }
+            Ok(Some(upgraded.unwrap_or_else(Value::Nothing)))
+        }
+        "is_alive" => {
+            if args.len() != 1 {
+                return Err(Error::Runtime(
+                    "is_alive takes exactly one weak reference".to_string(),
+                    span,
+                ));
+            }
+            let mut is_weak = false;
+            let alive = args[0].with_kind(|kind| {
+                if let ValueKind::Weak(weak) = kind {
+                    is_weak = true;
+                    weak.is_alive()
+                } else {
+                    false
+                }
+            });
+            if !is_weak {
+                return Err(Error::Runtime(
+                    format!(
+                        "is_alive requires a weak reference, got {}",
+                        args[0].type_name()
+                    ),
+                    span,
+                ));
+            }
+            Ok(Some(Value::YesNo(alive)))
+        }
         // The conversion and list builtins `stdlib::builtins` registers and
         // this function did not answer. A program could name every one of them
         // and each call failed with `Unknown function`, which is the message for
@@ -8000,6 +8085,11 @@ pub(crate) fn json_stringify(value: &Value) -> std::result::Result<String, Strin
         // rounded on the way out.
         ValueKind::Decimal(decimal) => Ok(decimal.to_string()),
         ValueKind::BigInt(bigint) => Ok(bigint.to_string()),
+        ValueKind::Weak(_) => Err(
+            "JSON has no literal for a weak reference, and null would say 'nothing' about a \
+             value that is not nothing"
+                .to_string(),
+        ),
     })
 }
 
@@ -8033,6 +8123,31 @@ mod tests {
         }
         assert_eq!(json_stringify(&Value::Number(42.0)).unwrap(), "42");
         assert_eq!(json_stringify(&Value::Number(1.5)).unwrap(), "1.5");
+    }
+
+    /// A weak reference is neither a boolean nor JSON `null`, and serializing
+    /// it must not depend on whether its target happens to be alive. Both a
+    /// live and a dead weak handle are refused, naming the weak value.
+    #[test]
+    fn edge_json_refuses_a_weak_reference_while_live_and_after_the_target_drops() {
+        let target = Value::Text("target".to_string());
+        let weak = target.downgrade().expect("text is heap-backed");
+        assert!(weak.is_alive(), "the target starts alive");
+        let live = Value::Weak(weak.clone());
+        let error = json_stringify(&live).expect_err("a live weak must be refused, not written");
+        assert!(
+            error.contains("weak"),
+            "the live-weak refusal must name the weak value: {error}"
+        );
+
+        drop(target);
+        assert!(!weak.is_alive(), "dropping the last owner frees the target");
+        let dead = Value::Weak(weak);
+        let error = json_stringify(&dead).expect_err("a dead weak must be refused, not written");
+        assert!(
+            error.contains("weak"),
+            "the dead-weak refusal must name the weak value: {error}"
+        );
     }
 
     /// A bounded read holds at most `limit + 1` bytes, so a caller can see that

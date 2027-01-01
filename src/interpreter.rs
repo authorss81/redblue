@@ -3965,6 +3965,34 @@ impl Vm {
                 // changed nothing. `Value::set_field` handles both kinds with
                 // the same copy-on-write rule; a kind without fields is left
                 // alone, exactly as the record-only branch did.
+                //
+                // Mutate the binding's own handle when it is the binding the
+                // write will land in. Reading it out by value first adds a
+                // second strong handle, which forces `set_field` to copy and
+                // rebind, detaching a live weak reference from the node it
+                // names. Shapes whose write path can refuse or shadow (a
+                // module body, an import rollback, a global constant) keep the
+                // copy-and-rebind path so their existing rules are unchanged.
+                let target_is_local = self
+                    .locals
+                    .iter()
+                    .rev()
+                    .any(|scope| scope.contains_key(object));
+                let keep_rebind_path = !target_is_local
+                    && (self.module_depth > 0
+                        || !self.import_marks.is_empty()
+                        || self.constants.contains(object));
+                if !keep_rebind_path {
+                    let changed = self
+                        .get_var_mut(object)
+                        .is_some_and(|target| target.set_field(property, val));
+                    if changed && !target_is_local {
+                        if let Some(writes) = self.frame_writes.last_mut() {
+                            writes.insert(object.to_string());
+                        }
+                    }
+                    return Ok(Value::Nothing());
+                }
                 if let Some(mut target) = self.get_var(object) {
                     if target.set_field(property, val) {
                         self.set_var(object, target)?;

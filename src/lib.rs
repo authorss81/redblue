@@ -84,7 +84,7 @@ pub use runtime::{ArenaScope, ArenaSlice, RegionArena};
 pub use shape::ShapeId;
 pub use value::{
     expect_repeat_count, CapturedScope, Fields, FunctionBody, FunctionValue, Shared, Value,
-    ValueKind, ValueKindOption,
+    ValueKind, ValueKindOption, WeakValue,
 };
 
 /// Runs the program at `path`.

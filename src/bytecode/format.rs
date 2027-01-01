@@ -1079,16 +1079,16 @@ The concrete trigger for reversing the deferral is in
             })
             .count();
         assert_eq!(
-            variant_count, 13,
-            "the ValueKind enum should have exactly thirteen variants"
+            variant_count, 14,
+            "the ValueKind enum should have exactly fourteen variants"
         );
         assert!(
-            document.contains("`ValueKind` is a Rust enum with thirteen variants"),
-            "NATIVE.md should say ValueKind has thirteen variants"
+            document.contains("`ValueKind` is a Rust enum with fourteen variants"),
+            "NATIVE.md should say ValueKind has fourteen variants"
         );
         assert!(
-            document.contains("`ValueKind` is an enum of thirteen\n  variants"),
-            "NATIVE.md should repeat the thirteen-variant count in its speedup analysis"
+            document.contains("`ValueKind` is an enum of fourteen\n  variants"),
+            "NATIVE.md should repeat the fourteen-variant count in its speedup analysis"
         );
     }
 
