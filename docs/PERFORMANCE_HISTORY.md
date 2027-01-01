@@ -1352,3 +1352,73 @@ When executing any optimization phase, the agent must adhere to the following pr
   TMPDIR="$PWD/target/tmp" python3 scripts/bench_vs_rust.py \
     --rb "$PWD/target/release/rb" --runs 5
   ```
+
+### Phase 342: MEM-001 Layer 2 — Thread-Local Non-Atomic Rc, Send-Boundary Promotion & Perceus Reuse (FBIP)
+
+* **Hardware**: AMD EPYC 9V45 96-Core Processor (4 online vCPUs), Linux
+  7.0.0-1024-azure x86_64, `rustc 1.101.0 (4fe83d837 2026-12-22)`, release
+  `rb` builds from the same machine.
+* **Local-mode RC and Send-boundary evidence** (`tests/phase_342_memory_layer2_test.rs`):
+  * A single-thread heap `Record`, `List`, `Text`, and `Object` cloned and
+    dropped 128 times performs **0 shared atomic fetch_add/fetch_sub operations**
+    (`shared_rc_atomic_operations()` delta `0`) and **0 promotions**
+    (`rc_promotion_operations()` delta `0`) while the thread-local fast-path
+    counter advances; a positive control promoted handle increments the shared
+    counter.
+  * `Value::promote_for_send()` walks nested list/record/object graphs,
+    records promotions once, is idempotent on a second pass, and makes
+    cross-thread clone/drop and copy-on-write field updates use shared atomic
+    counters.
+  * `LeakVerification` reports **0** net live `CycleCell` nodes, **0** net
+    `TAG_HEAP_INDIRECT` entries, and **0** detached registry slots after
+    walker and bytecode channel/parallel producer-consumer programs plus 64
+    rounds of single-thread shared-alias stress.
+* **Perceus/FBIP reuse evidence** (counting global allocator, serialized):
+  * Unique list append inside spare capacity, `set_index`, warm `map`/`filter`,
+    unique record/object existing-field updates, long-text append/concat
+    inside spare capacity, and inline short-text append allocate **0 extra
+    bytes** while preserving `heap_identity`; a heap-list construction positive
+    control allocates.
+  * Shared handles (`rc > 1`) preserve copy-on-write for list `append`/
+    `set_index`/`map`/`filter`, record/object field writes, and text append;
+    unique in-place mutations return clean `Error::Runtime` failures for
+    out-of-bounds/type-mismatched inputs rather than panicking.
+* **Same-machine benchmark delta** (release `rb`, `--runs 3 --no-c`, medians in
+  seconds; baseline tag `v0.59.1` vs current tree with package version `v0.59.2`):
+
+  | Benchmark | `rb run` JIT before | `rb run` JIT after | `--interpreter` before | `--interpreter` after | AOT before | AOT after |
+  |---|---:|---:|---:|---:|---:|---:|
+  | `tight_int_loop` | 0.0071 | 0.0068 | 0.1661 | 0.1869 | 0.0106 | 0.0106 |
+  | `call_loop_500k` | 0.0042 | 0.0043 | 0.2099 | 0.2101 | 0.0081 | 0.0079 |
+  | `fib_24` | 0.0026 | 0.0026 | 0.0573 | 0.0586 | 0.0061 | 0.0063 |
+  | `list_sum_50k` | 0.0725 | 0.0719 | 0.0306 | 0.0306 | 0.0730 | 0.0742 |
+  | `awfy_mandelbrot` | 0.0138 | 0.0141 | 0.1557 | 0.1556 | 0.0182 | 0.0180 |
+  | `kostya_matmul` | 0.0024 | 0.0023 | 0.0182 | 0.0187 | 0.0063 | 0.0060 |
+
+  The standard suite medians stayed within run-to-run noise, so the Layer 2
+  gain is measured directly by the zero-atomic-operation/zero-allocation
+  counters above rather than by these allocation-light benchmarks.
+  The full-suite table was recorded on the earlier EPYC 9V45 runner; the
+  focused clone/drop benchmark below was re-measured back-to-back on the
+  current runner after review round 1 (AMD EPYC 7763 64-Core Processor, 4
+  online vCPUs, `rustc 1.101.0 (4fe83d837 2026-12-22)`). A standalone
+  5,000,000-iteration `Shared<Vec<u8>>` clone/drop loop compiled with
+  `rustc -O -C target-cpu=native` against `v0.59.1`'s `src/intrusive.rs` and
+  this tree, interleaved over 7 runs, measured medians of **22.69 ms** on
+  `v0.59.1` vs **25.41 ms** on this tree (0.89×). The local count read/write
+  itself is plain (zero shared-mode fetch_add/fetch_sub RMWs); the protocol
+  uses one relaxed owner probe, one 32-bit `swap` to claim the in-flight bit,
+  and one `Release` store on exit, with no `SeqCst` operations and no second
+  handshake word. The remaining ~11% overhead over the baseline's bare
+  atomic increment/decrement is the TLS owner check and the promotion
+  handshake required for lazy cross-thread promotion; wall-clock recovery is
+  deferred to Layer 4 static RC elision/borrow inference rather than
+  weakening cross-thread promotion soundness.
+* **Reproduction**:
+  ```bash
+  cargo test --test phase_342_memory_layer2_test
+  cargo test --lib
+  cargo build --release --bin rb
+  TMPDIR="$PWD/target/tmp" python3 scripts/bench_vs_rust.py \
+    --rb "$PWD/target/release/rb" --runs 3 --no-c
+  ```
