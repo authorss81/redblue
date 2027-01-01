@@ -14,8 +14,9 @@ use std::sync::Arc;
 use redblue::intrusive::SharedWeak;
 use redblue::parser::Stmt;
 use redblue::{
-    collect_cycles, purple_roots_buffered, run_isolated_in, Error, Fields, FunctionBody,
-    FunctionValue, LeakVerification, Shared, Value, ValueKind,
+    buffered_purple_addresses, collect_cycles, purple_root_address, run_isolated_in,
+    thread_purple_roots_buffered, Error, Fields, FunctionBody, FunctionValue, LeakVerification,
+    Shared, Value, ValueKind,
 };
 
 fn serial() -> redblue::CycleTestLock {
@@ -462,22 +463,24 @@ fn edge_purple_roots_stay_private_to_their_thread_until_collection() {
 
     let mut record = Value::record(Fields::new());
     assert!(record.set_field("turn", Value::Number(1.0)));
+    let record_address = purple_root_address(&record).expect("heap value");
     assert!(
-        purple_roots_buffered() >= 1,
+        buffered_purple_addresses().contains(&record_address),
         "a mutation on this thread must buffer a purple root"
     );
-    let worker_visible = std::thread::spawn(purple_roots_buffered)
-        .join()
-        .expect("probe thread should finish");
-    assert_eq!(
-        worker_visible, 0,
-        "a fresh thread must not observe another thread's private purple roots"
+    let worker_visible =
+        std::thread::spawn(move || buffered_purple_addresses().contains(&record_address))
+            .join()
+            .expect("probe thread should finish");
+    assert!(
+        !worker_visible,
+        "a fresh thread must not observe another thread's private purple root"
     );
 
     drop(record);
     collect_cycles();
     assert_eq!(
-        purple_roots_buffered(),
+        thread_purple_roots_buffered(),
         0,
         "explicit collection must drain the private purple buffer"
     );
