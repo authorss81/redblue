@@ -1064,6 +1064,17 @@ say collections.most_common(c)"#
         ("to_number", r#"say to_number("2")"#.into(), "2\n".into()),
         ("to_list", r#"say to_list("a b")"#.into(), "[a, b]\n".into()),
         ("type_of", "say type_of(1)".into(), "number\n".into()),
+        ("weak", "say type_of(weak({a: 1}))".into(), "weak\n".into()),
+        (
+            "upgrade",
+            "set r to {a: 7}\nsay upgrade(weak(r)).a".into(),
+            "7\n".into(),
+        ),
+        (
+            "is_alive",
+            "set r to {a: 1}\nsay is_alive(weak(r))".into(),
+            "yes\n".into(),
+        ),
         (
             "files_read",
             format!(

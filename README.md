@@ -557,6 +557,20 @@ empty list; a list is answered unchanged and any other kind is refused. The
 predicates never coerce: `is_number("1")` is `no` because the value is text, and
 `is_text(1)` is `no` for the same reason.
 
+#### Weak references
+```
+weak(value)        // non-owning handle; does not keep the target alive
+upgrade(w)         // the target value, or nothing once it has been freed
+is_alive(w)        // yes or no, whether the target still has an owner
+```
+
+`weak` breaks parent/child cycles by construction: a child holding
+`weak(parent)` lets both reclaim as soon as no strong binding remains, without
+waiting for the trial-deletion collector. `upgrade` returns the target while it
+is alive and `nothing` after the last strong owner drops. `weak` refuses inline
+scalars, and `upgrade`/`is_alive` refuse any non-weak value, with a clean
+runtime error naming the builtin.
+
 ### Regex
 ```
 regex.match(text, pattern)             // a match record, or nothing
