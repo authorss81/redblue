@@ -1450,3 +1450,49 @@ When executing any optimization phase, the agent must adhere to the following pr
   TMPDIR="$PWD/target/tmp" python3 scripts/bench_vs_rust.py \
     --rb "$PWD/target/release/rb" --runs 3 --no-c
   ```
+
+### Phase 284: Iterative List/Record Parser and Jump-Threading Peephole (`bootstrap/compiler.rbl`)
+
+* **Optimization Mechanism**: the self-hosted compiler source moved from
+  `bootstrap/compiler.rb` to canonical `bootstrap/compiler.rbl`. Flat statement
+  and list accumulation switch from `push` copies to in-place `append`, and
+  list literals, record literals, call arguments, callable parameters, import
+  lists and when/list/record patterns parse in bounded-depth loops rather than
+  one frame per element. Both the Rust codegen (`src/bytecode/codegen.rs`) and
+  the stage-2 compiler (`bootstrap/compiler.rbl`) run a forward jump-threading
+  peephole at block finalization, retargeting `JUMP`/`JUMP_IF_FALSE` chains past
+  duplicate unconditional `JUMP` instructions while preserving loop back-edges
+  and `MIGHT_FAIL` handler boundaries.
+* **Hardware**: AMD EPYC 9V74 80-Core Processor (4 online vCPUs), Linux,
+  x86_64, `rustc 1.101.0 (4fe83d837 2026-12-22)`, debug `target/debug/rb`.
+* **Measured Timings (Back-to-Back Control on Same Machine)**:
+  ```bash
+  # fixture: N lines of `skip`
+  $ target/debug/rb run target/tmp/old_compiler.rb target/tmp/flat1000.rb target/tmp/old1000.rbc
+  16.48 s
+  $ target/debug/rb run bootstrap/compiler.rbl target/tmp/flat1000.rb target/tmp/new1000.rbc
+  11.33 s  (1.45x faster)
+  $ target/debug/rb run target/tmp/old_compiler.rb target/tmp/flat2000.rb target/tmp/old2000.rbc
+  31.46 s
+  $ target/debug/rb run bootstrap/compiler.rbl target/tmp/flat2000.rb target/tmp/new2000.rbc
+  21.10 s  (1.49x faster)
+  $ cmp target/tmp/new1000.rbc target/tmp/old1000.rbc && echo identical
+  identical
+  $ cmp target/tmp/new2000.rbc target/tmp/old2000.rbc && echo identical
+  identical
+  ```
+  Both implementations scale linearly from 1,000 to 2,000 flat statements
+  (1.86x new, 1.91x old); the canonical `.rbl` loop avoids the per-statement
+  `push` copy and remains byte-identical to the legacy baseline on these
+  programs. The 10,000-statement fixture compiles under a call-depth limit of
+  64 in `edge_ten_thousand_flat_statements_compile_in_bounded_call_depth`, and
+  nested `else if` ladders emit zero jump-to-jump targets in
+  `edge_nested_else_if_ladders_have_no_jump_to_jump_targets`.
+* **Reproduction**:
+  ```bash
+  cargo test --test bootstrap_selfhost_test edge_ten_thousand_flat_statements_compile_in_bounded_call_depth
+  cargo test --test bootstrap_selfhost_test edge_a_long_list_literal_compiles_without_a_frame_per_element
+  cargo test --test bootstrap_selfhost_test edge_wide_records_and_objects_do_not_exhaust_call_depth
+  cargo test --test bootstrap_selfhost_test edge_nested_else_if_ladders_have_no_jump_to_jump_targets
+  cargo test --test bootstrap_selfhost_test edge_a_malformed_nested_else_if_ladder_is_refused_without_bytecode
+  ```

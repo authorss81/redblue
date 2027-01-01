@@ -2095,32 +2095,26 @@ to parse_import(tokens, pos)
 end
 
 to parse_import_more(tokens, pos, items)
-    set parse_import_more_out to nothing
-    if token_kind(tokens, pos) is "comma" then
-        if token_kind(tokens, pos + 1) is not "id" then
-            refuse(token_line(tokens, pos + 1), "expected a module name")
+    while token_kind(tokens, pos) is "comma"
+        set pos to pos + 1
+        if token_kind(tokens, pos) is not "id" then
+            refuse(token_line(tokens, pos), "expected a module name")
         end
-        set parse_import_more_k to token_kind(tokens, pos + 2)
-        set parse_import_more_tail to nothing
+        set parse_import_more_name to tokens[pos].b
+        set parse_import_more_alias to []
+        set parse_import_more_k to token_kind(tokens, pos + 1)
         if parse_import_more_k is "as" or parse_import_more_k is "to" then
-            if token_kind(tokens, pos + 3) is not "id" then
-                refuse(token_line(tokens, pos + 2), "expected an alias name")
+            if token_kind(tokens, pos + 2) is not "id" then
+                refuse(token_line(tokens, pos + 1), "expected an alias name")
             end
-            set parse_import_more_tail to tokens[pos + 3].b
+            set parse_import_more_alias to tokens[pos + 2].b
+            set pos to pos + 3
+        else
+            set pos to pos + 1
         end
-        if type_of(parse_import_more_tail) is "nothing" then
-            set parse_import_more_next to push(items, {n: tokens[pos + 1].b, a: []})
-            set parse_import_more_out to parse_import_more(tokens, pos + 3, parse_import_more_next)
-        end
-        if type_of(parse_import_more_tail) is not "nothing" then
-            set parse_import_more_next to push(items, {n: tokens[pos + 1].b, a: parse_import_more_tail})
-            set parse_import_more_out to parse_import_more(tokens, pos + 4, parse_import_more_next)
-        end
+        append("items", {n: parse_import_more_name, a: parse_import_more_alias})
     end
-    if type_of(parse_import_more_out) is "nothing" then
-        set parse_import_more_out to [items, pos]
-    end
-    give back parse_import_more_out
+    give back [items, pos]
 end
 
 // The `{ statement } end` tail every block form shares: every statement up to the
@@ -2588,27 +2582,22 @@ to parse_list_pattern_items(tokens, pos, depth, items, rest, done)
                 set pos to pos + 1
                 set done to yes
             else
-                set parse_list_pattern_items_step to parse_list_pattern_items_after(tokens, items, parse_pattern_at(tokens, pos, depth + 1))
-                set items to parse_list_pattern_items_step[0]
-                set pos to parse_list_pattern_items_step[1]
+                set parse_list_pattern_items_step to parse_pattern_at(tokens, pos, depth + 1)
+                append("items", parse_list_pattern_items_step[0])
+                set parse_list_pattern_items_p to skip_newlines(tokens, parse_list_pattern_items_step[1])
+                if token_kind(tokens, parse_list_pattern_items_p) is "comma" then
+                    set pos to parse_list_pattern_items_p + 1
+                else
+                    if token_kind(tokens, parse_list_pattern_items_p) is "rbrack" then
+                        set pos to parse_list_pattern_items_p
+                    else
+                        refuse(token_line(tokens, parse_list_pattern_items_p), "Expected ',' or ']' after a list pattern element")
+                    end
+                end
             end
         end
     end
     give back [{pk: "list", items: items, rest: rest}, pos]
-end
-
-// The parsed element is a parameter and this helper never recurses, so a nested
-// pattern cannot overwrite the element the outer list is appending.
-to parse_list_pattern_items_after(tokens, items, item_r)
-    set parse_list_pattern_items_after_items to push(items, item_r[0])
-    set parse_list_pattern_items_after_pos to skip_newlines(tokens, item_r[1])
-    if token_kind(tokens, parse_list_pattern_items_after_pos) is "comma" then
-        give back [parse_list_pattern_items_after_items, parse_list_pattern_items_after_pos + 1]
-    end
-    if token_kind(tokens, parse_list_pattern_items_after_pos) is "rbrack" then
-        give back [parse_list_pattern_items_after_items, parse_list_pattern_items_after_pos]
-    end
-    refuse(token_line(tokens, parse_list_pattern_items_after_pos), "Expected ',' or ']' after a list pattern element")
 end
 
 to parse_record_pattern(tokens, pos, depth)
@@ -2640,26 +2629,21 @@ to parse_record_pattern_fields(tokens, pos, depth, fields, key, done)
             if token_kind(tokens, pos) is not "colon" then
                 refuse(token_line(tokens, pos), "Expected ':' after '" + bytes.text(key) + "' in a record pattern")
             end
-            set parse_record_pattern_fields_step to parse_record_pattern_fields_after(tokens, key, fields, parse_pattern_at(tokens, skip_newlines(tokens, pos + 1), depth + 1))
-            set fields to parse_record_pattern_fields_step[0]
-            set pos to parse_record_pattern_fields_step[1]
+            set parse_record_pattern_fields_step to parse_pattern_at(tokens, skip_newlines(tokens, pos + 1), depth + 1)
+            append("fields", {k: key, p: parse_record_pattern_fields_step[0]})
+            set parse_record_pattern_fields_p to skip_newlines(tokens, parse_record_pattern_fields_step[1])
+            if token_kind(tokens, parse_record_pattern_fields_p) is "comma" then
+                set pos to parse_record_pattern_fields_p + 1
+            else
+                if token_kind(tokens, parse_record_pattern_fields_p) is "rbrace" then
+                    set pos to parse_record_pattern_fields_p
+                else
+                    refuse(token_line(tokens, parse_record_pattern_fields_p), "Expected ',' or '}' after a record pattern field")
+                end
+            end
         end
     end
     give back [{pk: "record", fields: fields}, pos]
-end
-
-// The parsed field value is a parameter and this helper never recurses, so a
-// nested pattern cannot overwrite the outer field name or fields list.
-to parse_record_pattern_fields_after(tokens, key, fields, value_r)
-    set parse_record_pattern_fields_after_fields to push(fields, {k: key, p: value_r[0]})
-    set parse_record_pattern_fields_after_pos to skip_newlines(tokens, value_r[1])
-    if token_kind(tokens, parse_record_pattern_fields_after_pos) is "comma" then
-        give back [parse_record_pattern_fields_after_fields, parse_record_pattern_fields_after_pos + 1]
-    end
-    if token_kind(tokens, parse_record_pattern_fields_after_pos) is "rbrace" then
-        give back [parse_record_pattern_fields_after_fields, parse_record_pattern_fields_after_pos]
-    end
-    refuse(token_line(tokens, parse_record_pattern_fields_after_pos), "Expected ',' or '}' after a record pattern field")
 end
 
 // Pattern binding names, in traversal order, for the duplicate-binding check.
@@ -2815,23 +2799,18 @@ end
 // The `(a, b)` of a callable, when it has one. The list is optional, so
 // `to f give back 1 end` and `to f() give back 1 end` are the same function.
 to parse_callable_args(tokens, pos, depth, line, column, kind, name, params)
-    set parse_callable_args_out to nothing
-    if token_kind(tokens, pos) is "id" then
-        set parse_callable_args_next to push(params, tokens[pos].b)
+    while token_kind(tokens, pos) is "id"
+        append("params", tokens[pos].b)
         set parse_callable_args_p to pos + 1
         if token_kind(tokens, parse_callable_args_p) is "comma" then
-            set parse_callable_args_out to parse_callable_args(tokens, parse_callable_args_p + 1, depth, line, column, kind, name, parse_callable_args_next)
-        end
-        if type_of(parse_callable_args_out) is "nothing" then
-            set parse_callable_args_q to expect_kind(tokens, parse_callable_args_p, "rparen")
-            set parse_callable_args_out to parse_callable_finish(tokens, parse_callable_args_q, depth, line, column, kind, name, parse_callable_args_next)
+            set pos to parse_callable_args_p + 1
+        else
+            set pos to parse_callable_args_p
+            break
         end
     end
-    if type_of(parse_callable_args_out) is "nothing" then
-        set parse_callable_args_q to expect_kind(tokens, pos, "rparen")
-        set parse_callable_args_out to parse_callable_finish(tokens, parse_callable_args_q, depth, line, column, kind, name, params)
-    end
-    give back parse_callable_args_out
+    set parse_callable_args_q to expect_kind(tokens, pos, "rparen")
+    give back parse_callable_finish(tokens, parse_callable_args_q, depth, line, column, kind, name, params)
 end
 
 to parse_callable_finish(tokens, pos, depth, line, column, kind, name, params)
@@ -3503,27 +3482,20 @@ end
 
 // `(a, b)` — the arguments of a call, with the position after the `)`.
 to parse_arguments(tokens, pos, depth, args)
-    set parse_arguments_out to nothing
-    if token_kind(tokens, pos) is "rparen" then
-        set parse_arguments_out to [args, pos + 1]
-    end
-    if token_kind(tokens, pos) is "eof" then
-        set parse_arguments_out to [args, pos]
-    end
-    if type_of(parse_arguments_out) is "nothing" then
+    while token_kind(tokens, pos) is not "rparen" and token_kind(tokens, pos) is not "eof"
         set parse_arguments_arg to parse_expression(tokens, pos, 0, depth + 1)
-        set parse_arguments_next to push(args, parse_arguments_arg[0])
+        append("args", parse_arguments_arg[0])
         set parse_arguments_p to parse_arguments_arg[1]
-        set parse_arguments_more to nothing
         if token_kind(tokens, parse_arguments_p) is "comma" then
-            set parse_arguments_more to parse_arguments(tokens, parse_arguments_p + 1, depth, parse_arguments_next)
+            set pos to parse_arguments_p + 1
+        else
+            give back [args, expect_kind(tokens, parse_arguments_p, "rparen")]
         end
-        if type_of(parse_arguments_more) is "nothing" then
-            set parse_arguments_more to [parse_arguments_next, expect_kind(tokens, parse_arguments_p, "rparen")]
-        end
-        set parse_arguments_out to parse_arguments_more
     end
-    give back parse_arguments_out
+    if token_kind(tokens, pos) is "rparen" then
+        set pos to pos + 1
+    end
+    give back [args, pos]
 end
 
 // `receiver.method(args)` and `name(args)` are one expression each: which of
@@ -3774,61 +3746,51 @@ to parse_parenthesised(tokens, pos, depth)
     give back parse_parenthesised_out
 end
 
-// `[a, b, ]` — the items, and the position of the `]`. Built by tail recursion
-// with the list as a parameter.
+// `[a, b, ]` — the items, and the position of the `]`. Built by a loop with
+// `append` growing the list in place, for the reason `parse_statements` gives:
+// a list literal can hold more items than the call-depth limit, and pushing a
+// copy once per item would cost n^2 copies.
 to parse_list_items(tokens, pos, depth, items)
-    set parse_list_items_out to nothing
-    if token_kind(tokens, pos) is "rbrack" then
-        set parse_list_items_out to [items, pos]
-    end
-    if token_kind(tokens, pos) is "eof" then
-        set parse_list_items_out to [items, pos]
-    end
-    if type_of(parse_list_items_out) is "nothing" then
+    while token_kind(tokens, pos) is not "rbrack" and token_kind(tokens, pos) is not "eof"
         set parse_list_items_item to parse_expression(tokens, pos, 0, depth + 1)
-        set parse_list_items_next to push(items, parse_list_items_item[0])
+        append("items", parse_list_items_item[0])
         set parse_list_items_p to parse_list_items_item[1]
-        // A second name for the outcome, because the first was overwritten by
-        // the parse above: a name a Redblue function assigns is one
-        // program-wide name, and this function recurses.
-        set parse_list_items_more to nothing
         if token_kind(tokens, parse_list_items_p) is "comma" then
-            set parse_list_items_more to parse_list_items(tokens, parse_list_items_p + 1, depth, parse_list_items_next)
+            set pos to parse_list_items_p + 1
+        else
+            set pos to parse_list_items_p
+            break
         end
-        if type_of(parse_list_items_more) is "nothing" then
-            set parse_list_items_more to [parse_list_items_next, parse_list_items_p]
-        end
-        set parse_list_items_out to parse_list_items_more
     end
-    give back parse_list_items_out
+    give back [items, pos]
 end
 
-// `{key: value, ...}` — the fields, and the position of the `}`.
+// `{key: value, ...}` — the fields, and the position of the `}`. Built by a
+// loop with `append` growing the field list in place, for the reason
+// `parse_list_items` gives.
 to parse_record_fields(tokens, pos, depth, fields)
-    set parse_record_fields_out to nothing
-    if token_kind(tokens, pos) is "rbrace" then
-        set parse_record_fields_out to [fields, pos]
-    end
-    if token_kind(tokens, pos) is "eof" then
-        set parse_record_fields_out to [fields, pos]
-    end
-    if type_of(parse_record_fields_out) is "nothing" then
+    while token_kind(tokens, pos) is not "rbrace" and token_kind(tokens, pos) is not "eof"
         if token_kind(tokens, pos) is not "id" then
             refuse(token_line(tokens, pos), "expected a field name")
         end
-        set parse_record_fields_value to parse_expression(tokens, expect_kind(tokens, pos + 1, "colon"), 0, depth + 1)
-        set parse_record_fields_next to push(fields, {k: tokens[pos].b, v: parse_record_fields_value[0]})
-        set parse_record_fields_p to parse_record_fields_value[1]
-        set parse_record_fields_more to nothing
+        set parse_record_fields_step_r to parse_record_fields_step(tokens, pos, depth, tokens[pos].b)
+        append("fields", parse_record_fields_step_r[0])
+        set parse_record_fields_p to parse_record_fields_step_r[1]
         if token_kind(tokens, parse_record_fields_p) is "comma" then
-            set parse_record_fields_more to parse_record_fields(tokens, parse_record_fields_p + 1, depth, parse_record_fields_next)
+            set pos to parse_record_fields_p + 1
+        else
+            set pos to parse_record_fields_p
+            break
         end
-        if type_of(parse_record_fields_more) is "nothing" then
-            set parse_record_fields_more to [parse_record_fields_next, parse_record_fields_p]
-        end
-        set parse_record_fields_out to parse_record_fields_more
     end
-    give back parse_record_fields_out
+    give back [fields, pos]
+end
+
+// The key is a parameter, so a nested record literal parsed as the value cannot
+// overwrite the outer field's name.
+to parse_record_fields_step(tokens, pos, depth, key)
+    set parse_record_fields_step_value to parse_expression(tokens, expect_kind(tokens, pos + 1, "colon"), 0, depth + 1)
+    give back [{k: key, v: parse_record_fields_step_value[0]}, parse_record_fields_step_value[1]]
 end
 // ---------------------------------------------------------------------------
 // Code generation
@@ -4322,38 +4284,52 @@ to thread_jumps(code)
             set thread_jumps_original to thread_jumps_arg
             set thread_jumps_target to thread_jumps_arg
             set thread_jumps_steps to 0
-            set thread_jumps_more to yes
-            while thread_jumps_more
-                if thread_jumps_target >= 0 then
-                    if thread_jumps_target < length(code) then
-                        if code[thread_jumps_target].o is 34 then
-                            if code[thread_jumps_target].a >= thread_jumps_target then
-                                if code[thread_jumps_target].a is not thread_jumps_target then
-                                    set thread_jumps_target to code[thread_jumps_target].a
-                                    set thread_jumps_steps to thread_jumps_steps + 1
-                                    if thread_jumps_steps > length(code) then
-                                        set thread_jumps_more to no
-                                    end
-                                else
-                                    set thread_jumps_more to no
-                                end
-                            else
-                                set thread_jumps_more to no
-                            end
-                        else
+            set thread_jumps_chain to []
+            set thread_jumps_cyclic to no
+            if thread_jumps_original > thread_jumps_i then
+                append("thread_jumps_chain", thread_jumps_i)
+                set thread_jumps_more to yes
+                while thread_jumps_more
+                    if thread_jumps_target < 0 then
+                        set thread_jumps_more to no
+                    else if thread_jumps_target >= length(code) then
+                        set thread_jumps_more to no
+                    else if code[thread_jumps_target].o is not 34 then
+                        set thread_jumps_more to no
+                    else if code[thread_jumps_target].a <= thread_jumps_target then
+                        set thread_jumps_more to no
+                    else if contains(thread_jumps_chain, thread_jumps_target) then
+                        set thread_jumps_cyclic to yes
+                        set thread_jumps_more to no
+                    else
+                        append("thread_jumps_chain", thread_jumps_target)
+                        set thread_jumps_target to code[thread_jumps_target].a
+                        set thread_jumps_steps to thread_jumps_steps + 1
+                        if thread_jumps_steps > length(code) then
+                            set thread_jumps_cyclic to yes
                             set thread_jumps_more to no
                         end
-                    else
-                        set thread_jumps_more to no
                     end
+                end
+                if thread_jumps_cyclic is no then
+                    if thread_jumps_target >= 0 then
+                        if thread_jumps_target < length(code) then
+                            if code[thread_jumps_target].o is 34 then
+                                if code[thread_jumps_target].a < thread_jumps_target then
+                                    if contains(thread_jumps_chain, code[thread_jumps_target].a) then
+                                        set thread_jumps_cyclic to yes
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                if thread_jumps_cyclic is yes then
+                    set thread_jumps_arg to thread_jumps_original
                 else
-                    set thread_jumps_more to no
+                    set thread_jumps_arg to thread_jumps_target
                 end
             end
-            if thread_jumps_steps > length(code) then
-                set thread_jumps_target to thread_jumps_original
-            end
-            set thread_jumps_arg to thread_jumps_target
         end
         append("thread_jumps_out", {o: thread_jumps_instr.o, a: thread_jumps_arg, x: thread_jumps_instr.x, l: thread_jumps_instr.l, c: thread_jumps_instr.c})
         set thread_jumps_i to thread_jumps_i + 1

@@ -2064,25 +2064,53 @@ fn thread_jumps(code: &mut [Instruction]) {
     let opcodes: Vec<Opcode> = code.iter().map(|instruction| instruction.opcode).collect();
     let original: Vec<u32> = code.iter().map(|instruction| instruction.arg).collect();
     let mut resolved = original.clone();
+    let mut chain: Vec<usize> = Vec::new();
     for index in 0..length {
         if !matches!(code[index].opcode, Opcode::Jump | Opcode::JumpIfFalse) {
             continue;
         }
-        let mut target = original[index] as usize;
+        let start = original[index] as usize;
+        // A self-jump or a back-edge is part of a loop protocol; never
+        // retarget the jump itself, even if its target happens to be a
+        // forward unconditional `JUMP`.
+        if start <= index {
+            continue;
+        }
+        let mut target = start;
         let mut steps = 0usize;
-        while target < length
-            && opcodes[target] == Opcode::Jump
-            && original[target] >= target as u32
-            && original[target] as usize != target
-            && steps <= length
+        let mut cyclic = false;
+        chain.clear();
+        chain.push(index);
+        while target < length && opcodes[target] == Opcode::Jump && original[target] > target as u32
         {
+            if chain.contains(&target) {
+                cyclic = true;
+                break;
+            }
+            chain.push(target);
             target = original[target] as usize;
             steps += 1;
+            if steps > length {
+                cyclic = true;
+                break;
+            }
         }
-        if steps > length {
-            target = original[index] as usize;
+        // A back-edge at the end of a forward chain closes a cycle when its
+        // destination is already on this chain. Restore the original target
+        // instead of leaving the chain threaded into that cycle.
+        if !cyclic
+            && target < length
+            && opcodes[target] == Opcode::Jump
+            && (original[target] as usize) < target
+            && chain.contains(&(original[target] as usize))
+        {
+            cyclic = true;
         }
-        resolved[index] = target as u32;
+        resolved[index] = if cyclic {
+            original[index]
+        } else {
+            target as u32
+        };
     }
     for (instruction, target) in code.iter_mut().zip(resolved) {
         if matches!(instruction.opcode, Opcode::Jump | Opcode::JumpIfFalse) {
@@ -2107,4 +2135,77 @@ fn patch(code: &mut [Instruction], at: usize, target: u32) {
 fn patch_here(code: &mut [Instruction], at: usize) {
     let end = code.len() as u32;
     patch(code, at, end);
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn instruction(opcode: Opcode, arg: u32) -> Instruction {
+        Instruction {
+            opcode,
+            arg,
+            aux: 0,
+            line: 0,
+            column: 0,
+        }
+    }
+
+    #[test]
+    fn edge_thread_jumps_retargets_a_forward_chain() {
+        let mut code = vec![
+            instruction(Opcode::JumpIfFalse, 1),
+            instruction(Opcode::Jump, 2),
+            instruction(Opcode::Jump, 3),
+            instruction(Opcode::Nop, 0),
+        ];
+        thread_jumps(&mut code);
+        assert_eq!(code[0].arg, 3);
+        assert_eq!(code[1].arg, 3);
+        assert_eq!(code[2].arg, 3);
+        assert_eq!(code[3].opcode, Opcode::Nop);
+    }
+
+    #[test]
+    fn edge_thread_jumps_leaves_self_and_out_of_range_targets_alone() {
+        let mut code = vec![
+            instruction(Opcode::Jump, 0),
+            instruction(Opcode::JumpIfFalse, 99),
+            instruction(Opcode::Jump, 99),
+            instruction(Opcode::Nop, 0),
+        ];
+        let original = code.clone();
+        thread_jumps(&mut code);
+        assert_eq!(code, original);
+    }
+
+    #[test]
+    fn edge_thread_jumps_does_not_retarget_backward_edges() {
+        let mut code = vec![
+            instruction(Opcode::Jump, 3),
+            instruction(Opcode::Jump, 0),
+            instruction(Opcode::Nop, 0),
+            instruction(Opcode::Nop, 0),
+        ];
+        let original = code.clone();
+        thread_jumps(&mut code);
+        assert_eq!(
+            code, original,
+            "a backward jump to a forward JUMP must remain a backward edge"
+        );
+    }
+
+    #[test]
+    fn edge_thread_jumps_restores_original_target_on_cyclic_chain() {
+        let mut code = vec![
+            instruction(Opcode::Jump, 1),
+            instruction(Opcode::Jump, 2),
+            instruction(Opcode::Jump, 0),
+        ];
+        let original = code.clone();
+        thread_jumps(&mut code);
+        assert_eq!(
+            code, original,
+            "a cyclic jump chain must be left unchanged instead of threaded"
+        );
+    }
 }

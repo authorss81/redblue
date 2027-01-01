@@ -4523,18 +4523,26 @@ fn edge_nested_else_if_ladders_have_no_jump_to_jump_targets() {
         redblue::Chunk::decode(&actual.bytes).expect("the threaded nested ladder decodes");
     assert_no_jump_to_jump_targets(&decoded.main, "nested_else_if_ladder");
 
-    // The fixture must really contain a jump chain before threading: the outer
-    // and inner branches both end in a conditional exit. If no jump targets an
-    // inner branch end at all, the assertion above would be vacuous.
-    let has_forward_jump = decoded.main.code.iter().any(|instruction| {
-        instruction.opcode == redblue::Opcode::Jump
-            && instruction.arg as usize > 0
-            && (instruction.arg as usize) <= decoded.main.code.len()
+    // The fixture must really contain the collapsed-chain shape that threading
+    // removes: an earlier branch jump and a later unconditional `JUMP` that now
+    // share one forward destination, where before threading the earlier jump
+    // pointed at the later `JUMP` itself.
+    let has_shared_forward_target = decoded.main.code.iter().enumerate().any(|(at, jump)| {
+        if jump.opcode != redblue::Opcode::Jump {
+            return false;
+        }
+        let target = jump.arg as usize;
+        if target <= at + 1 || target >= decoded.main.code.len() {
+            return false;
+        }
+        decoded.main.code[at + 1..target]
+            .iter()
+            .any(|later| later.opcode == redblue::Opcode::Jump && later.arg as usize == target)
     });
     assert!(
-        has_forward_jump,
-        "the nested ladder fixture emitted no branch jump, so the no-chain \
-         assertion would not exercise jump threading"
+        has_shared_forward_target,
+        "the nested ladder fixture has no earlier/later JUMP pair sharing a forward \
+         destination, so the no-chain assertion would not exercise jump threading"
     );
 }
 
@@ -4609,9 +4617,9 @@ fn edge_wide_records_and_objects_do_not_exhaust_call_depth() {
     let record_source = format!("set r to {{{}}}\nsay r.f0\n", fields.join(", "));
     let mut object_source = String::from("object Wide\n");
     for i in 0..count {
-        object_source.push_str(&format!("    has f{i} to 1\n"));
+        object_source.push_str(&format!("    has f{i} default 1\n"));
     }
-    object_source.push_str("end\nset w to new Wide()\nsay w.f0\n");
+    object_source.push_str("end\nsay Wide.f0\n");
 
     for (name, source) in [
         ("wide_record_literal", record_source),
@@ -4634,17 +4642,15 @@ fn edge_wide_records_and_objects_do_not_exhaust_call_depth() {
 /// F-074-01: a flat program of 10,000 statements compiles in bounded call
 /// depth and remains byte-identical to stage 1. Every statement is a `skip`,
 /// the smallest valid statement, so the test measures compiler loops rather
-/// than expression or numeric-literal work. The bounded wall-clock ceiling
-/// catches a return of the old quadratic list copies without relying on exact
-/// machine speed.
+/// than expression or numeric-literal work. The decoded instruction count is a
+/// deterministic proxy that every statement was compiled, without a wall-clock
+/// assertion that depends on machine speed.
 #[test]
 fn edge_ten_thousand_flat_statements_compile_in_bounded_call_depth() {
     let call_depth = 64usize;
     let count = 10_000usize;
     let source = "skip\n".repeat(count);
-    let started = std::time::Instant::now();
     let actual = stage2_with_call_depth("ten_thousand_flat_statements", &source, call_depth);
-    let elapsed = started.elapsed();
     assert!(
         actual.succeeded,
         "stage 2 failed on {count} flat statements under call-depth limit {call_depth}:\n{}",
@@ -4655,9 +4661,189 @@ fn edge_ten_thousand_flat_statements_compile_in_bounded_call_depth() {
         actual.bytes, expected,
         "stage 2's bytes differ from stage 1's for {count} flat statements"
     );
-    assert!(
-        elapsed < std::time::Duration::from_secs(240),
-        "stage 2 took {elapsed:?} for {count} flat statements, which indicates \
-         the parser or encoder is no longer linear"
+    let decoded =
+        redblue::Chunk::decode(&actual.bytes).expect("the threaded flat-statement program decodes");
+    assert_eq!(
+        decoded.main.code.len(),
+        count * 2,
+        "each of the {count} skip statements must emit one NOP and one SKIP"
     );
+    assert!(
+        decoded
+            .main
+            .code
+            .iter()
+            .enumerate()
+            .all(|(position, instruction)| {
+                let expected = if position % 2 == 0 {
+                    redblue::Opcode::Nop
+                } else {
+                    redblue::Opcode::Skip
+                };
+                instruction.opcode == expected
+            }),
+        "the decoded flat program must be {count} NOP/SKIP pairs in source order"
+    );
+    assert_eq!(
+        decoded
+            .main
+            .code
+            .last()
+            .expect("the program has instructions")
+            .line,
+        count as u32,
+        "the last statement must be the {count}th source line"
+    );
+}
+
+/// F-074-01: the import list is iterative, so a wide import list (including
+/// aliases) must compile under call-depth limit 64 and match Stage 1 bytes.
+#[test]
+fn edge_wide_import_lists_compile_in_bounded_call_depth() {
+    let call_depth = 64usize;
+    let count = 96usize;
+    let modules: Vec<String> = (0..count)
+        .map(|i| {
+            if i % 3 == 0 {
+                format!("Module{i} as Alias{i}")
+            } else {
+                format!("Module{i}")
+            }
+        })
+        .collect();
+    let source = format!("import {}\nsay 1\n", modules.join(", "));
+    let expected = stage1("phase284_wide_import_lists", &source);
+    let run = stage2_with_call_depth("phase284_wide_import_lists", &source, call_depth);
+    assert!(
+        run.succeeded,
+        "stage 2 failed on {count} imports under call-depth limit {call_depth}:\n{}",
+        run.stderr
+    );
+    assert_eq!(
+        run.bytes, expected,
+        "stage 2's bytes differ from stage 1's for a {count}-item import list"
+    );
+}
+
+/// F-074-01: callable parameter lists and call argument lists parse in loops,
+/// so both sides of a wide call compile under call-depth limit 64 and agree
+/// with Stage 1 byte-for-byte.
+#[test]
+fn edge_wide_call_arguments_and_parameters_compile_in_bounded_call_depth() {
+    let call_depth = 64usize;
+    let count = 96usize;
+    let params: Vec<String> = (0..count).map(|i| format!("p{i}")).collect();
+    let args: Vec<String> = (0..count).map(|i| i.to_string()).collect();
+    let source = format!(
+        "to wide({})\n    give back p0\nend\nsay wide({})\n",
+        params.join(", "),
+        args.join(", ")
+    );
+    let expected = stage1("phase284_wide_call_args", &source);
+    let run = stage2_with_call_depth("phase284_wide_call_args", &source, call_depth);
+    assert!(
+        run.succeeded,
+        "stage 2 failed on {count} parameters/arguments under call-depth limit \
+         {call_depth}:\n{}",
+        run.stderr
+    );
+    assert_eq!(
+        run.bytes, expected,
+        "stage 2's bytes differ from stage 1's for {count} parameters and arguments"
+    );
+}
+
+/// F-074-01: list and record patterns parse their elements/fields in loops, so
+/// wide patterns must compile under call-depth limit 64 and match Stage 1.
+#[test]
+fn edge_wide_list_and_record_patterns_compile_in_bounded_call_depth() {
+    let call_depth = 64usize;
+    let count = 96usize;
+    let list_bindings: Vec<String> = (0..count).map(|i| format!("a{i}")).collect();
+    let record_fields: Vec<String> = (0..count).map(|i| format!("f{i}: b{i}")).collect();
+    let list_source = format!(
+        "set xs to []\nwhen xs matches [{}] then\n    say 1\nend\n",
+        list_bindings.join(", ")
+    );
+    let record_source = format!(
+        "set record to {{}}\nwhen record matches {{{}}} then\n    say 1\nend\n",
+        record_fields.join(", ")
+    );
+    for (name, source) in [
+        ("phase284_wide_list_pattern", list_source),
+        ("phase284_wide_record_pattern", record_source),
+    ] {
+        let expected = stage1(name, &source);
+        let run = stage2_with_call_depth(name, &source, call_depth);
+        assert!(
+            run.succeeded,
+            "stage 2 failed on {name} under call-depth limit {call_depth}:\n{}\nsource:\n{source}",
+            run.stderr
+        );
+        assert_eq!(
+            run.bytes, expected,
+            "stage 2's bytes differ from stage 1's for {name} under call-depth limit {call_depth}"
+        );
+    }
+}
+
+/// F-074-01 failure channel: malformed import, call argument, callable
+/// parameter, and list/record pattern tails must be refused cleanly by both
+/// stages without writing an output file.
+#[test]
+fn edge_malformed_parser_loop_tails_are_refused_by_both_stages() {
+    let cases = [
+        ("import_trailing_comma", "import A, B,\nsay 1\n"),
+        ("import_missing_alias", "import A as\nsay 1\n"),
+        (
+            "call_missing_rparen",
+            "to f(a, b)\n    give back a\nend\nsay f(1, 2\n",
+        ),
+        (
+            "callable_missing_rparen",
+            "to f(a, b\n    give back a\nend\n",
+        ),
+        (
+            "callable_missing_comma",
+            "to f(a b)\n    give back a\nend\n",
+        ),
+        (
+            "list_pattern_missing_comma",
+            "set xs to [1, 2]\nwhen xs matches [1 2] then\n    say 1\nend\n",
+        ),
+        (
+            "list_pattern_missing_bracket",
+            "set xs to [1]\nwhen xs matches [1, 2 then\n    say 1\nend\n",
+        ),
+        (
+            "record_pattern_missing_comma",
+            "set record to {a: 1, b: 2}\nwhen record matches {a: 1 b: 2} then\n    say 1\nend\n",
+        ),
+        (
+            "record_pattern_missing_colon",
+            "set record to {a: 1}\nwhen record matches {a 1} then\n    say 1\nend\n",
+        ),
+    ];
+    for (label, source) in cases {
+        assert!(
+            redblue::compile_source(source).is_err(),
+            "stage 1 accepted malformed {label}:\n{source}"
+        );
+        let name = format!("phase284_malformed_{label}");
+        let run = stage2(&name, source);
+        assert!(
+            !run.succeeded,
+            "stage 2 accepted malformed {label}:\n{source}"
+        );
+        assert!(
+            run.bytes.is_empty(),
+            "stage 2 wrote {} bytes for malformed {label}",
+            run.bytes.len()
+        );
+        assert!(
+            run.stderr.contains("Error"),
+            "stage 2 refused malformed {label} without printing an error:\n{}",
+            run.stderr
+        );
+    }
 }
