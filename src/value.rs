@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{NaiveDateTime, TimeDelta};
@@ -1174,6 +1174,64 @@ pub enum ValueKind {
     /// An exact arbitrary-precision integer, for values past the `2^53`
     /// precision boundary of a `number`. See [`crate::bigint`].
     BigInt(Box<BigInt>),
+    /// A non-owning reference to another heap value, which never keeps its
+    /// target alive and can be upgraded back to a strong value while it is
+    /// still live. See [`WeakValue`].
+    Weak(Box<WeakValue>),
+}
+
+/// A first-class weak reference to a heap-backed [`Value`].
+///
+/// The handle keeps the target's allocation header alive while it exists, but
+/// not the target payload. Once the last strong handle drops, [`Self::is_alive`]
+/// answers `false` and [`Self::upgrade`] returns `None`; a program sees
+/// `nothing` from `upgrade`. A weak handle is not itself a cycle edge, so a
+/// parent/child cycle broken by a weak child pointer reclaims without waiting
+/// for the trial-deletion collector.
+pub struct WeakValue {
+    handle: HeapWeak<CycleCell>,
+}
+
+impl WeakValue {
+    /// Whether the target value still has at least one strong owner.
+    pub fn is_alive(&self) -> bool {
+        self.handle.strong_count() > 0
+    }
+
+    /// Upgrades this weak reference to a strong value while the target lives.
+    pub fn upgrade(&self) -> Option<Value> {
+        let handle = self.handle.upgrade()?;
+        Some(Value::encode_heap_arc(handle))
+    }
+
+    /// Whether two weak handles name the same allocation.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.handle.as_ptr(), other.handle.as_ptr())
+    }
+
+    /// The target allocation address, which stays stable while this weak
+    /// handle keeps the allocation header alive.
+    pub fn target_address(&self) -> usize {
+        self.handle.as_ptr() as usize
+    }
+}
+
+impl Clone for WeakValue {
+    fn clone(&self) -> Self {
+        Self {
+            handle: self.handle.clone(),
+        }
+    }
+}
+
+impl fmt::Debug for WeakValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "weak({})",
+            if self.is_alive() { "alive" } else { "dead" }
+        )
+    }
 }
 
 /// A Redblue runtime value: one machine word, NaN-boxed.
@@ -1400,6 +1458,7 @@ impl Drop for Value {
                 | ValueKind::Duration(_)
                 | ValueKind::Decimal(_)
                 | ValueKind::BigInt(_)
+                | ValueKind::Weak(_)
         );
         if is_leaf {
             drop(handle);
@@ -1788,6 +1847,7 @@ fn step_eq(
             (ValueKind::Duration(left), ValueKind::Duration(right)) => left == right,
             (ValueKind::Decimal(left), ValueKind::Decimal(right)) => left == right,
             (ValueKind::BigInt(left), ValueKind::BigInt(right)) => left == right,
+            (ValueKind::Weak(left), ValueKind::Weak(right)) => left.ptr_eq(right),
             (ValueKind::BigInt(left), ValueKind::Number(right)) => {
                 crate::runtime::compare_bigint_number(left, *right)
                     == Some(std::cmp::Ordering::Equal)
@@ -3869,6 +3929,16 @@ impl Value {
                         }
                     }
                 }
+                ValueKind::Weak(weak) => {
+                    // A weak handle can be upgraded on the receiving thread, so
+                    // the target graph must use shared atomic counting before
+                    // it crosses the boundary even though this handle alone
+                    // does not keep the target alive.
+                    weak.handle.promote();
+                    if let Some(target) = weak.upgrade() {
+                        stack.push(target);
+                    }
+                }
                 ValueKind::Function(function) => {
                     // A `CapturedScope` (and the `function.captured` /
                     // `module_scope` lists holding it) is a `std::sync::Arc`
@@ -3993,6 +4063,22 @@ impl Value {
     /// An exact arbitrary-precision integer value.
     pub fn BigInt(bigint: Box<BigInt>) -> Value {
         Value::from_kind(ValueKind::BigInt(bigint))
+    }
+
+    /// A weak reference to another heap-backed value.
+    pub fn Weak(weak: WeakValue) -> Value {
+        Value::from_kind(ValueKind::Weak(Box::new(weak)))
+    }
+
+    /// Builds a weak reference to this heap value, or `None` when this is an
+    /// inline scalar with no allocation header to point at.
+    pub fn downgrade(&self) -> Option<WeakValue> {
+        let pointer = self.heap_ptr()?;
+        // SAFETY: this handle keeps the allocation alive for the borrow.
+        let handle = unsafe { ManuallyDrop::new(HeapRc::from_raw(pointer)) };
+        Some(WeakValue {
+            handle: HeapRc::downgrade(&handle),
+        })
     }
 
     /// A list holding `items`.
@@ -4554,9 +4640,9 @@ struct RegistrySlot {
 static NEXT_REGISTRY_SLOT_ID: AtomicU64 = AtomicU64::new(0);
 
 impl RegistrySlot {
-    fn new(detached: bool) -> Self {
+    fn with_nodes(detached: bool, nodes: CycleNodes) -> Self {
         Self {
-            nodes: Mutex::new(CycleNodes::new()),
+            nodes: Mutex::new(nodes),
             detached: AtomicBool::new(detached),
             id: NEXT_REGISTRY_SLOT_ID
                 .fetch_add(1, Ordering::Relaxed)
@@ -4566,12 +4652,65 @@ impl RegistrySlot {
     }
 }
 
-/// Every live registry, so a collector on one thread can see values created on
-/// another. Slots are held strongly: a `Weak` entry here would drop the slot when
-/// the creating thread exits and make a cycle moved to another thread invisible
-/// to every later collector. Detached slots whose nodes have all been freed are
-/// pruned during collection.
+/// Registry slots already merged from the lock-free publication stack.
+///
+/// Collectors and leak snapshots read or prune this list only while holding
+/// [`CYCLE_COLLECTION`], never on the ordinary value-construction or mutation
+/// path. Newly promoted and detached slots reach it through
+/// [`PUBLISHED_REGISTRY_SLOTS`], so ordinary execution does not take a global
+/// mutex to register a cycle-capable node.
 static CYCLE_REGISTRIES: Mutex<Vec<Arc<RegistrySlot>>> = Mutex::new(Vec::new());
+
+/// One node on the lock-free registry publication stack.
+struct PublishedRegistry {
+    slot: Arc<RegistrySlot>,
+    next: AtomicPtr<PublishedRegistry>,
+}
+
+/// Stack of freshly promoted or detached registry slots waiting to be merged
+/// into [`CYCLE_REGISTRIES`]. Publication is a single CAS, so a thread that
+/// creates its first cycle registry never contends on a process-wide mutex
+/// with threads starting or exiting their own.
+static PUBLISHED_REGISTRY_SLOTS: AtomicPtr<PublishedRegistry> =
+    AtomicPtr::new(std::ptr::null_mut());
+
+/// Publishes `slot` to the lock-free registry stack.
+fn publish_registry(slot: Arc<RegistrySlot>) {
+    let node = Box::into_raw(Box::new(PublishedRegistry {
+        slot,
+        next: AtomicPtr::new(std::ptr::null_mut()),
+    }));
+    loop {
+        let head = PUBLISHED_REGISTRY_SLOTS.load(Ordering::Acquire);
+        // SAFETY: `node` is uniquely owned until the successful CAS publishes it.
+        unsafe { (*node).next.store(head, Ordering::Relaxed) };
+        if PUBLISHED_REGISTRY_SLOTS
+            .compare_exchange_weak(head, node, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+/// Detaches every slot published since the last collection.
+///
+/// Callers hold [`CYCLE_COLLECTION`], so only one drainer can run at a time.
+/// A publisher racing with the swap pushes onto the fresh stack and is merged
+/// by the next collection instead of being lost.
+fn drain_published_registries() -> Vec<Arc<RegistrySlot>> {
+    let mut head = PUBLISHED_REGISTRY_SLOTS.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    let mut slots = Vec::new();
+    while !head.is_null() {
+        // SAFETY: `head` was created by `publish_registry` and atomically
+        // removed from the stack above, so this drainer owns the node.
+        let node = unsafe { Box::from_raw(head) };
+        let next = node.next.load(Ordering::Acquire);
+        slots.push(node.slot);
+        head = next;
+    }
+    slots
+}
 
 /// The cycle registry state for one thread.
 ///
@@ -4658,9 +4797,9 @@ impl Drop for ThreadCycleRegistry {
         if pending.strong_count() == 0 {
             return;
         }
-        let slot = Arc::new(RegistrySlot::new(true));
-        lock_cycle_registry(&slot.nodes).push(pending);
-        lock_cycle_registries().push(slot);
+        let mut nodes = CycleNodes::new();
+        nodes.push(pending);
+        publish_registry(Arc::new(RegistrySlot::with_nodes(true, nodes)));
     }
 }
 
@@ -4747,9 +4886,10 @@ fn promote_thread_registry(registry: &mut ThreadCycleRegistry) {
     let Some(pending) = registry.pending.take() else {
         return;
     };
-    let full = Arc::new(RegistrySlot::new(false));
-    lock_cycle_registry(&full.nodes).push(pending);
-    lock_cycle_registries().push(Arc::clone(&full));
+    let mut nodes = CycleNodes::new();
+    nodes.push(pending);
+    let full = Arc::new(RegistrySlot::with_nodes(false, nodes));
+    publish_registry(Arc::clone(&full));
     registry.full = Some(full);
 }
 
@@ -4825,6 +4965,7 @@ fn live_cycle_registries() -> Vec<Arc<RegistrySlot>> {
     let mut orphaned = Vec::new();
     {
         let mut registries = lock_cycle_registries();
+        registries.extend(drain_published_registries());
         kept.reserve(registries.len());
         for slot in registries.drain(..) {
             if slot.detached.load(Ordering::SeqCst) {
@@ -5856,29 +5997,37 @@ const MUTATION_LOG_CAPACITY: usize = 4_096;
 /// The current graph mutation generation.
 static GRAPH_MUTATION_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-/// One bounded journal of mutation generations and the node address each
-/// mutation touched, or `None` when the mutation cannot name a single node.
-#[derive(Default)]
-struct MutationLog {
-    seq: u64,
-    entries: std::collections::VecDeque<(u64, Option<usize>)>,
-    truncated_through: u64,
-}
-
-/// The process-wide mutation journal.
-static MUTATION_LOG: OnceLock<Mutex<MutationLog>> = OnceLock::new();
-
-/// Locks the mutation journal, recovering from a poisoned mutex.
-fn lock_mutation_log() -> MutexGuard<'static, MutationLog> {
-    MUTATION_LOG
-        .get_or_init(|| Mutex::new(MutationLog::default()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+/// Bounded lock-free journal of mutation generations and touched addresses.
+///
+/// Normal value writes must not contend on a process-wide mutex, but a parked
+/// component sweep still needs to observe a mutation that landed on another
+/// thread. Each mutation claims a unique generation with one atomic increment
+/// and publishes `(sequence, address)` into its ring slot; a reader validates
+/// the sequence before and after loading the address, and treats any missing,
+/// overwritten or not-yet-visible slot as a truncated journal (the sweep then
+/// conservatively keeps its snapshot alive rather than trusting stale counts).
+static MUTATION_RING_SEQ: [AtomicU64; MUTATION_LOG_CAPACITY] =
+    [const { AtomicU64::new(0) }; MUTATION_LOG_CAPACITY];
+static MUTATION_RING_ADDR: [AtomicU64; MUTATION_LOG_CAPACITY] =
+    [const { AtomicU64::new(u64::MAX) }; MUTATION_LOG_CAPACITY];
 
 /// The current graph mutation generation.
 fn graph_mutation_epoch() -> u64 {
     GRAPH_MUTATION_EPOCH.load(Ordering::SeqCst)
+}
+
+/// Encodes a mutation target; `u64::MAX` is the wildcard (`None`) marker.
+fn encode_mutation_address(address: Option<usize>) -> u64 {
+    address.map(|value| value as u64).unwrap_or(u64::MAX)
+}
+
+/// Decodes a mutation target written by [`encode_mutation_address`].
+fn decode_mutation_address(encoded: u64) -> Option<usize> {
+    if encoded == u64::MAX {
+        None
+    } else {
+        Some(encoded as usize)
+    }
 }
 
 /// Records a write, release, registration or handle addition that can change
@@ -5891,31 +6040,55 @@ fn note_graph_mutation_at(address: Option<usize>) {
     if IN_COLLECTOR_SWEEP.with(|inside| inside.get()) {
         return;
     }
-    let mut log = lock_mutation_log();
-    log.seq += 1;
-    let seq = log.seq;
-    if log.entries.len() >= MUTATION_LOG_CAPACITY {
-        if let Some((dropped, _)) = log.entries.pop_front() {
-            log.truncated_through = dropped;
-        }
-    }
-    log.entries.push_back((seq, address));
-    GRAPH_MUTATION_EPOCH.store(seq, Ordering::SeqCst);
+    let seq = GRAPH_MUTATION_EPOCH
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1);
+    let index = (seq as usize) & (MUTATION_LOG_CAPACITY - 1);
+    // Invalidate the slot before writing its address so a concurrent reader
+    // that saw the old sequence detects the rewrite and treats the journal as
+    // truncated instead of pairing an old sequence with a new address.
+    MUTATION_RING_SEQ[index].store(0, Ordering::Release);
+    MUTATION_RING_ADDR[index].store(encode_mutation_address(address), Ordering::Relaxed);
+    MUTATION_RING_SEQ[index].store(seq, Ordering::Release);
 }
 
 /// Takes the mutations recorded after `epoch`, reporting whether the journal
-/// dropped any of them and the newest generation it returned.
+/// dropped or could not expose any of them and the newest generation it saw.
 fn mutations_since(epoch: u64) -> (bool, Vec<(u64, Option<usize>)>, u64) {
-    let log = lock_mutation_log();
-    let truncated = log.truncated_through > epoch;
-    let entries = log
-        .entries
-        .iter()
-        .rev()
-        .take_while(|(seq, _)| *seq > epoch)
-        .cloned()
-        .collect();
-    (truncated, entries, log.seq)
+    let current = graph_mutation_epoch();
+    if current <= epoch {
+        return (false, Vec::new(), current);
+    }
+    let span = current - epoch;
+    let truncated_by_capacity = span > MUTATION_LOG_CAPACITY as u64;
+    let start = if truncated_by_capacity {
+        current + 1 - MUTATION_LOG_CAPACITY as u64
+    } else {
+        epoch + 1
+    };
+    let mut truncated = truncated_by_capacity;
+    let mut entries = Vec::with_capacity((current - start + 1) as usize);
+    let mut seq = current;
+    loop {
+        let index = (seq as usize) & (MUTATION_LOG_CAPACITY - 1);
+        let before = MUTATION_RING_SEQ[index].load(Ordering::Acquire);
+        if before != seq {
+            truncated = true;
+        } else {
+            let encoded = MUTATION_RING_ADDR[index].load(Ordering::Relaxed);
+            let after = MUTATION_RING_SEQ[index].load(Ordering::Acquire);
+            if after == seq {
+                entries.push((seq, decode_mutation_address(encoded)));
+            } else {
+                truncated = true;
+            }
+        }
+        if seq <= start {
+            break;
+        }
+        seq -= 1;
+    }
+    (truncated, entries, current)
 }
 
 thread_local! {
@@ -5946,13 +6119,106 @@ fn cycle_backstop_pending() -> bool {
     PURPLE_OVERFLOWED.load(Ordering::SeqCst)
 }
 
-/// Locks the purple buffer, recovering from a poisoned mutex.
-fn lock_purple_buffer() -> MutexGuard<'static, PurpleBuffer> {
-    static BUFFER: std::sync::OnceLock<Mutex<PurpleBuffer>> = std::sync::OnceLock::new();
-    BUFFER
+/// This thread's private purple-root buffer.
+///
+/// Normal writes push into this thread-local buffer without touching any
+/// process-wide mutex. When a thread exits, or when a bounded collector step
+/// leaves roots for a later tick, the remaining handles are handed to the
+/// shared purple queue so another thread's explicit collection can still see
+/// them; that handoff happens only on thread teardown or a collector boundary,
+/// never on the ordinary mutation path.
+struct ThreadPurpleState {
+    buffer: PurpleBuffer,
+}
+
+impl Drop for ThreadPurpleState {
+    fn drop(&mut self) {
+        if self.buffer.roots.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            // Parallel tests outside the serialized cycle suite must not
+            // pollute exact buffer counts owned by a running cycle test.
+            let allowed = IN_CYCLE_TEST.try_with(|flag| flag.get()).unwrap_or(false);
+            if !allowed && CYCLE_TEST_SERIAL.try_lock().is_err() {
+                return;
+            }
+        }
+        let drained = std::mem::take(&mut self.buffer);
+        flush_buffer_to_shared(drained);
+    }
+}
+
+thread_local! {
+    /// The current thread's private purple buffer. Its destructor flushes
+    /// surviving weak handles to the shared queue for cross-thread collection.
+    static THREAD_PURPLE_STATE: std::cell::RefCell<ThreadPurpleState> =
+        std::cell::RefCell::new(ThreadPurpleState {
+            buffer: PurpleBuffer::default(),
+        });
+}
+
+/// Runs `visit` against this thread's purple buffer, returning `None` once the
+/// thread-local has been destroyed.
+fn with_thread_purple<R>(visit: impl FnOnce(&mut PurpleBuffer) -> R) -> Option<R> {
+    THREAD_PURPLE_STATE
+        .try_with(|state| {
+            let mut state = state.try_borrow_mut().ok()?;
+            Some(visit(&mut state.buffer))
+        })
+        .ok()
+        .flatten()
+}
+
+/// The shared purple queue, used only as a handoff for roots left behind by a
+/// thread exit or a collector step that deferred work. Ordinary mutations never
+/// touch this mutex.
+static SHARED_PURPLE_BUFFER: OnceLock<Mutex<PurpleBuffer>> = OnceLock::new();
+
+/// Locks the shared purple handoff queue, recovering from a poisoned mutex.
+fn lock_shared_purple_buffer() -> MutexGuard<'static, PurpleBuffer> {
+    SHARED_PURPLE_BUFFER
         .get_or_init(|| Mutex::new(PurpleBuffer::default()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Merges `older` roots in front of `newer` roots, preserving FIFO order.
+fn merge_purple_buffers(older: PurpleBuffer, newer: PurpleBuffer) -> PurpleBuffer {
+    let mut merged = older;
+    for (address, weak) in newer.roots {
+        merged.push(address, weak);
+    }
+    merged
+}
+
+/// Publishes a drained per-thread buffer to the shared handoff queue, in front
+/// of any roots another thread has already published there.
+fn flush_buffer_to_shared(drained: PurpleBuffer) {
+    if drained.roots.is_empty() {
+        return;
+    }
+    let mut shared = lock_shared_purple_buffer();
+    let current = std::mem::take(&mut *shared);
+    *shared = merge_purple_buffers(drained, current);
+}
+
+/// Pulls roots another thread exited with or a previous step deferred into this
+/// thread's private buffer, ahead of roots buffered here since.
+fn adopt_shared_purple_roots() {
+    let shared = {
+        let mut shared = lock_shared_purple_buffer();
+        if shared.roots.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *shared)
+    };
+    let own = with_thread_purple(std::mem::take).unwrap_or_default();
+    let merged = merge_purple_buffers(shared, own);
+    let _ = with_thread_purple(move |buffer| {
+        *buffer = merged;
+    });
 }
 
 /// Buffers `node` as a purple root, once per live address.
@@ -5977,36 +6243,46 @@ fn buffer_purple_root(node: &HeapRc<CycleCell>) {
         }
     };
     note_graph_mutation_at(Some(address));
-    let mut buffer = lock_purple_buffer();
-    buffer.push(address, HeapRc::downgrade(node));
+    let pushed = with_thread_purple(|buffer| {
+        buffer.push(address, HeapRc::downgrade(node));
+    });
+    if pushed.is_none() {
+        // The thread-local is gone during teardown; preserve the root in the
+        // shared handoff queue instead of dropping it silently.
+        lock_shared_purple_buffer().push(address, HeapRc::downgrade(node));
+    }
 }
 
 /// How many purple roots are still waiting for a bounded sweep step.
 pub fn purple_roots_buffered() -> usize {
-    lock_purple_buffer().roots.len()
+    let own = with_thread_purple(|buffer| buffer.roots.len()).unwrap_or(0);
+    let shared = lock_shared_purple_buffer().roots.len();
+    own + shared
 }
 
-/// Takes up to `limit` buffered purple roots.
+/// Takes up to `limit` buffered purple roots from this thread's buffer.
 ///
 /// Returns the roots whose node is still alive and the count whose storage was
 /// already freed. A dead root is normal — its node left the cycle before the
 /// step ran — so it is skipped rather than treated as a failure.
 fn take_purple_roots(limit: usize) -> (Vec<HeapRc<CycleCell>>, usize) {
-    let mut buffer = lock_purple_buffer();
-    let take = buffer.roots.len().min(limit);
-    let mut batch = Vec::with_capacity(take);
-    let mut skipped_dead = 0;
-    for _ in 0..take {
-        let Some((address, weak)) = buffer.roots.pop_front() else {
-            break;
-        };
-        buffer.forget_address(address, &weak);
-        match weak.upgrade() {
-            Some(node) => batch.push(node),
-            None => skipped_dead += 1,
+    with_thread_purple(|buffer| {
+        let take = buffer.roots.len().min(limit);
+        let mut batch = Vec::with_capacity(take);
+        let mut skipped_dead = 0;
+        for _ in 0..take {
+            let Some((address, weak)) = buffer.roots.pop_front() else {
+                break;
+            };
+            buffer.forget_address(address, &weak);
+            match weak.upgrade() {
+                Some(node) => batch.push(node),
+                None => skipped_dead += 1,
+            }
         }
-    }
-    (batch, skipped_dead)
+        (batch, skipped_dead)
+    })
+    .unwrap_or_else(|| (Vec::new(), 0))
 }
 
 /// The phases of one component sweep, in the order they must run.
@@ -6452,6 +6728,7 @@ fn sweep_pending() -> bool {
 /// resumed by the next step, so no single call walks more than one budget's
 /// worth of a large component.
 fn purple_sweep_step_locked() -> PurpleSweepReport {
+    adopt_shared_purple_roots();
     let mut report = PurpleSweepReport::default();
     let mut budget = PURPLE_SWEEP_NODE_BUDGET;
     let mut slot = lock_pending_sweep();
@@ -6507,7 +6784,24 @@ fn purple_sweep_step_locked() -> PurpleSweepReport {
         }
     }
     drop(slot);
-    report.skipped_dead += lock_purple_buffer().compact_dead();
+    let remaining = with_thread_purple(|buffer| {
+        let removed = buffer.compact_dead();
+        let drained = if buffer.roots.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(buffer))
+        };
+        (removed, drained)
+    });
+    if let Some((removed, drained)) = remaining {
+        report.skipped_dead += removed;
+        if let Some(drained) = drained {
+            // A bounded step that did not finish hands its remaining roots to
+            // the shared queue so a later tick on this or another thread can
+            // resume them without keeping normal writes on a global lock.
+            flush_buffer_to_shared(drained);
+        }
+    }
     report.deferred = purple_roots_buffered();
     report
 }
@@ -6625,11 +6919,15 @@ fn collect_cycles_locked() {
 /// Takes every buffered purple root whose node is still alive and empties the
 /// buffer. Dead roots need no sweep; their storage is already gone.
 fn take_all_purple_roots() -> Vec<HeapRc<CycleCell>> {
-    let mut buffer = lock_purple_buffer();
-    let drained = std::mem::take(&mut *buffer);
-    drained
+    let shared = {
+        let mut shared = lock_shared_purple_buffer();
+        std::mem::take(&mut *shared)
+    };
+    let own = with_thread_purple(std::mem::take).unwrap_or_default();
+    shared
         .roots
         .into_iter()
+        .chain(own.roots)
         .filter_map(|(_, weak)| weak.upgrade())
         .collect()
 }
@@ -6959,6 +7257,7 @@ fn leak_node_kind_name(kind: &ValueKind) -> &'static str {
         ValueKind::Duration(_) => "duration",
         ValueKind::Decimal(_) => "decimal",
         ValueKind::BigInt(_) => "bigint",
+        ValueKind::Weak(_) => "weak",
     }
 }
 
@@ -7224,7 +7523,11 @@ pub fn leak_verification_snapshot() -> LeakSnapshot {
         (indirect_counter, entries, unbalanced, ids)
     };
 
-    let registries: Vec<Arc<RegistrySlot>> = lock_cycle_registries().clone();
+    let registries: Vec<Arc<RegistrySlot>> = {
+        let mut managed = lock_cycle_registries();
+        managed.extend(drain_published_registries());
+        managed.clone()
+    };
     let detached_registry_slot_ids: BTreeSet<u64> = registries
         .iter()
         .filter_map(|slot| {
@@ -7430,6 +7733,7 @@ impl fmt::Display for ValueKind {
             ValueKind::Duration(duration) => write!(f, "{}", display_duration(**duration)),
             ValueKind::Decimal(decimal) => write!(f, "{}", decimal),
             ValueKind::BigInt(bigint) => write!(f, "{}", bigint),
+            ValueKind::Weak(weak) => write!(f, "{}", weak.is_alive()),
         }
     }
 }
@@ -7527,6 +7831,7 @@ impl ValueKind {
             ValueKind::Duration(_) => "duration",
             ValueKind::Decimal(_) => "decimal",
             ValueKind::BigInt(_) => "bigint",
+            ValueKind::Weak(_) => "weak",
         }
     }
 
@@ -7545,6 +7850,7 @@ impl ValueKind {
             ValueKind::Duration(_) => true,
             ValueKind::Decimal(decimal) => !decimal.is_zero(),
             ValueKind::BigInt(bigint) => !bigint.is_zero(),
+            ValueKind::Weak(_) => true,
         }
     }
 }
@@ -7829,6 +8135,36 @@ mod cycle_registry_tests {
             after_write,
             "a write must register its node before the write returns"
         );
+    }
+
+    #[test]
+    fn edge_promoting_thread_registry_does_not_block_on_collector_registry_lock() {
+        let _serial = test_lock();
+        let _collection = lock_cycle_collection();
+        let registries = lock_cycle_registries();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            allow_cycle_test_buffering();
+            let mut record = Value::record(Fields::new());
+            for turn in 0..16 {
+                assert!(record.set_field("turn", Value::Number(turn as f64)));
+            }
+            let _ = sender.send(());
+            record
+        });
+        let signalled = receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_ok();
+        drop(registries);
+        drop(_collection);
+        let record = worker.join().expect("the write thread should finish");
+        assert!(
+            signalled,
+            "normal cycle-capable writes must not wait for a cross-thread registry mutex"
+        );
+        drop(record);
+        let _collection = lock_cycle_collection();
+        collect_cycles_locked();
     }
 
     #[test]
@@ -8775,15 +9111,15 @@ mod cycle_registry_tests {
         // Fill the buffer with live roots until the cap overflows and arms the
         // backstop, as a burst of writes would.
         let mut nodes = Vec::with_capacity(PURPLE_BUFFER_CAPACITY);
-        {
-            let mut buffer = lock_purple_buffer();
+        with_thread_purple(|buffer| {
             for _ in 0..PURPLE_BUFFER_CAPACITY {
                 let node = Value::record(Fields::new());
                 let address = node.heap_address().expect("heap value");
                 buffer.push(address, HeapRc::downgrade(&heap_arc(&node)));
                 nodes.push(node);
             }
-        }
+        })
+        .expect("the test thread has a purple buffer");
         assert!(
             cycle_backstop_pending(),
             "overflowing the cap must arm the registry backstop"
@@ -8808,15 +9144,15 @@ mod cycle_registry_tests {
     /// The caller must start from an empty buffer.
     fn overflow_purple_buffer() -> Vec<Value> {
         let mut nodes = Vec::with_capacity(PURPLE_BUFFER_CAPACITY);
-        {
-            let mut buffer = lock_purple_buffer();
+        with_thread_purple(|buffer| {
             for _ in 0..PURPLE_BUFFER_CAPACITY {
                 let node = Value::record(Fields::new());
                 let address = node.heap_address().expect("heap value");
                 buffer.push(address, HeapRc::downgrade(&heap_arc(&node)));
                 nodes.push(node);
             }
-        }
+        })
+        .expect("the test thread has a purple buffer");
         nodes
     }
 
