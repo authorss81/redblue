@@ -2077,13 +2077,19 @@ set strong to upgrade(w)  // the record, or nothing once it has been freed
 ```
 
 `weak(value)` builds a non-owning reference to a heap-backed value (a list,
-record, object, function, text, date, duration, decimal or bigint). It never
-keeps the target alive, so a parent/child cycle broken by a weak child pointer
-reclaims as soon as the strong owner is released. `upgrade(w)` returns the
-target value while it is alive and `nothing` once the last strong owner has
-been released; `is_alive(w)` answers `yes` or `no`. Calling `weak` on an inline
-scalar (`nothing`, a number or `yes`/`no`), or passing a non-weak value to
-`upgrade` or `is_alive`, is a clean runtime error naming the builtin.
+record, object, function, text, date, duration, decimal or bigint). It refuses
+inline scalars (`nothing`, a number or `yes`/`no`), builtins and other weak
+handles with a clean runtime error naming the builtin. It never keeps the
+target alive, so a parent/child cycle broken by a weak child pointer reclaims
+as soon as the strong owner is released.
+
+`upgrade(w)` returns the target value while it is alive and `nothing` once the
+last strong owner has been released. A transient in-place write is retried for
+a bounded window, so a short mutation does not make a live target answer
+`nothing`; a long-held write or detached transform still does. `is_alive(w)`
+answers `yes` or `no`. A weak reference is truthy while its target is alive and
+falsy once the target has been released. Passing a non-weak value to `upgrade`
+or `is_alive` is a clean runtime error naming the builtin.
 
 ### network
 

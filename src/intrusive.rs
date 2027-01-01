@@ -24,6 +24,7 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
+use std::time::{Duration, Instant};
 
 /// The type identity recorded for a record's field storage.
 pub const TYPE_RECORD: u16 = 1;
@@ -60,6 +61,22 @@ const MAX_STRONG: i64 = (1 << 29) - 1;
 /// CPU. Waiting for promotion or an in-place writer is normally nanoseconds,
 /// but a preempted holder must not turn a waiter into an unbounded busy loop.
 const SPIN_YIELD_THRESHOLD: u32 = 64;
+
+/// How long a weak upgrade retries a transient exclusive-write bit before
+/// reporting `None`. An in-place mutation normally releases the bit within
+/// nanoseconds, so a preempted writer still gets a short window to finish
+/// without turning a held guard into an unbounded wait.
+const WEAK_UPGRADE_RETRY_WINDOW: Duration = Duration::from_millis(50);
+
+/// Outcome of one weak-upgrade attempt.
+enum UpgradeAttempt {
+    /// The strong count was incremented and the caller owns a new handle.
+    Acquired,
+    /// An exclusive writer currently holds the header; retrying may succeed.
+    Busy,
+    /// The target is detached, claimed/destroying, or already has no owner.
+    Unavailable,
+}
 
 thread_local! {
     /// Zero means this thread has not yet claimed its token; claiming happens on
@@ -879,29 +896,42 @@ impl RcHeader {
             .is_ok()
     }
 
-    /// Attempts to upgrade a weak handle without ever spinning on an
-    /// exclusive writer or detached transform. Returns false when the payload
-    /// is being mutated/detached/claimed or already has zero strong owners.
-    fn try_upgrade_strong(&self) -> bool {
+    /// Attempts one weak upgrade without waiting.
+    ///
+    /// A writer bit is reported as [`UpgradeAttempt::Busy`] so the caller can
+    /// retry a transient in-place mutation; a detached transform, a destruction
+    /// claim, or a zero strong count is [`UpgradeAttempt::Unavailable`].
+    fn try_upgrade_strong_once(&self) -> UpgradeAttempt {
         let token = current_thread_token();
         let w = self.owner.load(AtomicOrdering::Acquire);
-        if w & (OWNER_WRITER_BIT | OWNER_DETACHED_BIT | OWNER_CLAIMED_BIT) != 0 {
-            return false;
+        if w & (OWNER_CLAIMED_BIT | OWNER_DETACHED_BIT) != 0 {
+            return UpgradeAttempt::Unavailable;
+        }
+        if w & OWNER_WRITER_BIT != 0 {
+            return UpgradeAttempt::Busy;
         }
         if !self.enter_gate() {
-            return false;
+            let after = self.owner.load(AtomicOrdering::Acquire);
+            if after & (OWNER_CLAIMED_BIT | OWNER_DETACHED_BIT) != 0 {
+                return UpgradeAttempt::Unavailable;
+            }
+            return UpgradeAttempt::Busy;
         }
         let state = self.owner.load(AtomicOrdering::Acquire);
-        if state & (OWNER_WRITER_BIT | OWNER_DETACHED_BIT | OWNER_CLAIMED_BIT) != 0 {
+        if state & (OWNER_CLAIMED_BIT | OWNER_DETACHED_BIT) != 0 {
             self.leave_gate();
-            return false;
+            return UpgradeAttempt::Unavailable;
+        }
+        if state & OWNER_WRITER_BIT != 0 {
+            self.leave_gate();
+            return UpgradeAttempt::Busy;
         }
         let base = state & !OWNER_GATE_BIT;
         if Self::owner_is_biased(base, token) {
             let total = self.total_strong_ordered();
             if total <= 0 {
                 self.leave_gate();
-                return false;
+                return UpgradeAttempt::Unavailable;
             }
             Self::check_strong_bound(total + 1);
             let previous = i64::from(self.local_count.load(AtomicOrdering::Relaxed));
@@ -910,13 +940,13 @@ impl RcHeader {
             self.local_count.store(next as i32, AtomicOrdering::Release);
             record_local_op();
             self.leave_gate();
-            return true;
+            return UpgradeAttempt::Acquired;
         }
         self.promote();
         let total = self.total_strong_ordered();
         if total <= 0 {
             self.leave_gate();
-            return false;
+            return UpgradeAttempt::Unavailable;
         }
         Self::check_strong_bound(total + 1);
         if base & OWNER_TOKEN_MASK == token {
@@ -926,7 +956,27 @@ impl RcHeader {
         }
         record_shared_op();
         self.leave_gate();
-        true
+        UpgradeAttempt::Acquired
+    }
+
+    /// Attempts to upgrade a weak handle, retrying a transient exclusive-write
+    /// bit for a bounded window. Detached transforms, destruction claims and a
+    /// zero strong count fail immediately.
+    fn try_upgrade_strong(&self) -> bool {
+        let deadline = Instant::now() + WEAK_UPGRADE_RETRY_WINDOW;
+        let mut spins = 0u32;
+        loop {
+            match self.try_upgrade_strong_once() {
+                UpgradeAttempt::Acquired => return true,
+                UpgradeAttempt::Unavailable => return false,
+                UpgradeAttempt::Busy => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    spin_wait(&mut spins);
+                }
+            }
+        }
     }
 
     /// The engine's per-allocation flag byte.
@@ -1291,9 +1341,10 @@ unsafe impl<T: Send + Sync> Sync for SharedWeak<T> {}
 impl<T> SharedWeak<T> {
     /// The live owning handle, or `None` once the last owner has dropped.
     ///
-    /// While an exclusive in-place writer or detached list transform holds the
-    /// header, upgrade returns `None` immediately instead of spinning; the
-    /// caller observes a detached/unavailable allocation and can retry later.
+    /// A transient exclusive in-place writer is retried for a bounded window,
+    /// so a short mutation does not make a live allocation look unavailable. A
+    /// detached list transform, destruction claim or zero strong count still
+    /// answers `None` immediately.
     pub fn upgrade(&self) -> Option<Shared<T>> {
         let header = self.header.as_ptr();
         // SAFETY: the weak handle keeps the header alive.
@@ -1610,8 +1661,10 @@ unsafe impl<T: Send + Sync> Sync for HeapWeak<T> {}
 impl<T> HeapWeak<T> {
     /// The live owning handle, or `None` once the last owner has dropped.
     ///
-    /// Returns `None` without spinning if a same-thread or cross-thread
-    /// exclusive writer currently holds the header.
+    /// A transient exclusive writer (same-thread or cross-thread) is retried
+    /// for a bounded window, so a short in-place mutation does not collapse
+    /// into a dead-target `None`. A detached list transform, destruction claim
+    /// or zero strong count returns `None` immediately.
     pub fn upgrade(&self) -> Option<HeapRc<T>> {
         let header = self.header.as_ptr();
         // SAFETY: the weak handle keeps the header alive.
@@ -1829,7 +1882,7 @@ mod tests {
             .expect("a unique handle grants the exclusive guard");
         assert!(
             weak.upgrade().is_none(),
-            "weak upgrade must fail immediately instead of spinning on WRITER_BIT"
+            "weak upgrade must give up after its bounded retry while WRITER_BIT stays held"
         );
         assert!(handle.strong_count() == 1);
         // Cloning and dropping another handle on the lock-holding thread must
@@ -1856,7 +1909,7 @@ mod tests {
             .expect("a unique shared handle grants the exclusive guard");
         assert!(
             weak.upgrade().is_none(),
-            "SharedWeak::upgrade must return None while the writer bit is held"
+            "SharedWeak::upgrade must give up after its bounded retry while the writer bit stays held"
         );
         let same_thread_clone = handle.clone();
         assert_eq!(handle.strong_count(), 2);
@@ -1882,7 +1935,7 @@ mod tests {
             let worker = scope.spawn(move || weak.upgrade().is_some());
             assert!(
                 !worker.join().expect("worker joins"),
-                "a cross-thread weak upgrade must fail immediately while WRITER_BIT is held"
+                "a cross-thread weak upgrade must give up after its bounded retry while WRITER_BIT stays held"
             );
         });
         drop(guard);
@@ -1890,6 +1943,74 @@ mod tests {
             .upgrade()
             .expect("after the guard drops the allocation is upgradable again");
         assert_eq!(*upgraded, vec![7, 8, 9]);
+    }
+
+    #[test]
+    fn edge_weak_upgrade_retries_transient_exclusive_writer_until_release() {
+        let handle = HeapRc::new(vec![10_u8, 11, 12]);
+        let weak = HeapRc::downgrade(&handle);
+        let guard = handle
+            .try_lock_exclusive_guard()
+            .expect("a unique handle grants the exclusive guard");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let weak = &weak;
+            let worker = scope.spawn(move || {
+                started_tx.send(()).expect("worker signals start");
+                let result = weak.upgrade().map(|upgraded| upgraded.len());
+                result_tx
+                    .send(result)
+                    .expect("worker sends its upgrade result");
+            });
+            started_rx.recv().expect("worker started");
+            // The worker enters the bounded retry while the writer is still
+            // held; an immediate-None upgrade would already have answered.
+            std::thread::sleep(Duration::from_millis(5));
+            assert!(
+                result_rx.try_recv().is_err(),
+                "a live target under a transient writer must be retried, not answered as None"
+            );
+            drop(guard);
+            worker.join().expect("worker joins");
+            assert_eq!(
+                result_rx.recv().expect("upgrade result"),
+                Some(3),
+                "the retry must succeed once the exclusive writer releases"
+            );
+        });
+
+        let handle = Shared::new_typed(vec![13_u8, 14, 15], TYPE_LIST);
+        let weak = Shared::downgrade(&handle);
+        let guard = handle
+            .header()
+            .lock_exclusive_guard::<Vec<u8>>()
+            .expect("a unique shared handle grants the exclusive guard");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let weak = &weak;
+            let worker = scope.spawn(move || {
+                started_tx.send(()).expect("worker signals start");
+                let result = weak.upgrade().map(|upgraded| upgraded.len());
+                result_tx
+                    .send(result)
+                    .expect("worker sends its upgrade result");
+            });
+            started_rx.recv().expect("worker started");
+            std::thread::sleep(Duration::from_millis(5));
+            assert!(
+                result_rx.try_recv().is_err(),
+                "SharedWeak::upgrade must retry a transient writer instead of returning None"
+            );
+            drop(guard);
+            worker.join().expect("worker joins");
+            assert_eq!(
+                result_rx.recv().expect("upgrade result"),
+                Some(3),
+                "SharedWeak retry must succeed once the writer releases"
+            );
+        });
     }
 
     #[test]

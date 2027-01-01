@@ -158,6 +158,11 @@ fn failure_weak_builtins_reject_wrong_arity_and_type() {
             ("weak(1)", "weak"),
             ("weak(nothing)", "weak"),
             ("weak(yes)", "weak"),
+            (
+                "set target to {a: 1}\nset w to weak(target)\nsay weak(w)",
+                "weak",
+            ),
+            ("say weak(to_text)", "weak"),
             ("upgrade()", "upgrade"),
             ("upgrade(1, 2)", "upgrade"),
             ("is_alive()", "is_alive"),
@@ -593,4 +598,434 @@ fn edge_parallel_threads_create_and_collect_cycles_without_global_registry() {
         report.summary()
     );
     assert!(report.is_clean(), "{}", report.summary());
+}
+
+#[test]
+fn edge_weak_stored_in_record_and_list_does_not_retain_target() {
+    let _guard = serial();
+    collect_cycles();
+    let source = r#"
+to snapshot()
+    set target to {name: "held", values: [1, 2, 3]}
+    set handle to weak(target)
+    set holder to {one: handle, many: [handle, handle]}
+    set alias to holder.one
+    set target to nothing
+    say is_alive(alias)
+    say is_alive(holder.many[0])
+    say type_of(upgrade(alias))
+    say alias is holder.many[1]
+    give back holder
+end
+set kept to snapshot()
+set kept_weak to kept.one
+say is_alive(kept_weak)
+say type_of(upgrade(kept_weak))
+say length of kept.many
+"#;
+
+    for engine in ["walker", "bytecode"] {
+        let output = run_source(source, engine)
+            .unwrap_or_else(|error| panic!("{engine} nested weak container failed: {error}"));
+        assert_eq!(
+            output, "no\nno\nnothing\nyes\nno\nnothing\n2",
+            "{engine} weak container output is wrong"
+        );
+    }
+
+    let verification = LeakVerification::start().expect("leak verifier window should open");
+    let target = Value::list(vec![Value::Number(1.0)]);
+    let weak = target.downgrade().expect("list is heap-backed");
+    let holder = Value::list(vec![Value::Weak(weak.clone()), Value::Weak(weak.clone())]);
+    drop(target);
+    assert!(
+        !weak.is_alive(),
+        "a list of weak handles must not keep its target alive"
+    );
+    assert!(weak.upgrade().is_none());
+    drop(holder);
+    drop(weak);
+    collect_cycles();
+    let report = verification
+        .finish()
+        .unwrap_or_else(|report| panic!("container weak cleanup leaked: {}", report.summary()));
+    assert_eq!(report.net_live_nodes, 0, "{}", report.summary());
+    assert_eq!(report.net_indirect_entries, 0, "{}", report.summary());
+    assert_eq!(
+        report.net_detached_registry_slots,
+        0,
+        "{}",
+        report.summary()
+    );
+    assert!(report.is_clean(), "{}", report.summary());
+}
+
+#[test]
+fn edge_using_closes_on_skip_and_nested_error_paths() {
+    let _guard = serial();
+    collect_cycles();
+    let source = r#"
+for each n in [1, 2, 3]
+    using {close: to () say "skip-close" end} as r then
+        say n
+        if n is 2 then
+            skip
+        end
+        say "after"
+    end
+end
+
+to nested()
+    using {close: to () say "outer-close" end} as a then
+        try
+            using {close: to () say "inner-close" end} as b then
+                say 1 / 0
+            end
+        catch error
+            say "caught"
+        end
+        say "still-open"
+    end
+end
+nested()
+"#;
+    let expected = "1\nafter\nskip-close\n2\nskip-close\n3\nafter\nskip-close\ninner-close\ncaught\nstill-open\nouter-close";
+    for engine in ["walker", "bytecode"] {
+        let output = run_source(source, engine)
+            .unwrap_or_else(|error| panic!("{engine} using skip/error path failed: {error}"));
+        assert_eq!(output, expected, "{engine} cleanup output is wrong");
+    }
+    collect_cycles();
+}
+
+#[test]
+fn failure_weak_upgraded_values_are_not_accepted_as_weak_handles() {
+    let _guard = serial();
+    for engine in ["walker", "bytecode"] {
+        for (source, needle) in [
+            (
+                "set target to {a: 1}\nset w to weak(target)\nset strong to upgrade(w)\nsay is_alive(strong)",
+                "is_alive",
+            ),
+            (
+                "set target to [1, 2]\nset w to weak(target)\nsay upgrade(upgrade(w))",
+                "upgrade",
+            ),
+            (
+                "set target to \"text\"\nset w to weak(target)\nsay is_alive(upgrade(w))",
+                "is_alive",
+            ),
+        ] {
+            let error = run_source(source, engine)
+                .expect_err("an upgraded strong value must be refused by weak builtins");
+            assert!(
+                error.to_string().contains(needle),
+                "{engine} error for `{source}` should name `{needle}`: {error}"
+            );
+        }
+    }
+    collect_cycles();
+}
+
+#[test]
+fn edge_weak_empty_text_and_singleton_containers() {
+    let _guard = serial();
+    collect_cycles();
+    let source = r#"
+set empty_text to ""
+set text_weak to weak(empty_text)
+say is_alive(text_weak)
+say length of upgrade(text_weak)
+set single to [42]
+set single_weak to weak(single)
+say is_alive(single_weak)
+say upgrade(single_weak)[0]
+set single to nothing
+say is_alive(single_weak)
+say type_of(upgrade(single_weak))
+"#;
+    for engine in ["walker", "bytecode"] {
+        let output = run_source(source, engine)
+            .unwrap_or_else(|error| panic!("{engine} weak empty/singleton failed: {error}"));
+        assert_eq!(
+            output, "yes\n0\nyes\n42\nno\nnothing",
+            "{engine} empty/singleton weak output is wrong"
+        );
+    }
+    collect_cycles();
+}
+
+#[test]
+fn edge_weak_leaf_and_function_targets_stay_alive_until_last_owner_drops() {
+    let _guard = serial();
+    let source = r#"
+set d to time.date(2024, 1, 1)
+set dw to weak(d)
+say is_alive(dw)
+say upgrade(dw) is time.date(2024, 1, 1)
+set d to nothing
+say is_alive(dw)
+say type_of(upgrade(dw))
+
+set dur to time.duration(90)
+set durw to weak(dur)
+say is_alive(durw)
+say upgrade(durw) is time.duration(90)
+set dur to nothing
+say is_alive(durw)
+say type_of(upgrade(durw))
+
+set dec to decimal.from_text("1.25")
+set decw to weak(dec)
+say is_alive(decw)
+say upgrade(decw) is decimal.from_text("1.25")
+set dec to nothing
+say is_alive(decw)
+say type_of(upgrade(decw))
+
+set big to bigint.from_text("9007199254740993")
+set bigw to weak(big)
+say is_alive(bigw)
+say upgrade(bigw) is bigint.from_text("9007199254740993")
+set big to nothing
+say is_alive(bigw)
+say type_of(upgrade(bigw))
+
+set fn to to (x) give back x * 2 end
+set fnw to weak(fn)
+say is_alive(fnw)
+set up to upgrade(fnw)
+say up(21)
+set fn to nothing
+set up to nothing
+say is_alive(fnw)
+say type_of(upgrade(fnw))
+"#;
+    let expected = "yes\nyes\nno\nnothing\nyes\nyes\nno\nnothing\n\
+                    yes\nyes\nno\nnothing\nyes\nyes\nno\nnothing\nyes\n42\nno\nnothing";
+    for engine in ["walker", "bytecode"] {
+        let output = run_source(source, engine)
+            .unwrap_or_else(|error| panic!("{engine} leaf weak target failed: {error}"));
+        assert_eq!(
+            output, expected,
+            "{engine} leaf/function weak output is wrong"
+        );
+    }
+    collect_cycles();
+}
+
+#[test]
+fn edge_weak_display_truthiness_and_json_failure_on_both_engines() {
+    let _guard = serial();
+    let source = r#"
+set live to {name: "x"}
+set w to weak(live)
+say w
+say to_text(w)
+if w then say "live-truthy" else say "live-falsy" end
+try
+    json.stringify(w)
+catch error
+    say "json-live-refused"
+end
+set live to nothing
+say is_alive(w)
+say w
+if w then say "dead-truthy" else say "dead-falsy" end
+try
+    json.stringify(w)
+catch error
+    say "json-dead-refused"
+end
+"#;
+    let expected = "weak(yes)\nweak(yes)\nlive-truthy\njson-live-refused\n\
+                    no\nweak(no)\ndead-falsy\njson-dead-refused";
+    for engine in ["walker", "bytecode"] {
+        let output = run_source(source, engine)
+            .unwrap_or_else(|error| panic!("{engine} weak display/truthiness failed: {error}"));
+        assert_eq!(
+            output, expected,
+            "{engine} weak display/truthiness/json output is wrong"
+        );
+    }
+    collect_cycles();
+}
+
+#[test]
+fn edge_weak_target_stays_alive_attached_across_language_mutations() {
+    let _guard = serial();
+    let source = r#"
+set r to {x: 1}
+set rw to weak(r)
+set r.x to 2
+say is_alive(rw)
+say upgrade(rw).x
+
+set alias to r
+set rw2 to weak(r)
+set r.x to 3
+say is_alive(rw2)
+say upgrade(rw2).x
+say alias.x
+say r.x
+
+set xs to [1]
+set xw to weak(xs)
+append("xs", 2)
+say is_alive(xw)
+say upgrade(xw)[1]
+
+set ys to [3]
+set yw to weak(ys)
+set ys to push(ys, 4)
+say is_alive(yw)
+say upgrade(yw)[1]
+
+object Box
+    has value default 1
+end
+set bw to weak(Box)
+set Box.value to 9
+say is_alive(bw)
+say upgrade(bw).value
+"#;
+    let expected = "yes\n2\nyes\n2\n2\n3\nyes\n2\nyes\n4\nyes\n9";
+    for engine in ["walker", "bytecode"] {
+        let output = run_source(source, engine)
+            .unwrap_or_else(|error| panic!("{engine} weak-under-mutation program failed: {error}"));
+        assert_eq!(
+            output, expected,
+            "{engine} weak target must stay attached across language-visible mutations"
+        );
+    }
+    collect_cycles();
+}
+
+#[test]
+fn edge_weak_upgrade_retries_transient_writer_under_parallel_mutation() {
+    let _guard = serial();
+    collect_cycles();
+    let source = r#"
+set weak_channel to new channel
+set ready_channel to new channel
+set done_channel to new channel
+
+to owner()
+    set round to 0
+    repeat
+        set round to round + 1
+        set payload to {value: 0}
+        send weak(payload) to weak_channel
+        receive from ready_channel
+        set i to 0
+        repeat
+            set i to i + 1
+            set payload.value to i
+        until i is 400
+        receive from done_channel
+    until round is 10
+    give back "owner"
+end
+
+to reader()
+    set violations to 0
+    set round to 0
+    repeat
+        set round to round + 1
+        set w to receive from weak_channel
+        send "ready" to ready_channel
+        set attempts to 0
+        repeat
+            set attempts to attempts + 1
+            set up to upgrade(w)
+            if up is nothing then
+                if is_alive(w) then
+                    set violations to violations + 1
+                end
+            end
+            set up to nothing
+        until attempts is 2000
+        send "done" to done_channel
+    until round is 10
+    give back violations
+end
+
+set outcomes to parallel.run([owner, reader])
+say outcomes[0]
+say to_text(outcomes[1])
+"#;
+    for engine in ["walker", "bytecode"] {
+        let output = run_source(source, engine).unwrap_or_else(|error| {
+            panic!("{engine} parallel weak-upgrade race program failed: {error}")
+        });
+        assert_eq!(
+            output, "owner\n0",
+            "{engine} upgrade must not report nothing for a live target under a transient writer"
+        );
+    }
+    collect_cycles();
+}
+
+#[test]
+fn edge_weak_downgrade_predicate_debug_and_grouping_order() {
+    let _guard = serial();
+    collect_cycles();
+
+    let record = Value::record(Fields::new());
+    let weak = record.downgrade().expect("a record is a legal weak target");
+    assert_eq!(
+        format!("{weak:?}"),
+        "weak(yes)",
+        "Debug for a live WeakValue must match its Display spelling"
+    );
+    let wrapped = Value::Weak(weak.clone());
+    assert_eq!(format!("{wrapped}"), "weak(yes)");
+    assert!(
+        Value::Builtin("weak".to_string()).downgrade().is_none(),
+        "a builtin is not a legal weak target"
+    );
+    assert!(
+        wrapped.downgrade().is_none(),
+        "a weak handle is not a legal weak target"
+    );
+    for scalar in [Value::Nothing(), Value::Number(1.0), Value::YesNo(true)] {
+        assert!(
+            scalar.downgrade().is_none(),
+            "an inline scalar has no allocation header to point at"
+        );
+    }
+    drop(record);
+    assert_eq!(
+        format!("{weak:?}"),
+        "weak(no)",
+        "Debug for a dead WeakValue must match its Display spelling"
+    );
+    assert_eq!(format!("{wrapped}"), "weak(no)");
+
+    let source = r#"
+set a to {name: "a"}
+set b to {name: "b"}
+set wa to weak(a)
+set wb to weak(b)
+set groups to groupby([wb, wa, wb])
+say length of groups
+say groups[0].key is wb
+say groups[0].items[1] is wb
+say groups[1].key is wa
+say length of groups[1].items
+set counts to collections.counter([wb, wa, wb])
+say counts.counts[0][0] is wb
+say counts.counts[0][1]
+say counts.counts[1][0] is wa
+"#;
+    let expected = "2\nyes\nyes\nyes\n1\nyes\n2\nyes";
+    for engine in ["walker", "bytecode"] {
+        let output = run_source(source, engine)
+            .unwrap_or_else(|error| panic!("{engine} weak grouping program failed: {error}"));
+        assert_eq!(
+            output, expected,
+            "{engine} weak grouping must keep first-appearance input order"
+        );
+    }
+    collect_cycles();
 }

@@ -5960,16 +5960,54 @@ impl BytecodeVm {
         // Records and objects both carry writable fields, and both go through
         // `Value::set_field` so the two engines share the copy-on-write rule. A
         // kind without fields is left alone rather than reported.
-        if let Some(mut target) = self.get_var(object) {
+        //
+        // Mutate the binding's own handle when the store target already holds
+        // the name. Taking a copy out first would raise the strong count, make
+        // `set_field` copy and rebind, and detach a live weak reference from
+        // the node it names. A target scope that does not hold the name yet
+        // (import rollback, module/loop shadowing) keeps the copy-and-bind path
+        // so its resolution and rollback rules stay unchanged.
+        let store_target = self.store_target(frame, object);
+        // The receiver the `LOAD` before it pushed is consumed too:
+        // `docs/BYTECODE.md:182` specifies `SET_PROPERTY` as popping "a value and
+        // an object". Drop it before mutating so the binding's own handle is the
+        // only strong one and `set_field` can keep the node a weak reference
+        // names; leaving it behind also leaked one operand-stack slot per field
+        // write for the life of the program.
+        self.pop()?;
+        let direct_target = match store_target {
+            StoreTarget::Global => {
+                self.import_marks.is_empty() && self.globals.contains_key(object)
+            }
+            StoreTarget::Local(index) => self
+                .locals
+                .get(index)
+                .is_some_and(|scope| scope.contains_key(object)),
+            StoreTarget::None => false,
+        };
+        if direct_target {
+            match store_target {
+                StoreTarget::Global => {
+                    if let Some(target) = self.globals.get_mut(object) {
+                        target.set_field(field, value);
+                    }
+                }
+                StoreTarget::Local(index) => {
+                    if let Some(target) = self
+                        .locals
+                        .get_mut(index)
+                        .and_then(|scope| scope.get_mut(object))
+                    {
+                        target.set_field(field, value);
+                    }
+                }
+                StoreTarget::None => {}
+            }
+        } else if let Some(mut target) = self.get_var(object) {
             if target.set_field(field, value) {
                 self.bind(frame, object, target);
             }
         }
-        // The receiver the `LOAD` before it pushed is consumed too:
-        // `docs/BYTECODE.md:182` specifies `SET_PROPERTY` as popping "a value and
-        // an object". Leaving the receiver behind leaked one operand-stack slot
-        // per field write, for the life of the program.
-        self.pop()?;
         self.advance(frame);
         Ok(())
     }

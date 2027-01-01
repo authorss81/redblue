@@ -11,8 +11,8 @@ phase-105; rank 1 gained `filter` and `reduce` and rank 4 gained `sort` and
 `reverse` in phase-077. The entries are kept so the ranking and its history stay
 readable.
 
-- **Builtins in the registry**: 196 — `stdlib::BUILTIN_NAMES` at `src/stdlib.rs:2888`,
-  which closes with `"input"` at `src/stdlib.rs:3084`. The twelve module-only
+- **Builtins in the registry**: 199 — `stdlib::BUILTIN_NAMES` at `src/stdlib.rs:2905`,
+  which closes with `"input"` at `src/stdlib.rs:3104`. The twelve module-only
   `text.wrap`, `text.diff`, `text.dedent`, `text.template`, `text.pad`,
   `text.align`, `text.slice`, `text.index_of`, `text.last_index_of`,
   `text.count`, `text.graphemes` and `text.grapheme_count` utilities are
@@ -181,7 +181,7 @@ Answers `[2, 3]` since phase-077.
 - **Blocked programs**: 4 — 1, 6, 7, 21 (at survey time; 0 since phase-095)
 - **Implementable**: binding-required
 - **Rust crate**: `regex`
-- **Evidence**: `src/stdlib.rs:2470` — `regex_builtin` binds the crate the ranking
+- **Evidence**: `src/stdlib.rs:2475` — `regex_builtin` binds the crate the ranking
   named. The crate is **already a dependency**, `Cargo.toml:31` (`regex = "1.10"`,
   and again at `Cargo.toml:38` as a dev-dependency), and it had been reachable
   **only** from the test harness: `src/testing/assertions.rs:130` builds a

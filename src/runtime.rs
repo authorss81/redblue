@@ -3638,6 +3638,13 @@ fn group_value_hash(value: &Value) -> std::result::Result<u64, &'static str> {
                         results.push(hash_tagged_bytes(HASH_BUILTIN, name.as_bytes()));
                     }
                     ValueKind::Weak(weak) => {
+                        // Weak equality is target identity, and the address is
+                        // stable for the target's lifetime, so two weaks to one
+                        // allocation share a bucket. The address is process
+                        // specific, but every consumer (`groupby`, `counter`,
+                        // `collection_pairs_with_hash`) gathers its buckets in
+                        // input order, so the address never selects output
+                        // order; it only decides candidate equality checks.
                         results.push(hash_tagged_u64(HASH_WEAK, weak.target_address() as u64));
                     }
                     ValueKind::Date(date) => {
@@ -6753,7 +6760,8 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
             let Some(weak) = args[0].downgrade() else {
                 return Err(Error::Runtime(
                     format!(
-                        "weak requires a heap-backed value, got {}",
+                        "weak requires a list, record, object, function, text, date, duration, \
+                         decimal or bigint, got {}",
                         args[0].type_name()
                     ),
                     span,
@@ -8077,7 +8085,11 @@ pub(crate) fn json_stringify(value: &Value) -> std::result::Result<String, Strin
         // rounded on the way out.
         ValueKind::Decimal(decimal) => Ok(decimal.to_string()),
         ValueKind::BigInt(bigint) => Ok(bigint.to_string()),
-        ValueKind::Weak(weak) => Ok(if weak.is_alive() { "true" } else { "false" }.to_string()),
+        ValueKind::Weak(_) => Err(
+            "JSON has no literal for a weak reference, and null would say 'nothing' about a \
+             value that is not nothing"
+                .to_string(),
+        ),
     })
 }
 
@@ -8111,6 +8123,31 @@ mod tests {
         }
         assert_eq!(json_stringify(&Value::Number(42.0)).unwrap(), "42");
         assert_eq!(json_stringify(&Value::Number(1.5)).unwrap(), "1.5");
+    }
+
+    /// A weak reference is neither a boolean nor JSON `null`, and serializing
+    /// it must not depend on whether its target happens to be alive. Both a
+    /// live and a dead weak handle are refused, naming the weak value.
+    #[test]
+    fn edge_json_refuses_a_weak_reference_while_live_and_after_the_target_drops() {
+        let target = Value::Text("target".to_string());
+        let weak = target.downgrade().expect("text is heap-backed");
+        assert!(weak.is_alive(), "the target starts alive");
+        let live = Value::Weak(weak.clone());
+        let error = json_stringify(&live).expect_err("a live weak must be refused, not written");
+        assert!(
+            error.contains("weak"),
+            "the live-weak refusal must name the weak value: {error}"
+        );
+
+        drop(target);
+        assert!(!weak.is_alive(), "dropping the last owner frees the target");
+        let dead = Value::Weak(weak);
+        let error = json_stringify(&dead).expect_err("a dead weak must be refused, not written");
+        assert!(
+            error.contains("weak"),
+            "the dead-weak refusal must name the weak value: {error}"
+        );
     }
 
     /// A bounded read holds at most `limit + 1` bytes, so a caller can see that

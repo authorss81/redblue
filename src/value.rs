@@ -1185,9 +1185,12 @@ pub enum ValueKind {
 /// The handle keeps the target's allocation header alive while it exists, but
 /// not the target payload. Once the last strong handle drops, [`Self::is_alive`]
 /// answers `false` and [`Self::upgrade`] returns `None`; a program sees
-/// `nothing` from `upgrade`. A weak handle is not itself a cycle edge, so a
-/// parent/child cycle broken by a weak child pointer reclaims without waiting
-/// for the trial-deletion collector.
+/// `nothing` from `upgrade`. A transient exclusive write guard is retried for a
+/// bounded window before [`Self::upgrade`] gives up, so an in-place mutation
+/// that ends promptly does not make a live target look dead. A detached list
+/// transform or a destruction claim still answers `None` immediately. A weak
+/// handle is not itself a cycle edge, so a parent/child cycle broken by a weak
+/// child pointer reclaims without waiting for the trial-deletion collector.
 pub struct WeakValue {
     handle: HeapWeak<CycleCell>,
 }
@@ -1226,11 +1229,7 @@ impl Clone for WeakValue {
 
 impl fmt::Debug for WeakValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "weak({})",
-            if self.is_alive() { "alive" } else { "dead" }
-        )
+        write!(f, "weak({})", if self.is_alive() { "yes" } else { "no" })
     }
 }
 
@@ -4070,9 +4069,31 @@ impl Value {
         Value::from_kind(ValueKind::Weak(Box::new(weak)))
     }
 
-    /// Builds a weak reference to this heap value, or `None` when this is an
-    /// inline scalar with no allocation header to point at.
+    /// Builds a weak reference to this heap value, or `None` when the value is
+    /// not a legal weak target.
+    ///
+    /// Legal targets are the heap-backed language kinds a program can own and
+    /// observe: text, list, record, object, function, date, duration, decimal
+    /// and bigint. Inline scalars have no allocation header, while builtins and
+    /// other weak handles are refused rather than wrapped as targets.
     pub fn downgrade(&self) -> Option<WeakValue> {
+        let allowed = self.with_kind(|kind| {
+            matches!(
+                kind,
+                ValueKind::Text(_)
+                    | ValueKind::List(_)
+                    | ValueKind::Record(_)
+                    | ValueKind::Object(_)
+                    | ValueKind::Function(_)
+                    | ValueKind::Date(_)
+                    | ValueKind::Duration(_)
+                    | ValueKind::Decimal(_)
+                    | ValueKind::BigInt(_)
+            )
+        });
+        if !allowed {
+            return None;
+        }
         let pointer = self.heap_ptr()?;
         // SAFETY: this handle keeps the allocation alive for the borrow.
         let handle = unsafe { ManuallyDrop::new(HeapRc::from_raw(pointer)) };
@@ -5994,6 +6015,21 @@ fn has_deferred_purple_work() -> bool {
 /// rather than trusting stale counts.
 const MUTATION_LOG_CAPACITY: usize = 4_096;
 
+/// Bounded attempts a journal reader performs while waiting for a reserved
+/// generation's slot to be published.
+///
+/// The wait must stay bounded: a writer descheduled between its `fetch_add`
+/// and its slot stores must not stall a collector sweep indefinitely, so after
+/// this many attempts the reader treats the journal as truncated and
+/// conserves its snapshot instead. A healthy concurrent writer publishes
+/// within a couple of stores and never approaches the limit.
+const MUTATION_PUBLICATION_SPIN_LIMIT: usize = 1_024;
+
+/// Every Nth publication attempt sleeps instead of only yielding, so a
+/// descheduled writer costs the collector idle wait rather than a hot spin.
+/// At this stride the full limit waits roughly 128 ms before giving up.
+const MUTATION_PUBLICATION_SLEEP_STRIDE: usize = 8;
+
 /// The current graph mutation generation.
 static GRAPH_MUTATION_EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -6080,6 +6116,7 @@ fn mutations_since(epoch: u64) -> (bool, Vec<(u64, Option<usize>)>, u64) {
         // sweep whenever any other thread writes concurrently. Wait for the
         // writer to publish, unless the ring has genuinely wrapped past this
         // generation in the meantime.
+        let mut yields = 0usize;
         let before = loop {
             let seen = MUTATION_RING_SEQ[index].load(Ordering::Acquire);
             if seen == seq
@@ -6087,9 +6124,18 @@ fn mutations_since(epoch: u64) -> (bool, Vec<(u64, Option<usize>)>, u64) {
             {
                 break seen;
             }
-            // The writer only has two atomic stores left and never waits on
-            // the collector, so yielding lets it publish without deadlock.
-            std::thread::yield_now();
+            if yields >= MUTATION_PUBLICATION_SPIN_LIMIT {
+                // The writer was descheduled after reserving this generation.
+                // Treat the unpublished slot as truncation rather than waiting
+                // on another thread's scheduling any longer.
+                break seen;
+            }
+            yields += 1;
+            if yields.is_multiple_of(MUTATION_PUBLICATION_SLEEP_STRIDE) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            } else {
+                std::thread::yield_now();
+            }
         };
         if before != seq {
             truncated = true;
@@ -7752,7 +7798,9 @@ impl fmt::Display for ValueKind {
             ValueKind::Duration(duration) => write!(f, "{}", display_duration(**duration)),
             ValueKind::Decimal(decimal) => write!(f, "{}", decimal),
             ValueKind::BigInt(bigint) => write!(f, "{}", bigint),
-            ValueKind::Weak(weak) => write!(f, "{}", weak.is_alive()),
+            ValueKind::Weak(weak) => {
+                write!(f, "weak({})", if weak.is_alive() { "yes" } else { "no" })
+            }
         }
     }
 }
@@ -7869,7 +7917,7 @@ impl ValueKind {
             ValueKind::Duration(_) => true,
             ValueKind::Decimal(decimal) => !decimal.is_zero(),
             ValueKind::BigInt(bigint) => !bigint.is_zero(),
-            ValueKind::Weak(_) => true,
+            ValueKind::Weak(weak) => weak.is_alive(),
         }
     }
 }
@@ -8185,6 +8233,41 @@ mod cycle_registry_tests {
         assert!(
             entries.iter().any(|(_, address)| *address == Some(second)),
             "the second published mutation must be returned"
+        );
+    }
+
+    #[test]
+    fn edge_mutation_journal_reader_gives_up_after_bounded_spin() {
+        let _serial = test_lock();
+        let base = graph_mutation_epoch();
+        let seq = GRAPH_MUTATION_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+        let index = (seq as usize) & (MUTATION_LOG_CAPACITY - 1);
+        // Simulate a writer that reserved a generation and was then descheduled
+        // before publishing its slot. The reader must stop spinning in bounded
+        // time and conservatively report a truncated journal instead of
+        // waiting on the stalled writer forever.
+        MUTATION_RING_SEQ[index].store(0, Ordering::Release);
+        let started = std::time::Instant::now();
+        let (truncated, _entries, newest) = mutations_since(base);
+        let elapsed = started.elapsed();
+        // Publish the reserved slot after the measurement so later tests see a
+        // consistent journal rather than a permanently missing generation.
+        MUTATION_RING_ADDR[index].store(
+            encode_mutation_address(Some(0xfeed_beef)),
+            Ordering::Relaxed,
+        );
+        MUTATION_RING_SEQ[index].store(seq, Ordering::Release);
+        assert!(
+            truncated,
+            "an unpublished reserved generation must report a truncated journal"
+        );
+        assert!(
+            newest >= seq,
+            "the newest generation must include the stalled reservation"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "the reader must give up its bounded spin promptly, took {elapsed:?}"
         );
     }
 
