@@ -1,0 +1,61 @@
+// A probe for the Stage-2 `thread_jumps` mirror, kept out of
+// `bootstrap/compiler.rbl` so the compiler that is compiled by itself does not
+// carry test-only code.
+//
+// This is a fragment, not a program: `tests/bootstrap_selfhost_test.rs` reads
+// `compiler.rbl`, removes its final `main()` call, appends this file and calls
+// `thread_jumps_selftest()` instead. `thread_jumps` is internal to the
+// compiler, so this gives the test a way to drive its cyclic-chain and
+// out-of-range branches with hand-built decoded instruction lists and compare
+// the result instruction-for-instruction with the Rust `thread_jumps`.
+
+to thread_jumps_selftest()
+    thread_jumps_selftest_print("forward_chain", [
+        {o: 35, a: 1, x: 7, l: 11, c: 3},
+        {o: 34, a: 2, x: 8, l: 12, c: 4},
+        {o: 34, a: 3, x: 9, l: 13, c: 5},
+        {o: 0, a: 0, x: 0, l: 14, c: 6}
+    ])
+    thread_jumps_selftest_print("self_and_out_of_range", [
+        {o: 34, a: 0, x: 0, l: 1, c: 1},
+        {o: 35, a: 99, x: 0, l: 2, c: 2},
+        {o: 34, a: 99, x: 0, l: 3, c: 3},
+        {o: 0, a: 0, x: 0, l: 4, c: 4}
+    ])
+    thread_jumps_selftest_print("out_of_range_tail", [
+        {o: 35, a: 1, x: 0, l: 1, c: 1},
+        {o: 34, a: 99, x: 0, l: 2, c: 2}
+    ])
+    thread_jumps_selftest_print("backward_edge", [
+        {o: 34, a: 3, x: 0, l: 1, c: 1},
+        {o: 34, a: 0, x: 0, l: 2, c: 2},
+        {o: 0, a: 0, x: 0, l: 3, c: 3},
+        {o: 0, a: 0, x: 0, l: 4, c: 4}
+    ])
+    thread_jumps_selftest_print("cyclic_chain", [
+        {o: 34, a: 1, x: 0, l: 1, c: 1},
+        {o: 34, a: 2, x: 0, l: 2, c: 2},
+        {o: 34, a: 0, x: 0, l: 3, c: 3}
+    ])
+    thread_jumps_selftest_print("unrelated_back_edge", [
+        {o: 0, a: 0, x: 0, l: 1, c: 1},
+        {o: 0, a: 0, x: 0, l: 2, c: 2},
+        {o: 35, a: 3, x: 0, l: 3, c: 3},
+        {o: 34, a: 4, x: 0, l: 4, c: 4},
+        {o: 34, a: 1, x: 0, l: 5, c: 5}
+    ])
+    thread_jumps_selftest_print("end_of_block_sentinel", [
+        {o: 35, a: 1, x: 0, l: 1, c: 1},
+        {o: 34, a: 2, x: 0, l: 2, c: 2}
+    ])
+    give back 0
+end
+
+to thread_jumps_selftest_print(name, code)
+    set thread_jumps_selftest_out to thread_jumps(code)
+    say name
+    for each thread_jumps_selftest_instr in thread_jumps_selftest_out
+        say to_text(thread_jumps_selftest_instr.o) + " " + to_text(thread_jumps_selftest_instr.a) + " " + to_text(thread_jumps_selftest_instr.x) + " " + to_text(thread_jumps_selftest_instr.l) + " " + to_text(thread_jumps_selftest_instr.c)
+    end
+    give back 0
+end

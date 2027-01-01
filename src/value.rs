@@ -4773,18 +4773,32 @@ pub(crate) struct CycleTestLock {
     _guard: MutexGuard<'static, ()>,
 }
 
-/// Name of the last test thread that held [`CYCLE_TEST_SERIAL`], reported when
-/// a later test finds roots left in the shared handoff queue.
+/// Name of the most recent guarded test, recorded when its guard drops so a
+/// later acquisition that finds shared handoff roots can name the test that
+/// last held [`CYCLE_TEST_SERIAL`].
 #[cfg(test)]
 static CYCLE_TEST_OWNER: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread explicitly opted into publishing leftover purple
+    /// roots to the shared handoff queue at thread teardown.
+    static DELIBERATE_PURPLE_HANDOFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Serialises every cycle-registry test and asserts that the shared handoff
 /// queue starts empty for each guarded test.
 ///
-/// Test builds exercise the same unconditional cross-thread publication as
-/// production. Isolation is enforced here, not by turning publication off: a
-/// guarded test that leaves purple roots in `SHARED_PURPLE_BUFFER` fails the
-/// next test's acquisition with the owning test's name in the panic message.
+/// Test builds keep cross-thread publication opt-in so an unguarded libtest
+/// worker thread cannot publish its leftover private roots into
+/// `SHARED_PURPLE_BUFFER` while a guarded test is asserting exact buffer
+/// counts. The two deliberate child-thread handoff tests call
+/// [`enable_purple_handoff_for_thread`] on the child thread, exercising the
+/// production publication path explicitly. Isolation is enforced here and in
+/// [`CycleTestLock::drop`]: a guarded test that leaves purple roots in its own
+/// private buffer or in `SHARED_PURPLE_BUFFER` fails with its name and the
+/// leaked root count, while a shared-queue leak that somehow escapes still
+/// fails the next acquisition.
 #[cfg(test)]
 pub(crate) fn cycle_test_lock() -> CycleTestLock {
     let guard = CYCLE_TEST_SERIAL
@@ -4821,42 +4835,100 @@ pub(crate) fn cycle_test_lock() -> CycleTestLock {
 
 #[cfg(test)]
 impl Drop for CycleTestLock {
-    /// Drains this test thread's private purple buffer while the serial lock is
-    /// still held.
+    /// Fails the owning test if it left purple roots buffered, draining them so
+    /// later tests do not cascade.
     ///
-    /// A test may finish with ordinary buffered candidates, and libtest drops
-    /// the test closure's locals before the worker thread's TLS destructor
-    /// runs. Clearing this thread's own buffer here keeps those candidates out
-    /// of `SHARED_PURPLE_BUFFER` when the worker thread exits after the lock is
-    /// released. The shared queue is deliberately left untouched: roots
-    /// published there by a child thread or a misbehaving test remain visible
-    /// and make the next [`cycle_test_lock`] acquisition fail loudly.
+    /// The test closure's locals drop before this guard, and libtest runs the
+    /// worker thread's TLS destructor afterwards. Checking both this thread's
+    /// private buffer and the shared handoff queue here reports a leak in the
+    /// test that produced it, with its own name and the leaked root count,
+    /// instead of blaming whichever test happens to acquire the lock next.
+    /// Both queues are cleared before panicking so a single leak fails exactly
+    /// once; a thread that opted into deliberate handoff via
+    /// [`enable_purple_handoff_for_thread`] is allowed to retain its private
+    /// roots for the production teardown path.
+    ///
+    /// The check is suppressed while the test body is already unwinding so a
+    /// real assertion failure is reported as that failure rather than a second
+    /// panic in a destructor, which would abort the whole libtest process. All
+    /// locks touched here recover from poisoning, so the serial lock remains
+    /// usable after a live-frame leak panic.
     fn drop(&mut self) {
-        let _ = with_thread_purple(|buffer| *buffer = PurpleBuffer::default());
+        let current = std::thread::current()
+            .name()
+            .unwrap_or("<unnamed>")
+            .to_string();
+        let deliberate = DELIBERATE_PURPLE_HANDOFF.with(std::cell::Cell::get);
+        let private_leaked = with_thread_purple(|buffer| {
+            let count = buffer.roots.len();
+            if count > 0 && !deliberate {
+                *buffer = PurpleBuffer::default();
+            }
+            if deliberate {
+                0
+            } else {
+                count
+            }
+        })
+        .unwrap_or(0);
+        let shared_leaked = {
+            let mut shared = lock_shared_purple_buffer();
+            let count = shared.roots.len();
+            if count > 0 {
+                *shared = PurpleBuffer::default();
+            }
+            count
+        };
+        *CYCLE_TEST_OWNER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(current.clone());
+        if std::thread::panicking() || (private_leaked == 0 && shared_leaked == 0) {
+            return;
+        }
+        let mut leaked = Vec::new();
+        if private_leaked > 0 {
+            leaked.push(format!("{private_leaked} in this thread's private buffer"));
+        }
+        if shared_leaked > 0 {
+            leaked.push(format!("{shared_leaked} in SHARED_PURPLE_BUFFER"));
+        }
+        panic!(
+            "cycle test isolation violation: {current} finished with purple root(s) still \
+             buffered ({}) — the test must collect its own roots",
+            leaked.join(", ")
+        );
     }
 }
 
 /// Whether this thread may publish purple roots to the shared handoff queue.
 ///
-/// Production and unit-test builds share the same policy: publication is always
-/// enabled so tests exercise the handoff path that ships. Test isolation is an
-/// explicit invariant of [`cycle_test_lock`], not a compile-time switch.
-#[cfg(test)]
+/// Production always publishes on thread teardown and at a bounded step's
+/// deferred boundary. Unit-test builds keep publication opt-in: only a test
+/// thread that called [`enable_purple_handoff_for_thread`] may write to
+/// `SHARED_PURPLE_BUFFER`, so an unrelated unguarded libtest worker exiting
+/// cannot make a later guarded test observe foreign roots.
+#[cfg(not(test))]
 fn purple_handoff_allowed() -> bool {
     true
+}
+
+#[cfg(test)]
+fn purple_handoff_allowed() -> bool {
+    DELIBERATE_PURPLE_HANDOFF
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(false)
 }
 
 /// Marks a test thread that deliberately relies on cross-thread purple-root
 /// publication from a child thread.
 ///
-/// Publication is unconditional in every build, so this only asserts that the
-/// policy stays enabled in the test build.
+/// This opts the thread into the production handoff path for this test process
+/// and exempts its private buffer from the guard's teardown drain, so a
+/// deliberate handoff test can observe the shared queue the shipping build
+/// uses.
 #[cfg(test)]
 pub(crate) fn enable_purple_handoff_for_thread() {
-    assert!(
-        purple_handoff_allowed(),
-        "cross-thread purple handoff must stay enabled in unit-test builds"
-    );
+    DELIBERATE_PURPLE_HANDOFF.with(|opted| opted.set(true));
 }
 
 impl Drop for ThreadCycleRegistry {
@@ -6265,7 +6337,9 @@ impl Drop for ThreadPurpleState {
             return;
         }
         let drained = std::mem::take(&mut self.buffer);
-        flush_buffer_to_shared(drained);
+        if purple_handoff_allowed() {
+            flush_buffer_to_shared(drained);
+        }
     }
 }
 
@@ -6891,6 +6965,9 @@ fn purple_sweep_step_locked() -> PurpleSweepReport {
     drop(slot);
     let remaining = with_thread_purple(|buffer| {
         let removed = buffer.compact_dead();
+        if !purple_handoff_allowed() {
+            return (removed, None);
+        }
         let drained = if buffer.roots.is_empty() {
             None
         } else {
@@ -8003,15 +8080,18 @@ mod module_scope_tests {
     #[test]
     fn edge_module_scope_attaches_beyond_128_containers_without_stack_growth() {
         let _serial = crate::value::cycle_test_lock();
-        let scope = Arc::new(CapturedScope::new());
+        {
+            let scope = Arc::new(CapturedScope::new());
 
-        for layers in [128, 129, 513, 4096] {
-            let attached = attach_module_scope(wrapped(leaf(), layers), &scope);
-            assert!(
-                leaf_has_scope(&attached, layers),
-                "a function {layers} container layers deep must still receive the module scope"
-            );
+            for layers in [128, 129, 513, 4096] {
+                let attached = attach_module_scope(wrapped(leaf(), layers), &scope);
+                assert!(
+                    leaf_has_scope(&attached, layers),
+                    "a function {layers} container layers deep must still receive the module scope"
+                );
+            }
         }
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -8128,82 +8208,88 @@ mod cycle_registry_tests {
     #[test]
     fn edge_repeated_unique_mutations_keep_registry_and_purple_buffer_bounded() {
         let _serial = test_lock();
-        let _ = take_cycle_candidates();
-        let _collection = lock_cycle_collection();
-        collect_cycles_locked();
-        let before = live_registry_addresses();
+        {
+            let _ = take_cycle_candidates();
+            let _collection = lock_cycle_collection();
+            collect_cycles_locked();
+            let before = live_registry_addresses();
 
-        let mut record = Value::record(Fields::from([("value".to_string(), Value::Number(0.0))]));
-        let record_address = cycle_node_address(&record);
-        for turn in 0..10_000 {
-            assert!(record.set_field("value", Value::Number(turn as f64)));
-        }
-        let after_record = live_registry_addresses();
-        assert_eq!(
-            after_record
-                .iter()
-                .filter(|&&address| address == record_address)
-                .count(),
-            1,
-            "10,000 in-place writes to one record must register exactly one weak handle"
-        );
-        let mut unique = after_record.clone();
-        unique.sort_unstable();
-        unique.dedup();
-        assert_eq!(
-            unique.len(),
-            after_record.len(),
-            "the thread registry must not contain duplicate live weak handles"
-        );
-        assert!(
-            after_record.len() <= before.len() + 2,
-            "repeated writes grew the live registry from {} to {}",
-            before.len(),
-            after_record.len()
-        );
-        assert!(
-            purple_roots_buffered() <= 4,
-            "repeated writes to one live node must not grow the purple buffer linearly, got {}",
-            purple_roots_buffered()
-        );
+            let mut record =
+                Value::record(Fields::from([("value".to_string(), Value::Number(0.0))]));
+            let record_address = cycle_node_address(&record);
+            for turn in 0..10_000 {
+                assert!(record.set_field("value", Value::Number(turn as f64)));
+            }
+            let after_record = live_registry_addresses();
+            assert_eq!(
+                after_record
+                    .iter()
+                    .filter(|&&address| address == record_address)
+                    .count(),
+                1,
+                "10,000 in-place writes to one record must register exactly one weak handle"
+            );
+            let mut unique = after_record.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(
+                unique.len(),
+                after_record.len(),
+                "the thread registry must not contain duplicate live weak handles"
+            );
+            assert!(
+                after_record.len() <= before.len() + 2,
+                "repeated writes grew the live registry from {} to {}",
+                before.len(),
+                after_record.len()
+            );
+            assert!(
+                purple_roots_buffered() <= 4,
+                "repeated writes to one live node must not grow the purple buffer linearly, got {}",
+                purple_roots_buffered()
+            );
 
-        let mut list = Value::list(vec![Value::Number(1.0), Value::Number(2.0)]);
-        let list_address = cycle_node_address(&list);
-        for turn in 0..500 {
-            list = list
-                .into_mapped(|value| match value.kind() {
-                    ValueKind::Number(number) => Ok(Value::Number(number + f64::from(turn % 2))),
-                    other => panic!("expected number, got {other:?}"),
-                })
-                .expect("unique list map succeeds");
+            let mut list = Value::list(vec![Value::Number(1.0), Value::Number(2.0)]);
+            let list_address = cycle_node_address(&list);
+            for turn in 0..500 {
+                list = list
+                    .into_mapped(|value| match value.kind() {
+                        ValueKind::Number(number) => {
+                            Ok(Value::Number(number + f64::from(turn % 2)))
+                        }
+                        other => panic!("expected number, got {other:?}"),
+                    })
+                    .expect("unique list map succeeds");
+            }
+            let after_list = live_registry_addresses();
+            assert_eq!(
+                after_list
+                    .iter()
+                    .filter(|&&address| address == list_address)
+                    .count(),
+                1,
+                "500 transforms of one list must register exactly one weak handle"
+            );
+            assert!(
+                after_list.len() <= before.len() + 3,
+                "repeated list transforms grew the live registry from {} to {}",
+                before.len(),
+                after_list.len()
+            );
+            assert!(
+                purple_roots_buffered() <= 4,
+                "repeated list transforms must not grow the purple buffer linearly, got {}",
+                purple_roots_buffered()
+            );
+            let (_, mutations, _) = mutations_since(0);
+            assert!(
+                mutations.len() <= MUTATION_LOG_CAPACITY,
+                "the mutation journal must stay bounded after large mutation loops"
+            );
+            drop(record);
+            drop(list);
         }
-        let after_list = live_registry_addresses();
-        assert_eq!(
-            after_list
-                .iter()
-                .filter(|&&address| address == list_address)
-                .count(),
-            1,
-            "500 transforms of one list must register exactly one weak handle"
-        );
-        assert!(
-            after_list.len() <= before.len() + 3,
-            "repeated list transforms grew the live registry from {} to {}",
-            before.len(),
-            after_list.len()
-        );
-        assert!(
-            purple_roots_buffered() <= 4,
-            "repeated list transforms must not grow the purple buffer linearly, got {}",
-            purple_roots_buffered()
-        );
-        let (_, mutations, _) = mutations_since(0);
-        assert!(
-            mutations.len() <= MUTATION_LOG_CAPACITY,
-            "the mutation journal must stay bounded after large mutation loops"
-        );
-        drop(record);
-        drop(list);
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -8596,36 +8682,39 @@ mod cycle_registry_tests {
     #[test]
     fn edge_cache_frame_snapshot_deep_list_tears_down_iteratively() {
         let _serial = test_lock();
-        let _collection = lock_cycle_collection();
-        let _ = take_cycle_candidates();
+        {
+            let _collection = lock_cycle_collection();
+            let _ = take_cycle_candidates();
 
-        let mut deep = Value::Nothing();
-        for _ in 0..50_000 {
-            deep = Value::list(vec![deep]);
-        }
-        let watch = HeapRc::downgrade(&heap_arc(&deep));
-        let function = Value::Function(Box::new(
-            FunctionValue::new(
-                "deep_memo".to_string(),
-                Vec::new(),
-                FunctionBody::Statements(Arc::new(Vec::new())),
-                Arc::new(Vec::new()),
-            )
-            .with_cache(4),
-        ));
-        let mut frame = CapturedScope::new();
-        frame.insert("local".to_string(), deep);
-        if let ValueKind::Function(inner) = function.kind() {
-            inner.remember_with_frame(&[], Value::Number(1.0), frame);
-        } else {
-            panic!("expected a function");
-        }
+            let mut deep = Value::Nothing();
+            for _ in 0..50_000 {
+                deep = Value::list(vec![deep]);
+            }
+            let watch = HeapRc::downgrade(&heap_arc(&deep));
+            let function = Value::Function(Box::new(
+                FunctionValue::new(
+                    "deep_memo".to_string(),
+                    Vec::new(),
+                    FunctionBody::Statements(Arc::new(Vec::new())),
+                    Arc::new(Vec::new()),
+                )
+                .with_cache(4),
+            ));
+            let mut frame = CapturedScope::new();
+            frame.insert("local".to_string(), deep);
+            if let ValueKind::Function(inner) = function.kind() {
+                inner.remember_with_frame(&[], Value::Number(1.0), frame);
+            } else {
+                panic!("expected a function");
+            }
 
-        drop(function);
-        assert!(
-            watch.upgrade().is_none(),
-            "tearing a function down must release a deep list held only in a frame snapshot"
-        );
+            drop(function);
+            assert!(
+                watch.upgrade().is_none(),
+                "tearing a function down must release a deep list held only in a frame snapshot"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -8981,23 +9070,26 @@ mod cycle_registry_tests {
     #[test]
     fn edge_another_threads_collection_does_not_clear_this_threads_candidate() {
         let _serial = test_lock();
-        let _ = take_cycle_candidates();
-        let record = Value::record(Fields::new());
-        note_released_value(record.clone());
-        assert!(has_thread_cycle_candidate());
-
-        std::thread::spawn(|| {
+        {
             let _ = take_cycle_candidates();
-        })
-        .join()
-        .expect("the other thread should finish");
+            let record = Value::record(Fields::new());
+            note_released_value(record.clone());
+            assert!(has_thread_cycle_candidate());
 
-        assert!(
-            has_thread_cycle_candidate(),
-            "another thread taking the shared flag must not clear this thread's own mark"
-        );
-        let _ = take_cycle_candidates();
-        drop(record);
+            std::thread::spawn(|| {
+                let _ = take_cycle_candidates();
+            })
+            .join()
+            .expect("the other thread should finish");
+
+            assert!(
+                has_thread_cycle_candidate(),
+                "another thread taking the shared flag must not clear this thread's own mark"
+            );
+            let _ = take_cycle_candidates();
+            drop(record);
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -9126,6 +9218,7 @@ mod cycle_registry_tests {
     #[test]
     fn edge_other_threads_complete_collection_discharges_deferred_purple_work() {
         let _serial = test_lock();
+        enable_purple_handoff_for_thread();
         let _ = take_cycle_candidates();
         collect_cycles_locked();
 
@@ -10003,9 +10096,23 @@ mod cycle_registry_tests {
         collect_cycles_locked();
         assert_eq!(purple_roots_buffered(), 0);
 
+        let suppressed = Value::record(Fields::new());
+        let suppressed_clone = suppressed.clone();
+        std::thread::spawn(move || {
+            buffer_purple_root(&heap_arc(&suppressed_clone));
+        })
+        .join()
+        .expect("suppressed worker thread should finish");
+        assert_eq!(
+            purple_roots_buffered(),
+            0,
+            "an un-opted test thread must keep its teardown roots out of the shared queue"
+        );
+
         let leaked = Value::record(Fields::new());
         let leaked_clone = leaked.clone();
         std::thread::spawn(move || {
+            enable_purple_handoff_for_thread();
             buffer_purple_root(&heap_arc(&leaked_clone));
         })
         .join()
@@ -10013,7 +10120,7 @@ mod cycle_registry_tests {
         assert_eq!(
             purple_roots_buffered(),
             1,
-            "a test thread's teardown must publish its root through the shared handoff queue"
+            "a deliberate test thread's teardown must publish its root through the shared handoff queue"
         );
         collect_cycles_locked();
         assert_eq!(purple_roots_buffered(), 0);
@@ -10021,6 +10128,7 @@ mod cycle_registry_tests {
         let handed = Value::record(Fields::new());
         let handed_clone = handed.clone();
         std::thread::spawn(move || {
+            enable_purple_handoff_for_thread();
             buffer_purple_root(&heap_arc(&handed_clone));
         })
         .join()
@@ -10031,10 +10139,117 @@ mod cycle_registry_tests {
             "a child thread's handoff root must enter the shared queue"
         );
 
+        drop(suppressed);
         drop(leaked);
         drop(handed);
         collect_cycles_locked();
         assert_eq!(purple_roots_buffered(), 0);
+    }
+
+    #[test]
+    fn edge_guarded_deliberate_handoff_keeps_private_roots_without_panicking() {
+        let counts = std::thread::spawn(|| {
+            let guard = test_lock();
+            let _ = take_cycle_candidates();
+            collect_cycles_locked();
+            assert_eq!(purple_roots_buffered(), 0);
+
+            enable_purple_handoff_for_thread();
+            let record = Value::record(Fields::new());
+            buffer_purple_root(&heap_arc(&record));
+
+            let before = purple_roots_buffered();
+            drop(guard);
+            let private_after_drop = with_thread_purple(|buffer| buffer.roots.len()).unwrap_or(0);
+
+            // Reacquire the serial lock before draining this thread's retained
+            // root so it cannot leak into the shared queue at thread teardown.
+            let cleanup_guard = test_lock();
+            let private = with_thread_purple(std::mem::take).unwrap_or_default();
+            let shared = {
+                let mut shared = lock_shared_purple_buffer();
+                std::mem::take(&mut *shared)
+            };
+            drop(cleanup_guard);
+            drop(record);
+            (before, private_after_drop, private.roots.len(), shared.roots.len())
+        })
+        .join()
+        .expect("a guarded thread that opted into deliberate handoff must drop its guard without panicking");
+
+        assert_eq!(
+            counts.0, 1,
+            "the buffered root must be visible before the guard drops"
+        );
+        assert_eq!(
+            counts.1, 1,
+            "deliberate handoff must retain the thread's private roots for teardown"
+        );
+        assert_eq!(
+            counts.2, 1,
+            "the retained private root must still be drainable after the guard drops"
+        );
+        assert_eq!(
+            counts.3, 0,
+            "the root must not flush to the shared queue during the guarded lifetime"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "finished with purple root(s) still buffered")]
+    fn edge_guarded_thread_without_opt_in_reports_and_clears_private_leak() {
+        let _serial = test_lock();
+        let _ = take_cycle_candidates();
+        collect_cycles_locked();
+        let record = Value::record(Fields::new());
+        buffer_purple_root(&heap_arc(&record));
+    }
+
+    #[test]
+    #[should_panic(expected = "SHARED_PURPLE_BUFFER")]
+    fn edge_guarded_deliberate_handoff_still_reports_shared_leak() {
+        let _serial = test_lock();
+        let _ = take_cycle_candidates();
+        collect_cycles_locked();
+        enable_purple_handoff_for_thread();
+        let record = Value::record(Fields::new());
+        let node = heap_arc(&record);
+        let address = HeapRc::as_ptr(&node) as *const () as usize;
+        lock_shared_purple_buffer().push(address, HeapRc::downgrade(&node));
+    }
+
+    #[test]
+    fn edge_guard_drop_is_silent_while_the_test_body_is_unwinding() {
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _serial = test_lock();
+            let _ = take_cycle_candidates();
+            collect_cycles_locked();
+            let record = Value::record(Fields::new());
+            buffer_purple_root(&heap_arc(&record));
+            panic!("original test failure");
+        }));
+        let payload = failed.expect_err("the test body must keep its original failure");
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-text panic>");
+        assert_eq!(
+            message, "original test failure",
+            "the guard must not replace an in-flight failure with a drop panic"
+        );
+        assert_eq!(
+            purple_roots_buffered(),
+            0,
+            "the guard must still clear the leaked roots while unwinding"
+        );
+
+        // A live-frame acquisition after the panicked guard must still work:
+        // the serial lock is poisoned by the unwind and has to recover.
+        let guard = test_lock();
+        let _ = take_cycle_candidates();
+        collect_cycles_locked();
+        drop(guard);
     }
 
     #[test]
@@ -10719,92 +10934,98 @@ mod representation_invariants_tests {
     #[test]
     fn edge_unique_mutation_unwind_releases_exclusive_write_lock() {
         let _serial = crate::value::cycle_test_lock();
-        let mut value = Value::list(vec![Value::Number(1.0)]);
-        let identity = value.heap_identity().expect("list has a heap node");
-        let panicked = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            value.with_unique_kind_mut(|_| panic!("simulated in-place mutation panic"));
-        }))
-        .is_err();
-        assert!(panicked, "the simulated mutation should unwind");
-        let weak = cycle_weak(&value).expect("a list has a weak cycle handle");
-        assert!(
-            weak.upgrade().is_some(),
-            "an unwound mutation must clear WRITER_BIT so weak upgrades do not spin"
-        );
-        assert!(value.append(Value::Number(2.0)));
-        assert_eq!(
-            value.heap_identity(),
-            Some(identity),
-            "the node must be writable in place again after the guard unwinds"
-        );
+        {
+            let mut value = Value::list(vec![Value::Number(1.0)]);
+            let identity = value.heap_identity().expect("list has a heap node");
+            let panicked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                value.with_unique_kind_mut(|_| panic!("simulated in-place mutation panic"));
+            }))
+            .is_err();
+            assert!(panicked, "the simulated mutation should unwind");
+            let weak = cycle_weak(&value).expect("a list has a weak cycle handle");
+            assert!(
+                weak.upgrade().is_some(),
+                "an unwound mutation must clear WRITER_BIT so weak upgrades do not spin"
+            );
+            assert!(value.append(Value::Number(2.0)));
+            assert_eq!(
+                value.heap_identity(),
+                Some(identity),
+                "the node must be writable in place again after the guard unwinds"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]
     fn edge_list_take_put_detaches_shell_until_restore() {
         let _serial = crate::value::cycle_test_lock();
-        let mut value = Value::list(vec![Value::Number(1.0), Value::Number(2.0)]);
-        let identity = value.heap_identity().expect("list has a heap node");
-        let weak = cycle_weak(&value).expect("a list has a weak cycle handle");
+        {
+            let mut value = Value::list(vec![Value::Number(1.0), Value::Number(2.0)]);
+            let identity = value.heap_identity().expect("list has a heap node");
+            let weak = cycle_weak(&value).expect("a list has a weak cycle handle");
 
-        let items = value
-            .take_unique_list_items()
-            .expect("a unique list yields its storage");
-        assert_eq!(items.len(), 2);
-        assert!(
-            weak.upgrade().is_none(),
-            "a weak handle must not upgrade onto the detached empty shell"
-        );
-        std::thread::scope(|scope| {
-            let weak = &weak;
-            let upgraded = scope
-                .spawn(move || weak.upgrade().is_some())
-                .join()
-                .expect("the weak-upgrade probe thread should finish");
+            let items = value
+                .take_unique_list_items()
+                .expect("a unique list yields its storage");
+            assert_eq!(items.len(), 2);
             assert!(
-                !upgraded,
-                "another thread must not upgrade a weak handle onto the detached shell"
+                weak.upgrade().is_none(),
+                "a weak handle must not upgrade onto the detached empty shell"
             );
-        });
-        value
-            .put_unique_list_items(items)
-            .expect("restoring the detached shell succeeds");
-        assert_eq!(value.heap_identity(), Some(identity));
-        assert!(
-            weak.upgrade().is_some(),
-            "weak upgrades must work again once the shell is restored"
-        );
-
-        let mapped = value
-            .into_mapped(|item| {
+            std::thread::scope(|scope| {
+                let weak = &weak;
+                let upgraded = scope
+                    .spawn(move || weak.upgrade().is_some())
+                    .join()
+                    .expect("the weak-upgrade probe thread should finish");
                 assert!(
-                    weak.upgrade().is_none(),
-                    "the transform closure runs while the shell is detached"
+                    !upgraded,
+                    "another thread must not upgrade a weak handle onto the detached shell"
                 );
-                Ok(item)
-            })
-            .expect("unique map succeeds");
-        assert_eq!(
-            mapped.heap_identity(),
-            Some(identity),
-            "the detached shell must be restored instead of copied"
-        );
-        assert!(
-            weak.upgrade().is_some(),
-            "weak upgrades must work again after the consuming transform completes"
-        );
+            });
+            value
+                .put_unique_list_items(items)
+                .expect("restoring the detached shell succeeds");
+            assert_eq!(value.heap_identity(), Some(identity));
+            assert!(
+                weak.upgrade().is_some(),
+                "weak upgrades must work again once the shell is restored"
+            );
 
-        let err_value = Value::list(vec![Value::Number(3.0)]);
-        let err_weak = cycle_weak(&err_value).expect("a list has a weak cycle handle");
-        let failed = err_value.into_mapped(|_| {
-            Err(Error::Runtime(
-                "simulated transform failure".to_string(),
-                Span::unknown(),
-            ))
-        });
-        assert!(failed.is_err(), "the simulated transform must fail");
-        assert!(
-            err_weak.upgrade().is_none(),
-            "a failed transform must drop the detached shell cleanly"
-        );
+            let mapped = value
+                .into_mapped(|item| {
+                    assert!(
+                        weak.upgrade().is_none(),
+                        "the transform closure runs while the shell is detached"
+                    );
+                    Ok(item)
+                })
+                .expect("unique map succeeds");
+            assert_eq!(
+                mapped.heap_identity(),
+                Some(identity),
+                "the detached shell must be restored instead of copied"
+            );
+            assert!(
+                weak.upgrade().is_some(),
+                "weak upgrades must work again after the consuming transform completes"
+            );
+
+            let err_value = Value::list(vec![Value::Number(3.0)]);
+            let err_weak = cycle_weak(&err_value).expect("a list has a weak cycle handle");
+            let failed = err_value.into_mapped(|_| {
+                Err(Error::Runtime(
+                    "simulated transform failure".to_string(),
+                    Span::unknown(),
+                ))
+            });
+            assert!(failed.is_err(), "the simulated transform must fail");
+            assert!(
+                err_weak.upgrade().is_none(),
+                "a failed transform must drop the detached shell cleanly"
+            );
+        }
+        crate::value::collect_cycles();
     }
 }

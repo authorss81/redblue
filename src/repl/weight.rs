@@ -626,50 +626,57 @@ mod tests {
     #[test]
     fn edge_value_bytes_accounts_for_module_scope_once_and_traverses_values() {
         let _serial = crate::value::cycle_test_lock();
-        let payload = 4096usize;
-        let scope = module_scope([("module_value".to_string(), Value::Text("x".repeat(payload)))]);
-        let with_scope = module_scoped_function("f", Some(std::sync::Arc::clone(&scope)));
-        let bare = module_scoped_function("f", None);
-        let single_cost = value_bytes(&with_scope) - value_bytes(&bare);
-        assert!(
-            single_cost >= payload,
-            "memory accounting must traverse module scope values: {single_cost} < {payload}"
-        );
-        let shared_pair = Value::list(vec![
-            module_scoped_function("f", Some(std::sync::Arc::clone(&scope))),
-            module_scoped_function("f", Some(std::sync::Arc::clone(&scope))),
-        ]);
-        let bare_pair = Value::list(vec![
-            module_scoped_function("f", None),
-            module_scoped_function("f", None),
-        ]);
-        assert_eq!(
-            value_bytes(&shared_pair) - value_bytes(&bare_pair),
-            single_cost,
-            "two functions sharing one module scope must count that scope once"
-        );
+        {
+            let payload = 4096usize;
+            let scope =
+                module_scope([("module_value".to_string(), Value::Text("x".repeat(payload)))]);
+            let with_scope = module_scoped_function("f", Some(std::sync::Arc::clone(&scope)));
+            let bare = module_scoped_function("f", None);
+            let single_cost = value_bytes(&with_scope) - value_bytes(&bare);
+            assert!(
+                single_cost >= payload,
+                "memory accounting must traverse module scope values: {single_cost} < {payload}"
+            );
+            let shared_pair = Value::list(vec![
+                module_scoped_function("f", Some(std::sync::Arc::clone(&scope))),
+                module_scoped_function("f", Some(std::sync::Arc::clone(&scope))),
+            ]);
+            let bare_pair = Value::list(vec![
+                module_scoped_function("f", None),
+                module_scoped_function("f", None),
+            ]);
+            assert_eq!(
+                value_bytes(&shared_pair) - value_bytes(&bare_pair),
+                single_cost,
+                "two functions sharing one module scope must count that scope once"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]
     fn edge_value_bytes_terminates_on_cyclic_module_scope_without_omitting_payload() {
         let _serial = crate::value::cycle_test_lock();
-        let payload = 4096usize;
-        let record = Value::record(crate::value::Fields::new());
-        let scope = module_scope([
-            ("record".to_string(), record.clone()),
-            ("payload".to_string(), Value::Text("x".repeat(payload))),
-        ]);
-        let function = module_scoped_function("f", Some(std::sync::Arc::clone(&scope)));
-        insert_raw_field(&record, "loop", function.clone());
-        let bytes = value_bytes(&function);
-        assert!(
-            bytes >= payload,
-            "cyclic module scope must still count its payload: {bytes} < {payload}"
-        );
-        assert!(
-            bytes < payload * 2,
-            "cyclic module scope must be walked once, not repeated: {bytes}"
-        );
+        {
+            let payload = 4096usize;
+            let record = Value::record(crate::value::Fields::new());
+            let scope = module_scope([
+                ("record".to_string(), record.clone()),
+                ("payload".to_string(), Value::Text("x".repeat(payload))),
+            ]);
+            let function = module_scoped_function("f", Some(std::sync::Arc::clone(&scope)));
+            insert_raw_field(&record, "loop", function.clone());
+            let bytes = value_bytes(&function);
+            assert!(
+                bytes >= payload,
+                "cyclic module scope must still count its payload: {bytes} < {payload}"
+            );
+            assert!(
+                bytes < payload * 2,
+                "cyclic module scope must be walked once, not repeated: {bytes}"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     #[test]
@@ -739,29 +746,32 @@ mod tests {
     #[test]
     fn val_bytes_covers_scalars_builtins_objects_and_functions() {
         let _serial = crate::value::cycle_test_lock();
-        assert_eq!(value_bytes(&Value::Number(42.0)), 0);
-        assert_eq!(value_bytes(&Value::YesNo(true)), 0);
-        assert_eq!(value_bytes(&Value::Builtin("say".to_string())), 3);
+        {
+            assert_eq!(value_bytes(&Value::Number(42.0)), 0);
+            assert_eq!(value_bytes(&Value::YesNo(true)), 0);
+            assert_eq!(value_bytes(&Value::Builtin("say".to_string())), 3);
 
-        let mut object_fields = crate::value::Fields::new();
-        object_fields.insert("x".to_string(), text(2));
-        assert_eq!(
-            value_bytes(&Value::object("Point".to_string(), object_fields)),
-            "Point".len() + "x".len() + 2
-        );
+            let mut object_fields = crate::value::Fields::new();
+            object_fields.insert("x".to_string(), text(2));
+            assert_eq!(
+                value_bytes(&Value::object("Point".to_string(), object_fields)),
+                "Point".len() + "x".len() + 2
+            );
 
-        let mut captured = crate::value::CapturedScope::new();
-        captured.insert("x".to_string(), text(5));
-        let function = crate::value::FunctionValue::new(
-            "f".to_string(),
-            vec!["a".to_string(), "bb".to_string()],
-            crate::value::FunctionBody::Statements(std::sync::Arc::new(Vec::new())),
-            std::sync::Arc::new(vec![captured]),
-        );
-        assert_eq!(
-            value_bytes(&Value::Function(Box::new(function))),
-            "f".len() + "a".len() + "bb".len() + "x".len() + 5
-        );
+            let mut captured = crate::value::CapturedScope::new();
+            captured.insert("x".to_string(), text(5));
+            let function = crate::value::FunctionValue::new(
+                "f".to_string(),
+                vec!["a".to_string(), "bb".to_string()],
+                crate::value::FunctionBody::Statements(std::sync::Arc::new(Vec::new())),
+                std::sync::Arc::new(vec![captured]),
+            );
+            assert_eq!(
+                value_bytes(&Value::Function(Box::new(function))),
+                "f".len() + "a".len() + "bb".len() + "x".len() + 5
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     /// A function body held as statements is part of what the function value
@@ -770,32 +780,36 @@ mod tests {
     #[test]
     fn val_bytes_covers_a_statements_function_body() {
         let _serial = crate::value::cycle_test_lock();
-        let empty = function_with_body(FunctionBody::Statements(std::sync::Arc::new(Vec::new())));
-        let body = vec![
-            crate::parser::Stmt {
-                span: crate::error::Span::new(1, 1),
-                statement: crate::parser::Statement::Say(crate::parser::Expr::Text(
-                    "hello".to_string(),
-                )),
-            },
-            crate::parser::Stmt {
-                span: crate::error::Span::new(2, 1),
-                statement: crate::parser::Statement::Break,
-            },
-        ];
-        let filled = function_with_body(FunctionBody::Statements(std::sync::Arc::new(body)));
+        {
+            let empty =
+                function_with_body(FunctionBody::Statements(std::sync::Arc::new(Vec::new())));
+            let body = vec![
+                crate::parser::Stmt {
+                    span: crate::error::Span::new(1, 1),
+                    statement: crate::parser::Statement::Say(crate::parser::Expr::Text(
+                        "hello".to_string(),
+                    )),
+                },
+                crate::parser::Stmt {
+                    span: crate::error::Span::new(2, 1),
+                    statement: crate::parser::Statement::Break,
+                },
+            ];
+            let filled = function_with_body(FunctionBody::Statements(std::sync::Arc::new(body)));
 
-        let empty_bytes = value_bytes(&empty);
-        let filled_bytes = value_bytes(&filled);
+            let empty_bytes = value_bytes(&empty);
+            let filled_bytes = value_bytes(&filled);
 
-        assert!(
-            filled_bytes > empty_bytes,
-            "a non-empty body adds weight: {filled_bytes} vs {empty_bytes}"
-        );
-        assert!(
-            filled_bytes - empty_bytes >= "hello".len(),
-            "the body's text is counted: {filled_bytes} vs {empty_bytes}"
-        );
+            assert!(
+                filled_bytes > empty_bytes,
+                "a non-empty body adds weight: {filled_bytes} vs {empty_bytes}"
+            );
+            assert!(
+                filled_bytes - empty_bytes >= "hello".len(),
+                "the body's text is counted: {filled_bytes} vs {empty_bytes}"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     /// A multiple assignment keeps every name on its left and every expression
@@ -804,25 +818,29 @@ mod tests {
     #[test]
     fn val_bytes_covers_a_multiple_assignment_function_body() {
         let _serial = crate::value::cycle_test_lock();
-        let empty = function_with_body(FunctionBody::Statements(std::sync::Arc::new(Vec::new())));
-        let body = vec![crate::parser::Stmt {
-            span: crate::error::Span::new(1, 1),
-            statement: crate::parser::Statement::SetMultiple {
-                names: vec!["left".to_string(), "right".to_string()],
-                values: vec![
-                    crate::parser::Expr::Text("hello".to_string()),
-                    crate::parser::Expr::Text("world".to_string()),
-                ],
-            },
-        }];
-        let filled = function_with_body(FunctionBody::Statements(std::sync::Arc::new(body)));
+        {
+            let empty =
+                function_with_body(FunctionBody::Statements(std::sync::Arc::new(Vec::new())));
+            let body = vec![crate::parser::Stmt {
+                span: crate::error::Span::new(1, 1),
+                statement: crate::parser::Statement::SetMultiple {
+                    names: vec!["left".to_string(), "right".to_string()],
+                    values: vec![
+                        crate::parser::Expr::Text("hello".to_string()),
+                        crate::parser::Expr::Text("world".to_string()),
+                    ],
+                },
+            }];
+            let filled = function_with_body(FunctionBody::Statements(std::sync::Arc::new(body)));
 
-        let added = value_bytes(&filled) - value_bytes(&empty);
-        let carried = "left".len() + "right".len() + "hello".len() + "world".len();
-        assert!(
-            added >= carried,
-            "both names and both values are counted: {added} vs at least {carried}"
-        );
+            let added = value_bytes(&filled) - value_bytes(&empty);
+            let carried = "left".len() + "right".len() + "hello".len() + "world".len();
+            assert!(
+                added >= carried,
+                "both names and both values are counted: {added} vs at least {carried}"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     /// A function body held as a compiled block keeps the whole chunk alive, so
@@ -831,22 +849,25 @@ mod tests {
     #[test]
     fn val_bytes_covers_a_compiled_block_function_body() {
         let _serial = crate::value::cycle_test_lock();
-        let chunk =
-            crate::Chunk::compile("to add(a, b)\n    give back a + b\nend\nsay add(1, 2)\n")
-                .expect("the fixture compiles");
-        let encoded = chunk.encode().len();
-        let path = vec![0u32];
+        {
+            let chunk =
+                crate::Chunk::compile("to add(a, b)\n    give back a + b\nend\nsay add(1, 2)\n")
+                    .expect("the fixture compiles");
+            let encoded = chunk.encode().len();
+            let path = vec![0u32];
 
-        let bytes = value_bytes(&function_with_body(FunctionBody::Block {
-            chunk: std::sync::Arc::new(chunk),
-            path: path.clone(),
-        }));
+            let bytes = value_bytes(&function_with_body(FunctionBody::Block {
+                chunk: std::sync::Arc::new(chunk),
+                path: path.clone(),
+            }));
 
-        assert_eq!(
-            bytes,
-            "f".len() + "a".len() + path.len() * std::mem::size_of::<u32>() + encoded,
-            "the compiled body's chunk and path are both counted"
-        );
+            assert_eq!(
+                bytes,
+                "f".len() + "a".len() + path.len() * std::mem::size_of::<u32>() + encoded,
+                "the compiled body's chunk and path are both counted"
+            );
+        }
+        crate::value::collect_cycles();
     }
 
     /// A deep acyclic value is measured without touching the process stack.

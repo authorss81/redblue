@@ -34,6 +34,13 @@ pub mod typed_ir;
 pub mod vm;
 
 pub use codegen::compile as compile_program;
+
+/// Test support: runs the jump-threading pass on a caller-supplied block so
+/// the Stage-2 Redblue mirror can be compared against the Rust implementation.
+#[doc(hidden)]
+pub fn thread_jumps_for_test(code: &mut [Instruction]) {
+    codegen::thread_jumps(code);
+}
 pub use disasm::render as disassemble;
 pub use disasm::render_annotated as disassemble_annotated;
 pub use disasm::render_compact as disassemble_compact;

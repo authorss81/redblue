@@ -2694,20 +2694,18 @@ struct InternOutput {
     succeeded: bool,
 }
 
-/// The compiler source with its `main()` call replaced by `entry`, after the
-/// probe fragment. `compiler.rb` ends with `main()`, so cutting at the last one
+/// The compiler source with its `main()` call replaced by `entry`, after
+/// `fragment`. `compiler.rbl` ends with `main()`, so cutting at the last one
 /// leaves every declaration and no call.
-fn intern_probe_source(entry: &str) -> String {
+fn compiler_probe_source(entry: &str, fragment: &str) -> String {
     let source = compiler_contents();
     let main_call = "\nmain()\n";
     let cut = source.rfind(main_call).unwrap_or_else(|| {
         panic!("bootstrap/compiler.rbl no longer ends with a main() call:\n{source}")
     });
 
-    let fixture = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap/intern_selftest.rbl"),
-    )
-    .expect("the intern probe fragment is readable");
+    let fixture = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fragment))
+        .unwrap_or_else(|error| panic!("probe fragment {fragment} is readable: {error}"));
 
     let mut combined = String::with_capacity(source.len() + fixture.len() + entry.len() + 16);
     combined.push_str(&source[..cut]);
@@ -2717,6 +2715,10 @@ fn intern_probe_source(entry: &str) -> String {
     combined.push_str(entry);
     combined.push('\n');
     combined
+}
+
+fn intern_probe_source(entry: &str) -> String {
+    compiler_probe_source(entry, "bootstrap/intern_selftest.rbl")
 }
 
 fn run_intern_probe(entry: &str, name: &str) -> InternOutput {
@@ -4418,11 +4420,9 @@ fn edge_post_135_when_empty_text_record_key_compiles_identically() {
     );
 }
 
-/// Every block is scanned for a jump whose target is itself an unconditional
-/// `JUMP`: such a chain is a duplicate target the compiler should have threaded
-/// away. The scan walks nested blocks too because functions, modules, objects
-/// and tests each compile into a block of their own.
-fn assert_no_jump_to_jump_targets(block: &redblue::bytecode::Block, source_name: &str) {
+/// Scans one block for a jump whose target is itself an unconditional `JUMP`:
+/// such a chain is a duplicate target the compiler should have threaded away.
+fn assert_block_has_no_jump_to_jump_targets(block: &redblue::bytecode::Block, source_name: &str) {
     for (index, instruction) in block.code.iter().enumerate() {
         if matches!(
             instruction.opcode,
@@ -4442,9 +4442,36 @@ fn assert_no_jump_to_jump_targets(block: &redblue::bytecode::Block, source_name:
             }
         }
     }
+}
+
+/// Collects `block` and every nested block into `out`, so a test can assert on
+/// each compilation unit explicitly and prove none was skipped.
+fn collect_block_tree<'a>(
+    block: &'a redblue::bytecode::Block,
+    out: &mut Vec<&'a redblue::bytecode::Block>,
+) {
+    out.push(block);
     for child in &block.blocks {
-        assert_no_jump_to_jump_targets(child, source_name);
+        collect_block_tree(child, out);
     }
+}
+
+/// Whether `block` contains an earlier and a later unconditional `JUMP` that
+/// share one forward destination: the collapsed-chain shape jump threading
+/// produces from a nested ladder.
+fn block_has_shared_forward_target(block: &redblue::bytecode::Block) -> bool {
+    block.code.iter().enumerate().any(|(at, jump)| {
+        if jump.opcode != redblue::Opcode::Jump {
+            return false;
+        }
+        let target = jump.arg as usize;
+        if target <= at + 1 || target > block.code.len() {
+            return false;
+        }
+        block.code[at + 1..target]
+            .iter()
+            .any(|later| later.opcode == redblue::Opcode::Jump && later.arg as usize == target)
+    })
 }
 
 /// The nested-`else if` shape that used to leave a `JUMP` pointing at the
@@ -4466,26 +4493,35 @@ end
 to pick(x)
     if x is 1 then
         if x is 2 then
-            give back 1
+            say \"f1\"
         else
-            give back 2
+            say \"f2\"
         end
     else
-        give back 3
+        say \"f3\"
     end
 end
 say pick(1)
 module Mod
     export pick
+    if a is 1 then
+        if a is 2 then
+            say \"m1\"
+        else
+            say \"m2\"
+        end
+    else
+        say \"m3\"
+    end
     to pick(x)
         if x is 1 then
             if x is 2 then
-                give back 1
+                say \"mf1\"
             else
-                give back 2
+                say \"mf2\"
             end
         else
-            give back 3
+            say \"mf3\"
         end
     end
 end
@@ -4521,29 +4557,35 @@ fn edge_nested_else_if_ladders_have_no_jump_to_jump_targets() {
 
     let decoded =
         redblue::Chunk::decode(&actual.bytes).expect("the threaded nested ladder decodes");
-    assert_no_jump_to_jump_targets(&decoded.main, "nested_else_if_ladder");
+    let mut blocks = Vec::new();
+    collect_block_tree(&decoded.main, &mut blocks);
+    for kind in [
+        redblue::bytecode::BlockKind::Main,
+        redblue::bytecode::BlockKind::Function,
+        redblue::bytecode::BlockKind::Module,
+        redblue::bytecode::BlockKind::Test,
+    ] {
+        assert!(
+            blocks.iter().any(|block| block.kind == kind),
+            "the nested ladder fixture must compile a {kind:?} block; found {:?}",
+            blocks.iter().map(|block| block.kind).collect::<Vec<_>>()
+        );
+    }
 
-    // The fixture must really contain the collapsed-chain shape that threading
-    // removes: an earlier branch jump and a later unconditional `JUMP` that now
-    // share one forward destination, where before threading the earlier jump
-    // pointed at the later `JUMP` itself.
-    let has_shared_forward_target = decoded.main.code.iter().enumerate().any(|(at, jump)| {
-        if jump.opcode != redblue::Opcode::Jump {
-            return false;
-        }
-        let target = jump.arg as usize;
-        if target <= at + 1 || target >= decoded.main.code.len() {
-            return false;
-        }
-        decoded.main.code[at + 1..target]
-            .iter()
-            .any(|later| later.opcode == redblue::Opcode::Jump && later.arg as usize == target)
-    });
-    assert!(
-        has_shared_forward_target,
-        "the nested ladder fixture has no earlier/later JUMP pair sharing a forward \
-         destination, so the no-chain assertion would not exercise jump threading"
-    );
+    // Every block the fixture compiles — main, the function, the module body
+    // and the test body — must be threaded independently: each has the
+    // collapsed-chain shape that threading removes, and none retains a jump
+    // whose target is another unconditional `JUMP`.
+    for block in &blocks {
+        assert!(
+            block_has_shared_forward_target(block),
+            "block '{}' ({:?}) has no earlier/later JUMP pair sharing a forward \
+             destination, so the no-chain assertion would not exercise jump threading there",
+            block.name,
+            block.kind
+        );
+        assert_block_has_no_jump_to_jump_targets(block, "nested_else_if_ladder");
+    }
 }
 
 /// F-037-02 failure channel: a malformed nested ladder is refused cleanly and
@@ -4846,4 +4888,126 @@ fn edge_malformed_parser_loop_tails_are_refused_by_both_stages() {
             run.stderr
         );
     }
+}
+
+/// Phase 284: the Stage-2 `thread_jumps` mirror's cyclic-chain and
+/// out-of-range restore branches are unreachable from any valid source (code
+/// generation emits only forward, in-range targets). This drives the actual
+/// Stage-2 function through a probe fragment with hand-built decoded
+/// instruction lists and compares every output field against the Rust
+/// `thread_jumps`, covering the same cyclic/out-of-range shapes as
+/// `edge_thread_jumps_restores_original_target_on_cyclic_chain`.
+#[test]
+fn edge_stage2_thread_jumps_mirror_matches_rust_on_cycles_and_out_of_range_targets() {
+    use redblue::bytecode::{thread_jumps_for_test, Instruction, Opcode};
+
+    let path = scratch("thread_jumps_selftest.rbl");
+    let source = compiler_probe_source(
+        "thread_jumps_selftest()",
+        "bootstrap/thread_jumps_selftest.rbl",
+    );
+    fs::write(&path, source).expect("write the compiler and thread_jumps probe");
+    let output = Command::new(env!("CARGO_BIN_EXE_rb"))
+        .arg("run")
+        .arg(&path)
+        .output()
+        .expect("the rb binary runs");
+    assert!(
+        output.status.success(),
+        "the thread_jumps probe failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = String::from_utf8_lossy(&output.stdout).into_owned();
+
+    let instruction = |opcode: Opcode, arg: u32, aux: u32, line: u32, column: u32| Instruction {
+        opcode,
+        arg,
+        aux,
+        line,
+        column,
+    };
+    let cases: Vec<(&str, Vec<Instruction>)> = vec![
+        (
+            "forward_chain",
+            vec![
+                instruction(Opcode::JumpIfFalse, 1, 7, 11, 3),
+                instruction(Opcode::Jump, 2, 8, 12, 4),
+                instruction(Opcode::Jump, 3, 9, 13, 5),
+                instruction(Opcode::Nop, 0, 0, 14, 6),
+            ],
+        ),
+        (
+            "self_and_out_of_range",
+            vec![
+                instruction(Opcode::Jump, 0, 0, 1, 1),
+                instruction(Opcode::JumpIfFalse, 99, 0, 2, 2),
+                instruction(Opcode::Jump, 99, 0, 3, 3),
+                instruction(Opcode::Nop, 0, 0, 4, 4),
+            ],
+        ),
+        (
+            "out_of_range_tail",
+            vec![
+                instruction(Opcode::JumpIfFalse, 1, 0, 1, 1),
+                instruction(Opcode::Jump, 99, 0, 2, 2),
+            ],
+        ),
+        (
+            "backward_edge",
+            vec![
+                instruction(Opcode::Jump, 3, 0, 1, 1),
+                instruction(Opcode::Jump, 0, 0, 2, 2),
+                instruction(Opcode::Nop, 0, 0, 3, 3),
+                instruction(Opcode::Nop, 0, 0, 4, 4),
+            ],
+        ),
+        (
+            "cyclic_chain",
+            vec![
+                instruction(Opcode::Jump, 1, 0, 1, 1),
+                instruction(Opcode::Jump, 2, 0, 2, 2),
+                instruction(Opcode::Jump, 0, 0, 3, 3),
+            ],
+        ),
+        (
+            "unrelated_back_edge",
+            vec![
+                instruction(Opcode::Nop, 0, 0, 1, 1),
+                instruction(Opcode::Nop, 0, 0, 2, 2),
+                instruction(Opcode::JumpIfFalse, 3, 0, 3, 3),
+                instruction(Opcode::Jump, 4, 0, 4, 4),
+                instruction(Opcode::Jump, 1, 0, 5, 5),
+            ],
+        ),
+        (
+            "end_of_block_sentinel",
+            vec![
+                instruction(Opcode::JumpIfFalse, 1, 0, 1, 1),
+                instruction(Opcode::Jump, 2, 0, 2, 2),
+            ],
+        ),
+    ];
+
+    let mut expected = String::new();
+    for (name, mut code) in cases {
+        expected.push_str(name);
+        expected.push('\n');
+        thread_jumps_for_test(&mut code);
+        for instruction in &code {
+            expected.push_str(&format!(
+                "{} {} {} {} {}\n",
+                instruction.opcode.to_byte(),
+                instruction.arg,
+                instruction.aux,
+                instruction.line,
+                instruction.column
+            ));
+        }
+    }
+
+    assert_eq!(
+        actual.trim_end(),
+        expected.trim_end(),
+        "the Stage-2 thread_jumps mirror must match the Rust thread_jumps on hand-built cyclic and out-of-range blocks"
+    );
 }

@@ -1509,6 +1509,11 @@ impl Compiler {
                     false,
                     BodyKind::Module,
                 )?;
+                // A module body is compiled here rather than through
+                // `Compiler::block`, so it needs the same jump threading as
+                // every other block or a nested `else if` inside a module
+                // keeps its jump-to-jump chain.
+                thread_jumps(&mut module_body.code);
                 let index = blocks.len() as u32;
                 blocks.push(module_body);
                 emit(code, Opcode::Module, index, 0, line, column);
@@ -2063,8 +2068,14 @@ fn emit(code: &mut Vec<Instruction>, opcode: Opcode, arg: u32, aux: u32, line: u
 /// member; the only cyclic shape is a terminal backward `JUMP` whose
 /// destination is already on that chain, and an out-of-range target is left
 /// alone.
-fn thread_jumps(code: &mut [Instruction]) {
+pub(super) fn thread_jumps(code: &mut [Instruction]) {
     let length = code.len();
+    if !code
+        .iter()
+        .any(|instruction| matches!(instruction.opcode, Opcode::Jump | Opcode::JumpIfFalse))
+    {
+        return;
+    }
     let opcodes: Vec<Opcode> = code.iter().map(|instruction| instruction.opcode).collect();
     let original: Vec<u32> = code.iter().map(|instruction| instruction.arg).collect();
     let mut resolved = original.clone();

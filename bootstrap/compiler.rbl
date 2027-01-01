@@ -4183,10 +4183,10 @@ to thread_jumps(code)
                 set thread_jumps_more to yes
                 // Only forward unconditional `JUMP`s are followed, so the
                 // target strictly increases and cannot revisit a chain member.
+                // Compiler-emitted args are non-negative instruction indices,
+                // matching Rust's `u32`, so no negative-target arm exists.
                 while thread_jumps_more
-                    if thread_jumps_target < 0 then
-                        set thread_jumps_more to no
-                    else if thread_jumps_target >= length(code) then
+                    if thread_jumps_target >= length(code) then
                         set thread_jumps_more to no
                     else if code[thread_jumps_target].o is not 34 then
                         set thread_jumps_more to no
@@ -4199,20 +4199,18 @@ to thread_jumps(code)
                 end
                 // Only a terminal backward `JUMP` into this forward chain
                 // closes a cycle; restore the original target in that case.
-                if thread_jumps_target >= 0 then
-                    if thread_jumps_target < length(code) then
-                        if code[thread_jumps_target].o is 34 then
-                            if code[thread_jumps_target].a < thread_jumps_target then
-                                if contains(thread_jumps_chain, code[thread_jumps_target].a) then
-                                    set thread_jumps_cyclic to yes
-                                end
+                if thread_jumps_target < length(code) then
+                    if code[thread_jumps_target].o is 34 then
+                        if code[thread_jumps_target].a < thread_jumps_target then
+                            if contains(thread_jumps_chain, code[thread_jumps_target].a) then
+                                set thread_jumps_cyclic to yes
                             end
                         end
                     end
                 end
                 if thread_jumps_cyclic is yes then
                     set thread_jumps_arg to thread_jumps_original
-                else if (thread_jumps_target < 0) or (thread_jumps_target > length(code)) then
+                else if thread_jumps_target > length(code) then
                     set thread_jumps_arg to thread_jumps_original
                 else
                     set thread_jumps_arg to thread_jumps_target
