@@ -2246,6 +2246,11 @@ pub use value::{
     PURPLE_SWEEP_BUDGET, PURPLE_SWEEP_NODE_BUDGET,
 };
 
+/// Test-only handoff guard shared by unit and integration tests.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use value::{cycle_test_lock, CycleTestLock};
+
 #[cfg(test)]
 mod version_tests {
     use super::*;

@@ -9,7 +9,7 @@
 //! nodes.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use redblue::intrusive::SharedWeak;
 use redblue::parser::Stmt;
@@ -18,12 +18,8 @@ use redblue::{
     FunctionValue, LeakVerification, Shared, Value, ValueKind,
 };
 
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+fn serial() -> redblue::CycleTestLock {
+    redblue::cycle_test_lock()
 }
 
 /// Runs `source` on the named engine and returns its captured stdout together
