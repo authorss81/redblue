@@ -4964,8 +4964,8 @@ impl Vm {
         // Asking the resolver first would turn a working call into a refusal.
         if let Some(operation) = stdlib::list_operation(name) {
             return self.profile_builtin_scope(operation, |vm| match operation {
-                "map" => vm.map_builtin(&args),
-                "filter" => vm.filter_builtin(&args),
+                "map" => vm.map_builtin(&mut args),
+                "filter" => vm.filter_builtin(&mut args),
                 "reduce" => vm.reduce_builtin(&args),
                 _ => Err(Error::Runtime(
                     format!("Unknown function '{}'", name),
@@ -5032,79 +5032,64 @@ impl Vm {
     /// arguments it was given instead of only that the shape was wrong. Only a
     /// first argument that is not a list is refused here, because that is the
     /// receiver and no argument check could describe it.
-    fn map_builtin(&mut self, args: &[Value]) -> Result<Value> {
+    fn map_builtin(&mut self, args: &mut [Value]) -> Result<Value> {
         let [first, rest @ ..] = args else {
             return Err(Error::Runtime(
                 "map requires a list and a function".to_string(),
                 self.span(),
             ));
         };
-        let Some(ValueKind::List(items)) = first.kind_ref() else {
+        if !matches!(first.kind_ref(), Some(ValueKind::List(_))) {
             return Err(Error::Runtime(
                 "map requires a list and a function".to_string(),
                 self.span(),
             ));
-        };
-
-        let function =
-            stdlib::map_function(rest).map_err(|message| Error::Runtime(message, self.span()))?;
-
-        self.apply_map(items.as_slice(), function)
-    }
-
-    /// Applies `function` to every element of `items`, in order.
-    ///
-    /// The call is reported under `function.name` rather than under a fixed
-    /// "anonymous function", so a limit reached inside a `map` of a *named* `to`
-    /// function names that function — which is what the bytecode VM says, and
-    /// what a reader needs to be told. A function *literal* carries
-    /// [`ANONYMOUS_FUNCTION`] as its name already, so it says the same thing
-    /// either way.
-    fn apply_map(&mut self, items: &[Value], function: &FunctionValue) -> Result<Value> {
-        let mut mapped = Vec::with_capacity(items.len());
-        for item in items {
-            mapped.push(self.call_user_function(
-                &function.name,
-                function,
-                std::slice::from_ref(item),
-            )?);
         }
 
-        Ok(Value::list(mapped))
+        let function = stdlib::map_function(rest)
+            .map_err(|message| Error::Runtime(message, self.span()))?
+            .clone();
+        let span = self.span();
+        // The arguments were evaluated into a vector this call owns, so the
+        // list receiver can be moved into the consuming transform and rewrite
+        // its buffer in place when this call holds the only handle to it.
+        let receiver = std::mem::replace(first, Value::Nothing());
+        receiver.into_mapped_at(span, |item| {
+            self.call_user_function(&function.name, &function, std::slice::from_ref(&item))
+        })
     }
 
     /// `filter(list, predicate)` — the higher-order builtin behind both the flat
     /// spelling and `list.filter`.
     ///
     /// The predicate runs once per item in input order, and only its truthiness
-    /// is asked. An item is kept by cloning it into the answer, so the input list
-    /// is untouched; a failure inside the predicate fails the whole call before
-    /// any partial answer can be returned.
-    fn filter_builtin(&mut self, args: &[Value]) -> Result<Value> {
+    /// is asked. A unique receiver is compacted in place; a receiver still
+    /// shared with another binding copies so that binding keeps its items. A
+    /// failure inside the predicate fails the whole call before any partial
+    /// answer can be returned.
+    fn filter_builtin(&mut self, args: &mut [Value]) -> Result<Value> {
         let [first, rest @ ..] = args else {
             return Err(Error::Runtime(
                 "filter requires a list and a function".to_string(),
                 self.span(),
             ));
         };
-        let Some(items) = first.as_list() else {
+        if !matches!(first.kind_ref(), Some(ValueKind::List(_))) {
             return Err(Error::Runtime(
                 "filter requires a list and a function".to_string(),
                 self.span(),
             ));
-        };
-        let function = stdlib::list_function("filter", rest)
-            .map_err(|message| Error::Runtime(message, self.span()))?;
-
-        let mut kept = Vec::new();
-        for item in items.iter() {
-            let accepted =
-                self.call_user_function(&function.name, function, std::slice::from_ref(item))?;
-            if accepted.is_truthy() {
-                kept.push(item.clone());
-            }
         }
-        Ok(Value::list(kept))
+        let function = stdlib::list_function("filter", rest)
+            .map_err(|message| Error::Runtime(message, self.span()))?
+            .clone();
+        let span = self.span();
+        let receiver = std::mem::replace(first, Value::Nothing());
+        receiver.into_filtered_at(span, |item| {
+            let accepted =
+                self.call_user_function(&function.name, &function, std::slice::from_ref(&item))?;
+            Ok(accepted.is_truthy())
+        })
     }
 
     /// `reduce(list, function)`, `reduce(list, function, start)` and the
@@ -5181,14 +5166,20 @@ impl Vm {
                 // `xs.map(f)` is the method spelling of the higher-order builtin,
                 // and a list is the one receiver that is not an object and still
                 // has a method. Every other receiver is still the error below.
-                if method == "map" {
-                    if let Some(ValueKind::List(items)) = this.kind_ref() {
-                        let function = stdlib::map_function(&args)
-                            .map_err(|message| Error::Runtime(message, self.span()))?;
-                        return self.profile_builtin_scope("map", |vm| {
-                            vm.apply_map(items.as_slice(), function)
-                        });
-                    }
+                if method == "map" && matches!(this.kind_ref(), Some(ValueKind::List(_))) {
+                    let function = stdlib::map_function(&args)
+                        .map_err(|message| Error::Runtime(message, self.span()))?
+                        .clone();
+                    return self.profile_builtin_scope("map", move |vm| {
+                        let span = vm.span();
+                        this.into_mapped_at(span, |item| {
+                            vm.call_user_function(
+                                &function.name,
+                                &function,
+                                std::slice::from_ref(&item),
+                            )
+                        })
+                    });
                 }
                 return Err(Error::Runtime(
                     format!(
@@ -5286,14 +5277,22 @@ impl Vm {
                     // bound to a list and called as `list.map(f)` is `list_map`
                     // with one argument, and stays the refusal that says so.
                     if method == "map" {
-                        let receiver = self.get_var(&name);
-                        if let Some(ValueKind::List(items)) =
-                            receiver.as_ref().and_then(Value::kind_ref)
-                        {
+                        let receiver = self
+                            .get_var(&name)
+                            .filter(|value| matches!(value.kind_ref(), Some(ValueKind::List(_))));
+                        if let Some(receiver) = receiver {
                             let function = stdlib::map_function(&args)
-                                .map_err(|message| Error::Runtime(message, self.span()))?;
-                            return self.profile_builtin_scope("map", |vm| {
-                                vm.apply_map(items.as_slice(), function)
+                                .map_err(|message| Error::Runtime(message, self.span()))?
+                                .clone();
+                            return self.profile_builtin_scope("map", move |vm| {
+                                let span = vm.span();
+                                receiver.into_mapped_at(span, |item| {
+                                    vm.call_user_function(
+                                        &function.name,
+                                        &function,
+                                        std::slice::from_ref(&item),
+                                    )
+                                })
                             });
                         }
                     }

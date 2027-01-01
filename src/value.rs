@@ -10,7 +10,7 @@ use chrono::{NaiveDateTime, TimeDelta};
 
 use crate::bigint::BigInt;
 use crate::decimal::Decimal;
-use crate::intrusive::{TYPE_LIST, TYPE_RECORD};
+use crate::intrusive::{HeapRc, HeapWeak, TYPE_LIST, TYPE_RECORD};
 use indexmap::IndexMap;
 
 use crate::bytecode::Chunk;
@@ -1145,7 +1145,7 @@ pub fn range_has_next(current: f64, end: f64, step: f64) -> bool {
 /// than a machine word. It is deliberately not the type a program or the VM
 /// stores: a [`Value`] is one machine word, holding the three inline scalars
 /// (`Nothing`, `Number`, `YesNo`) directly and keeping every other variant in a
-/// [`ValueKind`] behind a tagged [`Arc<CycleCell>`] pointer. `ValueKind` exists
+/// [`ValueKind`] behind a tagged [`HeapRc<CycleCell>`] pointer. `ValueKind` exists
 /// so that variant data has a home behind that pointer, and it also supplies the
 /// owned `kind()` snapshot callers match on.
 #[derive(Debug, Clone)]
@@ -1199,7 +1199,7 @@ pub enum ValueKind {
 /// cell carries the collector's link so a record/function cycle can be
 /// reclaimed without a tracing collector's root scan.
 ///
-/// The `PhantomData<Arc<CycleCell>>` field ties `Value`'s auto traits
+/// The `PhantomData<HeapRc<CycleCell>>` field ties `Value`'s auto traits
 /// (`Send`/`Sync`) to the `CycleCell` the raw tagged pointer reconstitutes.
 /// It is zero-sized, so it changes neither the eight-byte layout nor any
 /// encoding. The pointer is stored as `u64` and reconstituted to `Arc` only
@@ -1213,7 +1213,7 @@ pub enum ValueKind {
 /// non-finite value with a clean error. The custom [`Drop`] dismantles a deeply
 /// nested heap graph iteratively without recursing through the call stack; an
 /// inline scalar's drop is a no-op.
-pub struct Value(u64, PhantomData<Arc<CycleCell>>);
+pub struct Value(u64, PhantomData<HeapRc<CycleCell>>);
 
 const _: () = assert!(std::mem::size_of::<Value>() == 8);
 
@@ -1274,9 +1274,9 @@ impl Value {
         register_indirect_heap_node(pointer)
     }
 
-    fn encode_heap_arc(handle: Arc<CycleCell>) -> Value {
+    fn encode_heap_arc(handle: HeapRc<CycleCell>) -> Value {
         track_live_heap_node(&handle);
-        Value::from_word(Self::encode_heap_ptr(Arc::into_raw(handle)))
+        Value::from_word(Self::encode_heap_ptr(HeapRc::into_raw(handle)))
     }
 
     #[inline]
@@ -1322,31 +1322,31 @@ impl Value {
         }
     }
 
-    fn with_heap_arc<R>(&self, visit: impl FnOnce(&Arc<CycleCell>) -> R) -> Option<R> {
+    fn with_heap_arc<R>(&self, visit: impl FnOnce(&HeapRc<CycleCell>) -> R) -> Option<R> {
         let pointer = self.heap_ptr()?;
         // SAFETY: the handle is live, so reconstructing an `Arc` from its raw
         // pointer is valid; `ManuallyDrop` keeps the borrow from changing the
         // strong count.
-        let handle = unsafe { ManuallyDrop::new(Arc::from_raw(pointer)) };
+        let handle = unsafe { ManuallyDrop::new(HeapRc::from_raw(pointer)) };
         Some(visit(&handle))
     }
 
-    fn heap_arc(&self) -> Option<Arc<CycleCell>> {
+    fn heap_arc(&self) -> Option<HeapRc<CycleCell>> {
         let pointer = self.heap_ptr()?;
         record_rc_operation();
         // SAFETY: the handle is live; the explicit increment balances the
         // clone we hand back.
         unsafe {
-            Arc::increment_strong_count(pointer);
-            Some(Arc::from_raw(pointer))
+            HeapRc::increment_strong_count(pointer);
+            Some(HeapRc::from_raw(pointer))
         }
     }
 
-    fn take_heap_handle(&mut self) -> Option<Arc<CycleCell>> {
+    fn take_heap_handle(&mut self) -> Option<HeapRc<CycleCell>> {
         let pointer = self.heap_ptr()?;
         self.0 = TAG_NOTHING;
         // SAFETY: the caller gave up the handle stored in this value.
-        Some(unsafe { Arc::from_raw(pointer) })
+        Some(unsafe { HeapRc::from_raw(pointer) })
     }
 }
 
@@ -1356,7 +1356,7 @@ impl Clone for Value {
             record_rc_operation();
             // SAFETY: the source handle is alive, so incrementing its count is
             // a valid clone of the shared node.
-            unsafe { Arc::increment_strong_count(pointer) };
+            unsafe { HeapRc::increment_strong_count(pointer) };
         }
         Value::from_word(self.0)
     }
@@ -1365,11 +1365,11 @@ impl Clone for Value {
 /// Moves a child's backing handle out of its [`Value`] without running
 /// [`Value::drop`], so the dismantling loop owns every child. Inline scalars
 /// hold no heap node and answer `None`.
-fn take_handle(value: Value) -> Option<Arc<CycleCell>> {
+fn take_handle(value: Value) -> Option<HeapRc<CycleCell>> {
     let pointer = value.heap_ptr()?;
     std::mem::forget(value);
     // SAFETY: the value owned one strong handle and is not dropped again.
-    Some(unsafe { Arc::from_raw(pointer) })
+    Some(unsafe { HeapRc::from_raw(pointer) })
 }
 
 /// Releases the value graph without recursing through the call stack.
@@ -1387,7 +1387,7 @@ impl Drop for Value {
         };
         record_rc_operation();
         // SAFETY: this value owned one strong handle to the cell.
-        let handle = unsafe { Arc::from_raw(pointer) };
+        let handle = unsafe { HeapRc::from_raw(pointer) };
         let is_leaf = matches!(
             // SAFETY: this handle keeps the cell alive for the read.
             unsafe { &*handle.get() },
@@ -1411,13 +1411,13 @@ impl Drop for Value {
 
 /// Releases one owned value node, harvesting every child into an explicit work
 /// list instead of letting nested `Drop` glue recurse.
-fn dismantle(handle: Arc<CycleCell>) {
-    let mut work: Vec<Arc<CycleCell>> = vec![handle];
+fn dismantle(handle: HeapRc<CycleCell>) {
+    let mut work: Vec<HeapRc<CycleCell>> = vec![handle];
     while let Some(handle) = work.pop() {
         // `None` means another owner remains; consuming the handle released
         // this reference and the other owner will destroy the payload later.
-        let address = Arc::as_ptr(&handle);
-        let Some(cell) = Arc::into_inner(handle) else {
+        let address = HeapRc::as_ptr(&handle);
+        let Ok(cell) = HeapRc::into_inner(handle) else {
             continue;
         };
         let kind = cell.into_inner(address);
@@ -1520,7 +1520,7 @@ fn dismantle(handle: Arc<CycleCell>) {
 impl SmallList {
     /// Moves every item into `work` as a backing handle, leaving this list
     /// empty so its own destructor has nothing left to drop.
-    fn take_items_into(&mut self, work: &mut Vec<Arc<CycleCell>>) {
+    fn take_items_into(&mut self, work: &mut Vec<HeapRc<CycleCell>>) {
         if self.is_numeric() {
             let handle = unsafe {
                 let handle = std::ptr::read(&self.repr.numeric);
@@ -1950,31 +1950,49 @@ const SMALL_STRING_HEAP: u8 = 0xFE;
 /// capacity (24) rather than the capacity plus a discriminant. That matters:
 /// a [`SmallString`] is stored directly in [`ValueKind`], and a separate tag
 /// would grow *every* value's allocation, including a bare number's.
+/// The growable heap backing of a long [`SmallString`].
+///
+/// `SmallString` is a 24-byte slot, so the pointer, length and capacity fill
+/// the slot exactly on a 64-bit target. The heap marker lives in the top byte
+/// of the capacity word (capacities are far below 2^56) and never collides
+/// with a valid UTF-8 inline string, whose final byte cannot be `0xFE`.
+#[repr(C)]
+struct HeapText {
+    ptr: *mut u8,
+    len: usize,
+    cap: usize,
+}
+
+// SAFETY: a HeapText owns its byte buffer exactly like a `Vec<u8>`/`Box<str>`.
+// A shared `Value` only ever lends immutable `&str` views; mutation requires an
+// exclusive handle (`try_lock_exclusive`) or a copy-on-write clone, so moving or
+// sharing the bytes between threads is as sound as `Box<str>`.
+unsafe impl Send for HeapText {}
+unsafe impl Sync for HeapText {}
+
+const HEAP_CAP_MASK: usize = if usize::BITS == 64 {
+    usize::MAX >> 8
+} else {
+    usize::MAX
+};
+
 #[repr(C)]
 union SmallStringRepr {
     inline: [u8; SMALL_STRING_CAPACITY],
-    heap: std::mem::ManuallyDrop<Box<str>>,
+    heap: std::mem::ManuallyDrop<HeapText>,
 }
 
 /// A text value that keeps short UTF-8 strings inline instead of on the heap.
 ///
-/// A short string does not need the `String` buffer it used to own: the bytes
+/// A short string does not need a `String` buffer it used to own: the bytes
 /// fit in the [`ValueKind`] that is already allocated behind the [`Value`]
 /// handle, so the second allocation every `Value::Text` used to perform is
-/// gone. A string longer than [`SMALL_STRING_CAPACITY`] falls back to owning a
-/// `Box<str>`, so large text keeps the same storage it always had.
-///
-/// The storage is private so an inline value can only be built from valid UTF-8
-/// through the constructors below; that is what lets [`SmallString::as_str`]
-/// trust the live prefix. The inline variant only stores whole byte strings, so
-/// it never splits a multi-byte character: a string is inlined by byte length,
-/// and the bytes are copied verbatim.
+/// gone. A string longer than [`SMALL_STRING_CAPACITY`] falls back to a
+/// growable heap buffer, so unique-owner concatenation appends into the same
+/// allocation whenever capacity remains.
 pub struct SmallString {
     repr: SmallStringRepr,
 }
-
-// The heap marker lives in the last slot byte, past the fat `Box<str>` pointer.
-const _: () = assert!(std::mem::size_of::<Box<str>>() < SMALL_STRING_CAPACITY);
 
 impl SmallString {
     /// An empty inline string.
@@ -2004,34 +2022,60 @@ impl SmallString {
         }
     }
 
-    /// Moves `text` into the heap variant, writing the variant marker.
-    fn set_heap(&mut self, text: String) {
+    /// The pointer, length and capacity of the heap variant.
+    ///
+    /// # Safety
+    ///
+    /// Only call when [`SmallString::is_heap`] is true.
+    unsafe fn heap_parts(&self) -> (*mut u8, usize, usize) {
+        let heap: &HeapText = &self.repr.heap;
+        (heap.ptr, heap.len, heap.cap & HEAP_CAP_MASK)
+    }
+
+    /// Installs a growable heap allocation, writing the variant marker.
+    fn set_heap_vec(&mut self, mut bytes: Vec<u8>) {
+        let ptr = bytes.as_mut_ptr();
+        let len = bytes.len();
+        let cap = bytes.capacity();
+        std::mem::forget(bytes);
         let mut repr = SmallStringRepr {
-            heap: std::mem::ManuallyDrop::new(text.into_boxed_str()),
+            heap: std::mem::ManuallyDrop::new(HeapText { ptr, len, cap }),
         };
-        // The `Box<str>` initializes the pointer and length. Only the last byte
-        // is read to tell the variants apart, so the unused middle bytes are
-        // deliberately left uninitialized; the inline view is never read while
-        // this marker is set.
         unsafe {
-            let bytes = &mut repr as *mut SmallStringRepr as *mut u8;
-            *bytes.add(SMALL_STRING_CAPACITY - 1) = SMALL_STRING_HEAP;
+            let raw = &mut repr as *mut SmallStringRepr as *mut u8;
+            *raw.add(SMALL_STRING_CAPACITY - 1) = SMALL_STRING_HEAP;
         }
         self.repr = repr;
+    }
+
+    /// Moves `text` into the heap variant, writing the variant marker.
+    fn set_heap(&mut self, text: String) {
+        self.set_heap_vec(text.into_bytes());
+    }
+
+    /// Reconstructs the growable byte buffer, taking ownership out of `self`.
+    ///
+    /// # Safety
+    ///
+    /// Only call when [`SmallString::is_heap`] is true and the caller replaces
+    /// `self`'s representation before using it again.
+    unsafe fn take_heap_vec(&mut self) -> Vec<u8> {
+        let (ptr, len, cap) = self.heap_parts();
+        Vec::from_raw_parts(ptr, len, cap)
     }
 
     /// The text, whichever variant holds it.
     pub fn as_str(&self) -> &str {
         if self.is_heap() {
-            let text: &str = unsafe { &self.repr.heap };
-            text
+            let (ptr, len, _) = unsafe { self.heap_parts() };
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+            // Every constructor stores bytes from a `&str`/`String`, so the
+            // buffer is valid UTF-8 by construction.
+            debug_assert!(std::str::from_utf8(bytes).is_ok());
+            unsafe { std::str::from_utf8_unchecked(bytes) }
         } else {
             let len = self.inline_len();
             let bytes = unsafe { &self.repr.inline };
-            // Every constructor copies from a `&str`/`String`, so the live
-            // prefix is valid UTF-8 by construction. Check that invariant in
-            // debug builds and skip the redundant scan in release instead of
-            // adding an abort path to a core accessor.
             debug_assert!(
                 std::str::from_utf8(&bytes[..len]).is_ok(),
                 "inline text is copied from valid UTF-8"
@@ -2040,12 +2084,14 @@ impl SmallString {
         }
     }
 
+    /// A growable capacity for a long string, leaving spare room so the first
+    /// in-place concatenations need no reallocation.
+    fn capacity_for(len: usize) -> usize {
+        len.saturating_add((len / 2).max(16))
+    }
+
     /// Appends `text`, staying inline while the result fits and spilling to a
-    /// heap `Box<str>` once it does not.
-    ///
-    /// This is the allocation-free path short string construction takes: a
-    /// caller that knows the pieces of a short result can build it here instead
-    /// of assembling a `String` and then copying it into the value.
+    /// growable heap buffer once it does not.
     pub fn push_str(&mut self, text: &str) {
         if text.is_empty() {
             return;
@@ -2059,22 +2105,20 @@ impl SmallString {
                 }
                 return;
             }
+            let capacity = Self::capacity_for(total);
+            let mut bytes = Vec::with_capacity(capacity);
+            bytes.extend_from_slice(&unsafe { self.repr.inline }[..used]);
+            bytes.extend_from_slice(text.as_bytes());
+            self.set_heap_vec(bytes);
+            return;
         }
-        let mut owned = if self.is_heap() {
-            let boxed = unsafe {
-                let empty = std::mem::ManuallyDrop::new(Box::from(""));
-                std::mem::ManuallyDrop::into_inner(std::mem::replace(&mut self.repr.heap, empty))
-            };
-            let mut owned = String::from(boxed);
-            owned.reserve(text.len());
-            owned
-        } else {
-            let mut owned = String::with_capacity(self.as_str().len() + text.len());
-            owned.push_str(self.as_str());
-            owned
-        };
-        owned.push_str(text);
-        self.set_heap(owned);
+        let mut bytes = unsafe { self.take_heap_vec() };
+        let needed = bytes.len().saturating_add(text.len());
+        if needed > bytes.capacity() {
+            bytes.reserve(needed.saturating_sub(bytes.len()).max(16));
+        }
+        bytes.extend_from_slice(text.as_bytes());
+        self.set_heap_vec(bytes);
     }
 
     /// The concatenation of two pieces, inline when the result fits.
@@ -2095,7 +2139,8 @@ impl Clone for SmallString {
     fn clone(&self) -> Self {
         if self.is_heap() {
             let mut clone = Self::new();
-            clone.set_heap(self.as_str().to_string());
+            let bytes = self.as_str().as_bytes().to_vec();
+            clone.set_heap_vec(bytes);
             clone
         } else {
             Self {
@@ -2110,7 +2155,10 @@ impl Clone for SmallString {
 impl Drop for SmallString {
     fn drop(&mut self) {
         if self.is_heap() {
-            unsafe { std::mem::ManuallyDrop::drop(&mut self.repr.heap) };
+            unsafe {
+                let bytes = self.take_heap_vec();
+                drop(bytes);
+            }
         }
     }
 }
@@ -2150,8 +2198,11 @@ impl From<&str> for SmallString {
                 repr: SmallStringRepr { inline },
             }
         } else {
+            let capacity = Self::capacity_for(text.len());
+            let mut bytes = Vec::with_capacity(capacity);
+            bytes.extend_from_slice(text.as_bytes());
             let mut value = Self::new();
-            value.set_heap(text.to_string());
+            value.set_heap_vec(bytes);
             value
         }
     }
@@ -2178,11 +2229,15 @@ impl From<&String> for SmallString {
 impl From<SmallString> for String {
     fn from(mut text: SmallString) -> Self {
         if text.is_heap() {
-            let boxed = unsafe {
-                let empty = std::mem::ManuallyDrop::new(Box::from(""));
-                std::mem::ManuallyDrop::into_inner(std::mem::replace(&mut text.repr.heap, empty))
+            let bytes = unsafe { text.take_heap_vec() };
+            // The buffer now belongs to the `Vec`, so suppress `SmallString`'s
+            // destructor: leaving the heap marker set would drop the same
+            // allocation a second time.
+            text.repr = SmallStringRepr {
+                inline: [SMALL_STRING_PAD; SMALL_STRING_CAPACITY],
             };
-            String::from(boxed)
+            // SAFETY: the heap buffer always holds valid UTF-8.
+            unsafe { String::from_utf8_unchecked(bytes) }
         } else {
             text.as_str().to_string()
         }
@@ -2284,7 +2339,7 @@ enum NumericData {
 ///
 /// The buffer is the real storage: appending a `Value::Number` writes an
 /// `i64` or `f64` directly, so a list of 50,000 numbers owns one contiguous
-/// allocation rather than 50,000 `Arc<CycleCell>` element allocations. The
+/// allocation rather than 50,000 `HeapRc<CycleCell>` element allocations. The
 /// slice-based list API still has to be able to hand out `&[Value]`; the lazy
 /// [`OnceLock`] materialises that view at most once and is invalidated whenever
 /// the buffer is mutated through [`Shared::make_mut`].
@@ -2979,6 +3034,17 @@ impl SmallList {
         self.repr = Self::heap_repr(Shared::new_typed(grown, TYPE_LIST));
     }
 
+    /// Promotes this list's backing storage handles to shared atomic counting.
+    pub(crate) fn promote_storage(&self) {
+        if self.is_numeric() {
+            let items: &Shared<NumericList> = unsafe { &self.repr.numeric };
+            items.promote();
+        } else if self.is_heap() {
+            let items: &Shared<Vec<Value>> = unsafe { &self.repr.heap };
+            items.promote();
+        }
+    }
+
     /// The heap item buffer, when this list is backed by one and this handle is
     /// the only owner of it.
     ///
@@ -3089,6 +3155,70 @@ impl SmallList {
             return self;
         }
         Self::from_values(self.as_slice().iter().skip(count).cloned())
+    }
+    /// Replaces the item at `index`, writing in place when this list owns its
+    /// storage uniquely and copying first when another binding shares it.
+    ///
+    /// Returns the displaced value. The caller has already checked the bounds.
+    pub fn set_index(&mut self, index: usize, value: Value) -> Option<Value> {
+        if index >= self.len() {
+            return None;
+        }
+        if self.is_numeric() {
+            let items: &mut Shared<NumericList> = unsafe { &mut self.repr.numeric };
+            if let Some(number) = value.as_number() {
+                let numeric = Shared::make_mut(items);
+                match &mut numeric.data {
+                    NumericData::Ints(ints) => {
+                        if let Some(integer) = exact_i64(number) {
+                            numeric.materialized.take();
+                            let old = std::mem::replace(&mut ints[index], integer);
+                            return Some(Value::Number(old as f64));
+                        }
+                    }
+                    NumericData::Floats(floats) => {
+                        numeric.materialized.take();
+                        let old = std::mem::replace(&mut floats[index], number);
+                        return Some(Value::Number(old));
+                    }
+                }
+            }
+            // The replacement is not an integer fitting the compact buffer
+            // (or not a number at all): rebuild as boxed values once.
+            let items: &mut Shared<NumericList> = unsafe { &mut self.repr.numeric };
+            let numeric = Shared::make_mut(items);
+            let (old, mut values) = match &mut numeric.data {
+                NumericData::Ints(ints) => {
+                    let old = Value::Number(ints[index] as f64);
+                    let values: Vec<Value> = ints
+                        .iter()
+                        .map(|&number| Value::Number(number as f64))
+                        .collect();
+                    (old, values)
+                }
+                NumericData::Floats(floats) => {
+                    let old = Value::Number(floats[index]);
+                    let values: Vec<Value> =
+                        floats.iter().map(|&number| Value::Number(number)).collect();
+                    (old, values)
+                }
+            };
+            values[index] = value;
+            self.drop_repr();
+            self.repr = Self::heap_repr(Shared::new_typed(values, TYPE_LIST));
+            return Some(old);
+        }
+        if self.is_heap() {
+            let items: &mut Shared<Vec<Value>> = unsafe { &mut self.repr.heap };
+            return Some(std::mem::replace(
+                &mut Shared::make_mut(items)[index],
+                value,
+            ));
+        }
+        let inline = unsafe { &mut self.repr.inline };
+        let old = unsafe { inline.items[index].assume_init_read() };
+        inline.items[index].write(value);
+        Some(old)
     }
 }
 
@@ -3272,8 +3402,8 @@ impl Value {
         if self.heap_ptr().is_some() {
             let kind = self.kind();
             let previous = self.take_heap_handle();
-            let fresh = Arc::new(CycleCell::new(kind));
-            self.0 = Value::encode_heap_ptr(Arc::into_raw(fresh));
+            let fresh = HeapRc::new(CycleCell::new(kind));
+            self.0 = Value::encode_heap_ptr(HeapRc::into_raw(fresh));
             drop(previous);
             return KindMut {
                 value: self,
@@ -3286,6 +3416,317 @@ impl Value {
         KindMut {
             value: self,
             inline: Some(kind),
+        }
+    }
+
+    /// Mutates this value's payload in place when it is the only strong
+    /// handle, keeping the existing node and its tracking intact.
+    ///
+    /// The exclusive write bit prevents a weak handle from upgrading and
+    /// observing the cell while it is being rewritten. `None` means another
+    /// strong handle exists; the caller then follows the copy-on-write path.
+    fn with_unique_kind_mut<R>(&mut self, mutate: impl FnOnce(&mut ValueKind) -> R) -> Option<R> {
+        let pointer = self.heap_ptr()?;
+        // SAFETY: this value owns one strong handle, so reconstructing the
+        // handle without taking ownership is valid for the lifetime of the lock.
+        let handle = unsafe { ManuallyDrop::new(HeapRc::from_raw(pointer)) };
+        let guard = handle.try_lock_exclusive_guard()?;
+        // SAFETY: the exclusive write bit proves no other strong handle exists
+        // and blocks weak upgrades until the guard is dropped.
+        let result = mutate(unsafe { &mut *(*pointer).get() });
+        drop(guard);
+        let cycle_capable = self.with_kind(is_cycle_node);
+        let address = self.heap_address();
+        let _ = self.with_heap_arc(register_cycle_node);
+        if cycle_capable {
+            mark_cycle_candidate_at(address);
+        }
+        Some(result)
+    }
+
+    /// Appends `text` to a text value's buffer.
+    ///
+    /// A uniquely owned heap text extends its existing allocation without
+    /// allocating a new value node; shared text copies first through the
+    /// copy-on-write path in [`Value::kind_mut`]. Returns `false` when this
+    /// value is not text.
+    pub fn append_text(&mut self, text: &str) -> bool {
+        if self.as_text().is_none() {
+            return false;
+        }
+        if let Some(mutated) = self.with_unique_kind_mut(|kind| match kind {
+            ValueKind::Text(existing) => {
+                existing.push_str(text);
+                true
+            }
+            _ => false,
+        }) {
+            return mutated;
+        }
+        match &mut *self.kind_mut() {
+            ValueKind::Text(existing) => {
+                existing.push_str(text);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Appends another value's text to this text in place when this value is
+    /// its only owner. Returns `false` when either side is not text or when
+    /// the receiver is shared and must be concatenated copy-on-write by the
+    /// caller.
+    pub fn try_concat_text(&mut self, right: &Value) -> bool {
+        let Some(extra) = right.as_text() else {
+            return false;
+        };
+        self.with_unique_kind_mut(|kind| match kind {
+            ValueKind::Text(existing) => {
+                existing.push_str(extra);
+                true
+            }
+            _ => false,
+        })
+        .unwrap_or(false)
+    }
+
+    /// Replaces the item at `index` of a list, mutating in place when this
+    /// value uniquely owns its node and list storage.
+    ///
+    /// A shared list copies the node and storage before writing, so every alias
+    /// keeps the value it was bound to. Out-of-bounds indices and non-list
+    /// values are refused with a clean runtime error rather than a panic.
+    pub fn set_index(&mut self, index: usize, value: Value) -> Result<()> {
+        self.set_index_at(Span::unknown(), index, value)
+    }
+
+    /// [`Value::set_index`] with an explicit diagnostic span.
+    pub fn set_index_at(&mut self, span: Span, index: usize, value: Value) -> Result<()> {
+        let len = match self.as_list() {
+            Some(items) => items.len(),
+            None => {
+                return Err(Error::Runtime(
+                    "set_index requires a list".to_string(),
+                    span,
+                ))
+            }
+        };
+        if index >= len {
+            return Err(Error::Runtime(
+                format!(
+                    "Index {} is out of bounds: length is {}, {}",
+                    index,
+                    len,
+                    if len == 0 {
+                        "the list is empty, so it has no valid index".to_string()
+                    } else {
+                        format!("valid indexes are 0 to {}", len - 1)
+                    }
+                ),
+                span,
+            ));
+        }
+        let inserted = if is_cycle_value(&value) {
+            Some(cycle_node_address(&value))
+        } else {
+            None
+        };
+        let mut staged = Some(value);
+        let displaced = match self.with_unique_kind_mut(|kind| match kind {
+            ValueKind::List(items) => {
+                items.set_index(index, staged.take().expect("list checked above"))
+            }
+            _ => None,
+        }) {
+            Some(result) => result,
+            None => {
+                let value = staged.take().expect("list checked above");
+                match &mut *self.kind_mut() {
+                    ValueKind::List(items) => items.set_index(index, value),
+                    _ => None,
+                }
+            }
+        };
+        if let Some(address) = inserted {
+            note_graph_mutation_at(Some(address));
+        }
+        note_released_optional(displaced);
+        Ok(())
+    }
+
+    /// Extracts a uniquely owned list's storage, leaving an inline empty list
+    /// placeholder in the owning node so the node itself can be reused.
+    ///
+    /// The shell node is marked detached before the exclusive lock is released
+    /// and stays detached until [`Value::put_unique_list_items`] restores the
+    /// list, so a concurrent weak upgrade observes `None` instead of the
+    /// temporary empty placeholder and cannot turn the restore into a copy.
+    pub(crate) fn take_unique_list_items(&mut self) -> Option<SmallList> {
+        let pointer = self.heap_ptr()?;
+        // SAFETY: this value owns one strong handle, so reconstructing the
+        // handle without taking ownership is valid for the lifetime of the lock.
+        let handle = unsafe { ManuallyDrop::new(HeapRc::from_raw(pointer)) };
+        let guard = handle.try_lock_exclusive_guard()?;
+        // SAFETY: the exclusive lock proves no other strong handle or weak
+        // upgrade can reach the cell while this borrow is live.
+        let kind = unsafe { &mut *(*pointer).get() };
+        let ValueKind::List(items) = kind else {
+            return None;
+        };
+        // Publish the detached state while the write bit still blocks weak
+        // upgrades, so there is no window where the empty shell is visible.
+        handle.header().set_detached(true);
+        let taken = std::mem::replace(items, SmallList::from_values(std::iter::empty()));
+        drop(guard);
+        Some(taken)
+    }
+
+    /// Restores a list into a node that [`Value::take_unique_list_items`] left
+    /// holding an empty placeholder.
+    pub(crate) fn put_unique_list_items(
+        &mut self,
+        items: SmallList,
+    ) -> std::result::Result<(), SmallList> {
+        let Some(pointer) = self.heap_ptr() else {
+            return Err(items);
+        };
+        // SAFETY: this value owns one strong handle, so reconstructing the
+        // handle without taking ownership is valid for the lifetime of the lock.
+        let handle = unsafe { ManuallyDrop::new(HeapRc::from_raw(pointer)) };
+        let Some(guard) = handle.header().lock_detached_guard() else {
+            return Err(items);
+        };
+        // SAFETY: exclusive ownership was just re-established.
+        let kind = unsafe { &mut *(*pointer).get() };
+        if !matches!(kind, ValueKind::List(_)) {
+            handle.header().set_detached(false);
+            drop(guard);
+            return Err(items);
+        }
+        *kind = ValueKind::List(items);
+        // The write bit still excludes weak upgrades, so clearing the detached
+        // flag here cannot expose a half-restored shell.
+        handle.header().set_detached(false);
+        drop(guard);
+        let cycle_capable = self.with_kind(is_cycle_node);
+        let address = self.heap_address();
+        let _ = self.with_heap_arc(register_cycle_node);
+        if cycle_capable {
+            mark_cycle_candidate_at(address);
+        }
+        Ok(())
+    }
+
+    /// Maps every element of a list, reusing the list node and buffer in place
+    /// when this value is its only owner and copying for a shared handle.
+    ///
+    /// Errors are reported with [`Span::unknown`]. Callers that have a source
+    /// span should use [`Value::into_mapped_at`] instead.
+    pub fn into_mapped<F>(self, f: F) -> Result<Value>
+    where
+        F: FnMut(Value) -> Result<Value>,
+    {
+        self.into_mapped_at(Span::unknown(), f)
+    }
+
+    /// Maps every element of a list, reusing the list node and buffer in place
+    /// when this value is its only owner and copying for a shared handle.
+    ///
+    /// The type-mismatch refusal names `span`, so an engine wiring this call
+    /// into `map` reports the call site rather than an unknown location.
+    pub fn into_mapped_at<F>(mut self, span: Span, mut f: F) -> Result<Value>
+    where
+        F: FnMut(Value) -> Result<Value>,
+    {
+        let Some(mut items) = self.take_unique_list_items() else {
+            let items = match self.into_kind() {
+                ValueKind::List(items) => items,
+                _ => {
+                    return Err(Error::Runtime(
+                        "map requires a list and a function".to_string(),
+                        span,
+                    ))
+                }
+            };
+            let mut mapped = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                mapped.push(f(item.clone())?);
+            }
+            return Ok(Value::list(mapped));
+        };
+        let len = items.len();
+        for index in 0..len {
+            let item = items
+                .value_at(index)
+                .expect("the index is within the list's current length");
+            let mapped = f(item)?;
+            items.set_index(index, mapped);
+        }
+        match self.put_unique_list_items(items) {
+            Ok(()) => Ok(self),
+            Err(items) => Ok(Value::list(items.to_vec())),
+        }
+    }
+
+    /// Filters a list, compacting the existing buffer in place when this value
+    /// is its only owner and copying for a shared handle.
+    ///
+    /// Errors are reported with [`Span::unknown`]. Callers that have a source
+    /// span should use [`Value::into_filtered_at`] instead.
+    pub fn into_filtered<F>(self, predicate: F) -> Result<Value>
+    where
+        F: FnMut(Value) -> Result<bool>,
+    {
+        self.into_filtered_at(Span::unknown(), predicate)
+    }
+
+    /// Filters a list, compacting the existing buffer in place when this value
+    /// is its only owner and copying for a shared handle.
+    ///
+    /// The type-mismatch refusal names `span`, so an engine wiring this call
+    /// into `filter` reports the call site rather than an unknown location.
+    pub fn into_filtered_at<F>(mut self, span: Span, mut predicate: F) -> Result<Value>
+    where
+        F: FnMut(Value) -> Result<bool>,
+    {
+        let Some(mut items) = self.take_unique_list_items() else {
+            let items = match self.into_kind() {
+                ValueKind::List(items) => items,
+                _ => {
+                    return Err(Error::Runtime(
+                        "filter requires a list and a function".to_string(),
+                        span,
+                    ))
+                }
+            };
+            let mut kept = Vec::new();
+            for item in items.iter() {
+                if predicate(item.clone())? {
+                    kept.push(item.clone());
+                }
+            }
+            return Ok(Value::list(kept));
+        };
+        let len = items.len();
+        let mut write = 0usize;
+        for index in 0..len {
+            let item = items
+                .value_at(index)
+                .expect("the index is within the list's current length");
+            if predicate(item)? {
+                if write != index {
+                    let original = items
+                        .value_at(index)
+                        .expect("the index is within the list's current length");
+                    items.set_index(write, original);
+                }
+                write += 1;
+            }
+        }
+        let items = items.into_taken(write);
+        match self.put_unique_list_items(items) {
+            Ok(()) => Ok(self),
+            Err(items) => Ok(Value::list(items.to_vec())),
         }
     }
 
@@ -3333,7 +3774,7 @@ impl Value {
             ValueKind::Number(number) => Value::from_word(Value::encode_number(number)),
             ValueKind::YesNo(flag) => Value::from_word(TAG_YESNO | u64::from(flag)),
             other => {
-                let handle = Arc::new(CycleCell::new(other));
+                let handle = HeapRc::new(CycleCell::new(other));
                 Value::encode_heap_arc(handle)
             }
         }
@@ -3352,9 +3793,9 @@ impl Value {
         };
         // SAFETY: this value owned one strong handle; taking it and forgetting
         // the value transfers that handle to `handle` exactly once.
-        let handle = unsafe { Arc::from_raw(pointer) };
+        let handle = unsafe { HeapRc::from_raw(pointer) };
         std::mem::forget(self);
-        match Arc::try_unwrap(handle) {
+        match HeapRc::try_unwrap(handle) {
             Ok(kind) => {
                 // Taking the variant out skips the node's own `Drop`, so record
                 // any child edge that will outlive it as a purple root first.
@@ -3378,6 +3819,94 @@ impl Value {
     #[doc(hidden)]
     pub fn register_cycle_candidate(&self) {
         let _ = self.with_heap_arc(register_cycle_node);
+    }
+
+    /// Whether this value's heap header has already been promoted to shared
+    /// atomic counting.
+    #[cfg(test)]
+    pub(crate) fn is_promoted_for_test(&self) -> bool {
+        self.with_heap_arc(|node| node.header().is_promoted_for_test())
+            .unwrap_or(false)
+    }
+
+    /// Promotes every heap node and shared container reachable from this value
+    /// to atomic shared counting.
+    ///
+    /// This is the explicit Send boundary: a value handed to another thread
+    /// (through `channel`, `parallel`, or a host thread) must have all of its
+    /// reference counts promoted before the other thread can touch them. A
+    /// unique isolated subgraph still moves as one handle without copying; its
+    /// counts simply switch from local non-atomic loads/stores to atomic RMWs.
+    pub fn promote_for_send(&self) {
+        let mut stack: Vec<Value> = vec![self.clone()];
+        let mut visited: HashSet<usize> = HashSet::new();
+        while let Some(value) = stack.pop() {
+            let Some(pointer) = value.heap_ptr() else {
+                continue;
+            };
+            if !visited.insert(pointer as usize) {
+                continue;
+            }
+            let _ = value.with_heap_arc(|node| node.promote());
+            value.with_kind(|kind| match kind {
+                ValueKind::Record(fields) => {
+                    fields.promote();
+                    for child in fields.values() {
+                        stack.push(child.clone());
+                    }
+                }
+                ValueKind::Object(object) => {
+                    object.fields.promote();
+                    for child in object.fields.values() {
+                        stack.push(child.clone());
+                    }
+                }
+                ValueKind::List(items) => {
+                    items.promote_storage();
+                    if !items.is_numeric() {
+                        for child in items.iter() {
+                            stack.push(child.clone());
+                        }
+                    }
+                }
+                ValueKind::Function(function) => {
+                    // A `CapturedScope` (and the `function.captured` /
+                    // `module_scope` lists holding it) is a `std::sync::Arc`
+                    // over an `IndexMap<String, Value>`, not a `Shared`/`HeapRc`
+                    // container with an intrusive local header, so its own
+                    // storage is already atomic and only the child values need
+                    // promotion.
+                    for scope in function.captured.iter() {
+                        for child in scope.values() {
+                            stack.push(child.clone());
+                        }
+                    }
+                    if let Some(scope) = &function.module_scope {
+                        for child in scope.values() {
+                            stack.push(child.clone());
+                        }
+                    }
+                    if let Some(cache) = function.cache.get() {
+                        let entries = {
+                            let cache = cache
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            cache.entries().to_vec()
+                        };
+                        for (args, entry) in entries {
+                            for arg in args {
+                                stack.push(arg);
+                            }
+                            stack.push(entry.value);
+                            for child in entry.frame.values() {
+                                stack.push(child.clone());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            });
+        }
     }
 
     /// The `nothing` value.
@@ -3513,7 +4042,22 @@ impl Value {
         } else {
             None
         };
-        let appended = match &mut *self.kind_mut() {
+        let mut staged = Some(value);
+        let unique = self.with_unique_kind_mut(|kind| match kind {
+            ValueKind::List(items) => {
+                items.push(staged.take().expect("value staged for append"));
+                if let Some(address) = inserted {
+                    note_graph_mutation_at(Some(address));
+                }
+                true
+            }
+            _ => false,
+        });
+        if let Some(appended) = unique {
+            return appended;
+        }
+        let value = staged.take().expect("value not consumed by unique path");
+        match &mut *self.kind_mut() {
             ValueKind::List(items) => {
                 items.push(value);
                 if let Some(address) = inserted {
@@ -3522,8 +4066,7 @@ impl Value {
                 true
             }
             _ => false,
-        };
-        appended
+        }
     }
 
     /// Writes `value` to the field `name` of this record or object, copying the
@@ -3539,12 +4082,46 @@ impl Value {
         } else {
             None
         };
-        let displaced = match &mut *self.kind_mut() {
-            ValueKind::Record(fields) => Shared::make_mut(fields).insert(name.to_string(), value),
-            ValueKind::Object(object) => {
-                Shared::make_mut(&mut object.fields).insert(name.to_string(), value)
+        let mut staged = Some(value);
+        let unique = self.with_unique_kind_mut(|kind| {
+            let fields = match kind {
+                ValueKind::Record(fields) => fields,
+                ValueKind::Object(object) => &mut object.fields,
+                _ => return None,
+            };
+            let map = Shared::make_mut(fields);
+            let value = staged.take().expect("value staged for set_field");
+            if let Some(slot) = map.get_mut(name) {
+                Some(Some(std::mem::replace(slot, value)))
+            } else {
+                Some(map.insert(name.to_string(), value))
             }
-            _ => return false,
+        });
+        let displaced = match unique {
+            Some(Some(displaced)) => displaced,
+            Some(None) => return false,
+            None => {
+                let value = staged.take().expect("value not consumed by unique path");
+                match &mut *self.kind_mut() {
+                    ValueKind::Record(fields) => {
+                        let map = Shared::make_mut(fields);
+                        if let Some(slot) = map.get_mut(name) {
+                            Some(std::mem::replace(slot, value))
+                        } else {
+                            map.insert(name.to_string(), value)
+                        }
+                    }
+                    ValueKind::Object(object) => {
+                        let map = Shared::make_mut(&mut object.fields);
+                        if let Some(slot) = map.get_mut(name) {
+                            Some(std::mem::replace(slot, value))
+                        } else {
+                            map.insert(name.to_string(), value)
+                        }
+                    }
+                    _ => return false,
+                }
+            }
         };
         // Storing a cycle-capable value gives its node an outside handle. A
         // parked sweep records that address so it can re-seed liveness for the
@@ -3563,7 +4140,7 @@ impl Value {
 
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::{MutexGuard, Weak};
+use std::sync::MutexGuard;
 
 /// A cell whose contents only [`collect_cycles`] mutates through a shared
 /// handle.
@@ -3857,7 +4434,7 @@ impl Drop for KindMut<'_> {
 unsafe impl Send for CycleCell {}
 unsafe impl Sync for CycleCell {}
 
-// `Value` carries `PhantomData<Arc<CycleCell>>`, so its derived `Send`/`Sync`
+// `Value` carries `PhantomData<HeapRc<CycleCell>>`, so its derived `Send`/`Sync`
 // bounds are whatever `CycleCell` and `ValueKind` allow. Anchor those facts
 // here as compile-time checks: if a future payload stops being `Send`/`Sync`,
 // or `CycleCell` loses its justified manual impls, this fails to compile
@@ -3865,7 +4442,7 @@ unsafe impl Sync for CycleCell {}
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<CycleCell>();
-    assert_send_sync::<Arc<CycleCell>>();
+    assert_send_sync::<HeapRc<CycleCell>>();
     assert_send_sync::<ValueKind>();
     assert_send_sync::<Value>();
 };
@@ -3884,9 +4461,9 @@ const CYCLE_INLINE_NODES: usize = 1024;
 /// [`CYCLE_INLINE_NODES`] spills into a `Vec`; this only changes allocation
 /// behaviour at that point, not which values the collector can see.
 struct CycleNodes {
-    slots: [Option<Weak<CycleCell>>; CYCLE_INLINE_NODES],
+    slots: [Option<HeapWeak<CycleCell>>; CYCLE_INLINE_NODES],
     len: usize,
-    spill: Vec<Weak<CycleCell>>,
+    spill: Vec<HeapWeak<CycleCell>>,
     compact_at: usize,
 }
 
@@ -3900,7 +4477,7 @@ impl CycleNodes {
         }
     }
 
-    fn push(&mut self, node: Weak<CycleCell>) {
+    fn push(&mut self, node: HeapWeak<CycleCell>) {
         if self.len < CYCLE_INLINE_NODES {
             self.slots[self.len] = Some(node);
             self.len += 1;
@@ -3942,7 +4519,7 @@ impl CycleNodes {
         self.compact_at = self.spill.len().saturating_mul(2).max(CYCLE_INLINE_NODES);
     }
 
-    fn entries(&self) -> impl Iterator<Item = &Weak<CycleCell>> {
+    fn entries(&self) -> impl Iterator<Item = &HeapWeak<CycleCell>> {
         self.slots[..self.len]
             .iter()
             .filter_map(Option::as_ref)
@@ -4007,7 +4584,7 @@ static CYCLE_REGISTRIES: Mutex<Vec<Arc<RegistrySlot>>> = Mutex::new(Vec::new());
 /// collector: a cycle needs either a second node or a cycle-closing write, and
 /// both promote the staged node.
 struct ThreadCycleRegistry {
-    pending: Option<Weak<CycleCell>>,
+    pending: Option<HeapWeak<CycleCell>>,
     full: Option<Arc<RegistrySlot>>,
 }
 
@@ -4121,7 +4698,7 @@ thread_local! {
     /// the root pass, modelling a handle that appears between the snapshot and
     /// the write. Test-only, so production collection never pays for it.
     #[cfg(test)]
-    static LATE_COLLECTION_HANDLES: RefCell<Vec<Weak<CycleCell>>> =
+    static LATE_COLLECTION_HANDLES: RefCell<Vec<HeapWeak<CycleCell>>> =
         const { RefCell::new(Vec::new()) };
 
     /// Whether the next full registry sweep on this thread arms the overflow
@@ -4298,23 +4875,34 @@ fn is_cycle_node(kind: &ValueKind) -> bool {
 /// [`mark_cycle_candidate_at`]; see [`KindMut::drop`]. That is what keeps a
 /// cycle closed by a write visible even when no `note_released_value` call
 /// follows.
-fn register_cycle_node(node: &Arc<CycleCell>) {
+fn register_cycle_node(node: &HeapRc<CycleCell>) {
     if !is_cycle_node(unsafe { &*node.get() }) {
         return;
     }
     buffer_purple_root(node);
+    // One registry entry per live allocation is enough for every collector
+    // pass. Repeated in-place writes to the same node still re-buffer it as a
+    // purple root (the buffer deduplicates live addresses) and arm the next
+    // scan, but they must not push a fresh weak handle into the thread
+    // registry on every write.
+    if node.header().is_cycle_registered() {
+        return;
+    }
+    if !node.header().mark_cycle_registered() {
+        return;
+    }
     let _ = with_thread_registry(|registry| {
         if let Some(full) = &registry.full {
-            lock_cycle_registry(&full.nodes).push(Arc::downgrade(node));
+            lock_cycle_registry(&full.nodes).push(HeapRc::downgrade(node));
             return;
         }
         if registry.pending.is_none() {
-            registry.pending = Some(Arc::downgrade(node));
+            registry.pending = Some(HeapRc::downgrade(node));
             return;
         }
         promote_thread_registry(registry);
         if let Some(full) = &registry.full {
-            lock_cycle_registry(&full.nodes).push(Arc::downgrade(node));
+            lock_cycle_registry(&full.nodes).push(HeapRc::downgrade(node));
         }
     });
 }
@@ -4387,11 +4975,11 @@ fn is_cycle_value(value: &Value) -> bool {
         .unwrap_or(false)
 }
 
-fn cycle_weak(value: &Value) -> Option<Weak<CycleCell>> {
+fn cycle_weak(value: &Value) -> Option<HeapWeak<CycleCell>> {
     value
         .with_heap_arc(|node| {
             // SAFETY: the handle keeps the cell alive for the read.
-            is_cycle_node(unsafe { &*node.get() }).then(|| Arc::downgrade(node))
+            is_cycle_node(unsafe { &*node.get() }).then(|| HeapRc::downgrade(node))
         })
         .flatten()
 }
@@ -4402,7 +4990,7 @@ fn note_dropped_edge(value: &Value) {
     };
     let _ = value.with_heap_arc(|node| {
         // SAFETY: the handle keeps the cell alive for the read.
-        if !is_cycle_node(unsafe { &*node.get() }) || Arc::strong_count(node) <= 1 {
+        if !is_cycle_node(unsafe { &*node.get() }) || HeapRc::strong_count(node) <= 1 {
             return;
         }
         mark_cycle_candidate_at(Some(address));
@@ -4490,7 +5078,7 @@ fn note_dropped_node_edges(kind: &ValueKind) {
 /// whole collection keeps them alive across every bounded step and registry
 /// sweep that collection runs, matching a reader that persists until the
 /// collection returns.
-fn hold_late_handles() -> Vec<Arc<CycleCell>> {
+fn hold_late_handles() -> Vec<HeapRc<CycleCell>> {
     #[cfg(test)]
     {
         LATE_COLLECTION_HANDLES.with(|handles| {
@@ -4702,8 +5290,8 @@ fn full_registry_sweeps() -> usize {
 /// to `node` after the root pass but before the write, as a clone that appeared
 /// since the snapshot would.
 #[cfg(test)]
-fn expect_late_handle(node: &Arc<CycleCell>) {
-    LATE_COLLECTION_HANDLES.with(|handles| handles.borrow_mut().push(Arc::downgrade(node)));
+fn expect_late_handle(node: &HeapRc<CycleCell>) {
+    LATE_COLLECTION_HANDLES.with(|handles| handles.borrow_mut().push(HeapRc::downgrade(node)));
 }
 
 /// The address of the variant behind a value, used as the node's identity.
@@ -5125,19 +5713,19 @@ impl std::error::Error for CycleSweepError {}
 /// reference count dropped while still shared.
 #[derive(Default)]
 struct PurpleBuffer {
-    roots: std::collections::VecDeque<(usize, Weak<CycleCell>)>,
+    roots: std::collections::VecDeque<(usize, HeapWeak<CycleCell>)>,
     /// The live buffered node at each address.
     ///
     /// Keeping the weak handle, rather than only the address, lets an insert
     /// tell a duplicate of a live root from an address whose storage was freed
     /// and then reused by a new node: a dead weak is stale and must be replaced
     /// instead of treated as a duplicate.
-    addresses: HashMap<usize, Weak<CycleCell>>,
+    addresses: HashMap<usize, HeapWeak<CycleCell>>,
 }
 
 impl PurpleBuffer {
     /// Buffers `weak` at `address`, unless a live root already occupies it.
-    fn push(&mut self, address: usize, weak: Weak<CycleCell>) {
+    fn push(&mut self, address: usize, weak: HeapWeak<CycleCell>) {
         if let Some(existing) = self.addresses.get(&address) {
             if existing.strong_count() > 0 {
                 return;
@@ -5203,7 +5791,7 @@ impl PurpleBuffer {
     /// not erase that node's reservation. If the popped handle is dead and the
     /// address now maps to a live weak, the reservation belongs to the newer
     /// entry and is left alone.
-    fn forget_address(&mut self, address: usize, weak: &Weak<CycleCell>) {
+    fn forget_address(&mut self, address: usize, weak: &HeapWeak<CycleCell>) {
         let replaced = weak.strong_count() == 0
             && self
                 .addresses
@@ -5372,8 +5960,8 @@ fn lock_purple_buffer() -> MutexGuard<'static, PurpleBuffer> {
 /// Deduplication is what keeps a tight loop of writes to one node from growing
 /// the buffer without bound. An address is dropped from the set when its entry
 /// is popped, so a later node that reuses the address is buffered again.
-fn buffer_purple_root(node: &Arc<CycleCell>) {
-    let address = Arc::as_ptr(node) as *const () as usize;
+fn buffer_purple_root(node: &HeapRc<CycleCell>) {
+    let address = HeapRc::as_ptr(node) as *const () as usize;
     #[cfg(test)]
     let _parallel_test_guard = if IN_CYCLE_TEST.with(|flag| flag.get()) {
         None
@@ -5390,7 +5978,7 @@ fn buffer_purple_root(node: &Arc<CycleCell>) {
     };
     note_graph_mutation_at(Some(address));
     let mut buffer = lock_purple_buffer();
-    buffer.push(address, Arc::downgrade(node));
+    buffer.push(address, HeapRc::downgrade(node));
 }
 
 /// How many purple roots are still waiting for a bounded sweep step.
@@ -5403,7 +5991,7 @@ pub fn purple_roots_buffered() -> usize {
 /// Returns the roots whose node is still alive and the count whose storage was
 /// already freed. A dead root is normal — its node left the cycle before the
 /// step ran — so it is skipped rather than treated as a failure.
-fn take_purple_roots(limit: usize) -> (Vec<Arc<CycleCell>>, usize) {
+fn take_purple_roots(limit: usize) -> (Vec<HeapRc<CycleCell>>, usize) {
     let mut buffer = lock_purple_buffer();
     let take = buffer.roots.len().min(limit);
     let mut batch = Vec::with_capacity(take);
@@ -5458,11 +6046,11 @@ struct PendingSweep {
     /// no longer prove any node unreachable; the sweep stops rather than clear.
     leak_all: bool,
     /// Snapshot nodes, in expansion order. Grows only during [`SweepPhase::Expand`].
-    nodes: Vec<Arc<CycleCell>>,
+    nodes: Vec<HeapRc<CycleCell>>,
     /// Addresses already admitted to `nodes`, so shared edges expand once.
     seen: HashSet<usize>,
     /// Gray stack of nodes whose outgoing edges have not been expanded yet.
-    reachable: Vec<Arc<CycleCell>>,
+    reachable: Vec<HeapRc<CycleCell>>,
     /// Containers whose edges the expansion already walked.
     walked_containers: HashSet<usize>,
     /// Snapshot node address to its position in `nodes`.
@@ -5493,10 +6081,10 @@ struct PendingSweep {
 
 impl PendingSweep {
     /// Starts a component sweep from `seeds`.
-    fn new(seeds: Vec<Arc<CycleCell>>) -> Self {
+    fn new(seeds: Vec<HeapRc<CycleCell>>) -> Self {
         let mut seen = HashSet::with_capacity(seeds.len());
         for node in &seeds {
-            seen.insert(Arc::as_ptr(node) as *const () as usize);
+            seen.insert(HeapRc::as_ptr(node) as *const () as usize);
         }
         Self {
             phase: SweepPhase::Expand,
@@ -5601,7 +6189,7 @@ impl PendingSweep {
                         // phase runs.
                         let mut index = HashMap::with_capacity(self.nodes.len());
                         for (position, node) in self.nodes.iter().enumerate() {
-                            index.insert(Arc::as_ptr(node) as *const () as usize, position);
+                            index.insert(HeapRc::as_ptr(node) as *const () as usize, position);
                         }
                         self.index = index;
                         self.internal = vec![0usize; self.nodes.len()];
@@ -5702,7 +6290,7 @@ impl PendingSweep {
                     // subtracted is either named by the program or held by a
                     // container the collector does not own. Both mean "do not
                     // collect": only the unmarked nodes are garbage.
-                    let outside = Arc::strong_count(&self.nodes[position]) as isize
+                    let outside = HeapRc::strong_count(&self.nodes[position]) as isize
                         - self.internal[position] as isize
                         - 1;
                     if outside > 0 {
@@ -5815,7 +6403,7 @@ impl PendingSweep {
                     // below the expectation means fewer handles than the
                     // snapshot accounted for, which is still garbage, so it
                     // does not skip.
-                    if Arc::strong_count(&self.nodes[position]) > self.remaining[position] + 1 {
+                    if HeapRc::strong_count(&self.nodes[position]) > self.remaining[position] + 1 {
                         continue;
                     }
                     let Self {
@@ -5983,8 +6571,31 @@ fn collect_cycles_locked() {
     COLLECTION_PASSES.with(|passes| passes.set(passes.get() + 1));
     let _late_handles = hold_late_handles();
 
+    // An explicit collection is a full sweep, so gather every buffered root and
+    // any parked change together with the registry into one snapshot. Draining
+    // the purple buffer one component at a time makes a chain of live records
+    // that registered each link quadratic: every root re-walks the suffix below
+    // it. One union snapshot expands each connected component once.
+    let mut seeds = take_all_purple_roots();
+    if let Some(parked) = lock_pending_sweep().take() {
+        seeds.extend(parked.nodes);
+    }
+    // A dropped candidate is still in its thread's registry, so the snapshot
+    // below covers every overflow raised before it. Consuming the flag first
+    // loses nothing and leaves an overflow raised while the sweep runs set, so
+    // the next collection repeats the sweep instead of silently dropping it.
+    let _ = PURPLE_OVERFLOWED.swap(false, Ordering::SeqCst);
+    full_registry_and_roots_sweep_locked(seeds);
+    // A write that ran while the sweep advanced (a concurrent host mutation or
+    // the test's interleaved hook) can have buffered fresh roots after the
+    // union snapshot was taken. Drain those through bounded steps so the
+    // end-of-run pass still leaves the buffer empty and reclaims any cycle
+    // those writes closed.
     let mut stalled_steps = 0usize;
     loop {
+        if purple_roots_buffered() == 0 && lock_pending_sweep().is_none() {
+            break;
+        }
         let report = purple_sweep_step_locked();
         #[cfg(test)]
         run_interleaved_mutation_between_steps();
@@ -5995,9 +6606,6 @@ fn collect_cycles_locked() {
         {
             stalled_steps += 1;
             if stalled_steps >= MAX_STALLED_DRAIN_STEPS {
-                // A carried sweep that never records a node visit cannot make
-                // progress; drop it and let the unconditional registry sweep
-                // below reclaim whatever it was holding.
                 let parked = lock_pending_sweep().take();
                 drop(parked);
                 break;
@@ -6009,15 +6617,21 @@ fn collect_cycles_locked() {
             break;
         }
     }
-    // A dropped candidate is still in its thread's registry, so the snapshot
-    // below covers every overflow raised before it. Consuming the flag first
-    // loses nothing and leaves an overflow raised while the sweep runs set, so
-    // the next collection repeats the sweep instead of silently dropping it.
-    let _ = PURPLE_OVERFLOWED.swap(false, Ordering::SeqCst);
-    full_registry_sweep_locked();
     // The buffer is drained and the registry swept, so any bounded step's
     // deferred work on any thread is finished.
     FULL_DRAIN_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Takes every buffered purple root whose node is still alive and empties the
+/// buffer. Dead roots need no sweep; their storage is already gone.
+fn take_all_purple_roots() -> Vec<HeapRc<CycleCell>> {
+    let mut buffer = lock_purple_buffer();
+    let drained = std::mem::take(&mut *buffer);
+    drained
+        .roots
+        .into_iter()
+        .filter_map(|(_, weak)| weak.upgrade())
+        .collect()
 }
 
 /// Takes one bounded step over the purple buffer.
@@ -6094,19 +6708,34 @@ fn collect_cycles_step_locked() -> PurpleSweepReport {
 /// Sweeps every registered cycle node, the backstop for a candidate set that
 /// could not see the whole graph.
 fn full_registry_sweep_locked() {
+    full_registry_and_roots_sweep_locked(Vec::new());
+}
+
+/// Sweeps every registered cycle node together with `seeds` in one snapshot.
+///
+/// Seeds may also name nodes that were never registered (a constructed member
+/// or a cycle created through the raw-map test escape hatch), so an explicit
+/// collection cannot rely on the registry alone.
+fn full_registry_and_roots_sweep_locked(seeds: Vec<HeapRc<CycleCell>>) {
     #[cfg(test)]
     FULL_REGISTRY_SWEEPS.with(|sweeps| sweeps.set(sweeps.get() + 1));
     let mut seen = HashSet::new();
-    let mut nodes: Vec<Arc<CycleCell>> = Vec::new();
+    let mut nodes: Vec<HeapRc<CycleCell>> = Vec::new();
+    for node in seeds {
+        let address = HeapRc::as_ptr(&node) as *const () as usize;
+        if seen.insert(address) {
+            nodes.push(node);
+        }
+    }
     let registries = live_cycle_registries();
     for registry in registries {
-        let snapshot: Vec<Weak<CycleCell>> = {
+        let snapshot: Vec<HeapWeak<CycleCell>> = {
             let registry = lock_cycle_registry(&registry.nodes);
             registry.entries().cloned().collect()
         };
         for weak in snapshot {
             if let Some(node) = weak.upgrade() {
-                let address = Arc::as_ptr(&node) as *const () as usize;
+                let address = HeapRc::as_ptr(&node) as *const () as usize;
                 if seen.insert(address) {
                     nodes.push(node);
                 }
@@ -6134,7 +6763,7 @@ fn full_registry_sweep_locked() {
 /// trial deletion itself is [`PendingSweep`]'s resumable state machine; this
 /// driver runs it to completion for the one-shot registry backstop, where the
 /// phase deliberately pays O(live).
-fn sweep_cycle_roots(nodes: Vec<Arc<CycleCell>>) {
+fn sweep_cycle_roots(nodes: Vec<HeapRc<CycleCell>>) {
     if nodes.is_empty() {
         return;
     }
@@ -6255,7 +6884,7 @@ static NEXT_LIVE_NODE_ID: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug)]
 struct LiveHeapNode {
     id: u64,
-    weak: Weak<CycleCell>,
+    weak: HeapWeak<CycleCell>,
 }
 
 /// Live `CycleCell` nodes tracked while the opt-in leak verifier is active.
@@ -6278,7 +6907,7 @@ fn next_live_node_id() -> u64 {
         .max(1)
 }
 
-fn track_live_heap_node(handle: &Arc<CycleCell>) {
+fn track_live_heap_node(handle: &HeapRc<CycleCell>) {
     if !LEAK_TRACKING_ENABLED.load(Ordering::Acquire) {
         return;
     }
@@ -6290,10 +6919,10 @@ fn track_live_heap_node(handle: &Arc<CycleCell>) {
         return;
     }
     live.insert(
-        Arc::as_ptr(handle) as usize,
+        HeapRc::as_ptr(handle) as usize,
         LiveHeapNode {
             id,
-            weak: Arc::downgrade(handle),
+            weak: HeapRc::downgrade(handle),
         },
     );
 }
@@ -7023,14 +7652,14 @@ mod cycle_registry_tests {
 
     /// The heap node behind a test value, for tests that observe strong/weak
     /// counts or drive the collector's registration directly.
-    fn heap_arc(value: &Value) -> Arc<CycleCell> {
+    fn heap_arc(value: &Value) -> HeapRc<CycleCell> {
         value.heap_arc().expect("the test value has a heap node")
     }
 
     /// Strong count without temporarily adding the helper's own handle.
     fn heap_strong_count(value: &Value) -> usize {
         value
-            .with_heap_arc(Arc::strong_count)
+            .with_heap_arc(HeapRc::strong_count)
             .expect("the test value has a heap node")
     }
 
@@ -7043,7 +7672,7 @@ mod cycle_registry_tests {
         let mut registry = CycleNodes::new();
         for _ in 0..5_000 {
             let value = Value::record(Fields::new());
-            registry.push(Arc::downgrade(&heap_arc(&value)));
+            registry.push(HeapRc::downgrade(&heap_arc(&value)));
             drop(value);
         }
 
@@ -7055,6 +7684,112 @@ mod cycle_registry_tests {
             dead <= CYCLE_INLINE_NODES * 2,
             "the registry kept {dead} dead handles after 5,000 dead records; it must compact the spill"
         );
+    }
+
+    /// Live weak handles registered for this thread, one address per entry.
+    ///
+    /// Repeated weak duplicates for the same live node show up as repeated
+    /// addresses, which is what the dedup regression test pins.
+    fn live_registry_addresses() -> Vec<usize> {
+        with_thread_registry(|registry| {
+            let mut addresses = Vec::new();
+            if let Some(pending) = &registry.pending {
+                if pending.strong_count() > 0 {
+                    addresses.push(pending.as_ptr() as usize);
+                }
+            }
+            if let Some(full) = &registry.full {
+                let nodes = lock_cycle_registry(&full.nodes);
+                for weak in nodes.entries() {
+                    if weak.strong_count() > 0 {
+                        addresses.push(weak.as_ptr() as usize);
+                    }
+                }
+            }
+            addresses
+        })
+        .unwrap_or_default()
+    }
+
+    #[test]
+    fn edge_repeated_unique_mutations_keep_registry_and_purple_buffer_bounded() {
+        let _serial = test_lock();
+        let _ = take_cycle_candidates();
+        let _collection = lock_cycle_collection();
+        collect_cycles_locked();
+        let before = live_registry_addresses();
+
+        let mut record = Value::record(Fields::from([("value".to_string(), Value::Number(0.0))]));
+        let record_address = cycle_node_address(&record);
+        for turn in 0..10_000 {
+            assert!(record.set_field("value", Value::Number(turn as f64)));
+        }
+        let after_record = live_registry_addresses();
+        assert_eq!(
+            after_record
+                .iter()
+                .filter(|&&address| address == record_address)
+                .count(),
+            1,
+            "10,000 in-place writes to one record must register exactly one weak handle"
+        );
+        let mut unique = after_record.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            after_record.len(),
+            "the thread registry must not contain duplicate live weak handles"
+        );
+        assert!(
+            after_record.len() <= before.len() + 2,
+            "repeated writes grew the live registry from {} to {}",
+            before.len(),
+            after_record.len()
+        );
+        assert!(
+            purple_roots_buffered() <= 4,
+            "repeated writes to one live node must not grow the purple buffer linearly, got {}",
+            purple_roots_buffered()
+        );
+
+        let mut list = Value::list(vec![Value::Number(1.0), Value::Number(2.0)]);
+        let list_address = cycle_node_address(&list);
+        for turn in 0..500 {
+            list = list
+                .into_mapped(|value| match value.kind() {
+                    ValueKind::Number(number) => Ok(Value::Number(number + f64::from(turn % 2))),
+                    other => panic!("expected number, got {other:?}"),
+                })
+                .expect("unique list map succeeds");
+        }
+        let after_list = live_registry_addresses();
+        assert_eq!(
+            after_list
+                .iter()
+                .filter(|&&address| address == list_address)
+                .count(),
+            1,
+            "500 transforms of one list must register exactly one weak handle"
+        );
+        assert!(
+            after_list.len() <= before.len() + 3,
+            "repeated list transforms grew the live registry from {} to {}",
+            before.len(),
+            after_list.len()
+        );
+        assert!(
+            purple_roots_buffered() <= 4,
+            "repeated list transforms must not grow the purple buffer linearly, got {}",
+            purple_roots_buffered()
+        );
+        let (_, mutations, _) = mutations_since(0);
+        assert!(
+            mutations.len() <= MUTATION_LOG_CAPACITY,
+            "the mutation journal must stay bounded after large mutation loops"
+        );
+        drop(record);
+        drop(list);
     }
 
     #[test]
@@ -7210,7 +7945,7 @@ mod cycle_registry_tests {
                 other => panic!("expected a record, got {other:?}"),
             }
         }
-        let watch = Arc::downgrade(&heap_arc(&record));
+        let watch = HeapRc::downgrade(&heap_arc(&record));
 
         assert!(
             has_cycle_candidates(),
@@ -7268,7 +8003,7 @@ mod cycle_registry_tests {
         for _ in 0..50_000 {
             deep = Value::list(vec![deep]);
         }
-        let watch = Arc::downgrade(&heap_arc(&deep));
+        let watch = HeapRc::downgrade(&heap_arc(&deep));
         let function = Value::Function(Box::new(
             FunctionValue::new(
                 "deep_memo".to_string(),
@@ -7346,7 +8081,7 @@ mod cycle_registry_tests {
             )
             .with_cache(4),
         ));
-        let watch = Arc::downgrade(&heap_arc(&function));
+        let watch = HeapRc::downgrade(&heap_arc(&function));
 
         // Close a one-node self cycle: the function's cache holds the function.
         if let ValueKind::Function(inner) = function.kind() {
@@ -7437,7 +8172,7 @@ mod cycle_registry_tests {
         // N is built raw (no automatic registration) so it can be registered
         // after M. It carries a self-cycle so it stays garbage but alive
         // through the pass that skips it.
-        let n = Value::encode_heap_arc(Arc::new(CycleCell::new(ValueKind::Record(
+        let n = Value::encode_heap_arc(HeapRc::new(CycleCell::new(ValueKind::Record(
             Shared::new_typed(Fields::new(), TYPE_RECORD),
         ))));
         let n_watch = match n.kind_ref() {
@@ -7493,7 +8228,7 @@ mod cycle_registry_tests {
         // release was noted but before the releasing scope drops its copy,
         // modeling a collector thread that interleaves at the worst moment.
         let record = Value::record(Fields::new());
-        let watch = Arc::downgrade(&heap_arc(&record));
+        let watch = HeapRc::downgrade(&heap_arc(&record));
         force_insert_record(&record, "self", record.clone());
 
         RELEASE_STEP_HOOK.with(|armed| armed.set(true));
@@ -7517,7 +8252,7 @@ mod cycle_registry_tests {
         assert_eq!(purple_roots_buffered(), 0);
 
         let record = Value::record(Fields::new());
-        let watch = Arc::downgrade(&heap_arc(&record));
+        let watch = HeapRc::downgrade(&heap_arc(&record));
         force_insert_record(&record, "self", record.clone());
         assert_eq!(
             heap_strong_count(&record),
@@ -7691,7 +8426,7 @@ mod cycle_registry_tests {
                         other => panic!("expected a record, got {other:?}"),
                     }
                 }
-                watches.push(Arc::downgrade(&heap_arc(&record)));
+                watches.push(HeapRc::downgrade(&heap_arc(&record)));
                 drop(record);
             }
             assert!(
@@ -7804,7 +8539,7 @@ mod cycle_registry_tests {
             let record = Value::record(Fields::new());
             force_insert_record(&record, "self", record.clone());
             record.register_cycle_candidate();
-            watches.push(Arc::downgrade(&heap_arc(&record)));
+            watches.push(HeapRc::downgrade(&heap_arc(&record)));
             drop(record);
         }
         let _ = take_cycle_candidates();
@@ -7857,7 +8592,7 @@ mod cycle_registry_tests {
             let record = Value::record(Fields::new());
             force_insert_record(&record, "self", record.clone());
             record.register_cycle_candidate();
-            watches.push(Arc::downgrade(&heap_arc(&record)));
+            watches.push(HeapRc::downgrade(&heap_arc(&record)));
             drop(record);
         }
         let _ = take_cycle_candidates();
@@ -7905,7 +8640,7 @@ mod cycle_registry_tests {
         // Build a self-cycle through the raw-map escape hatch so the watch is on
         // the node itself, not on a field map that a copy-on-write would replace.
         let inner = Value::record(Fields::new());
-        let watch = Arc::downgrade(&heap_arc(&inner));
+        let watch = HeapRc::downgrade(&heap_arc(&inner));
         force_insert_record(&inner, "self", inner.clone());
         inner.register_cycle_candidate();
 
@@ -8045,7 +8780,7 @@ mod cycle_registry_tests {
             for _ in 0..PURPLE_BUFFER_CAPACITY {
                 let node = Value::record(Fields::new());
                 let address = node.heap_address().expect("heap value");
-                buffer.push(address, Arc::downgrade(&heap_arc(&node)));
+                buffer.push(address, HeapRc::downgrade(&heap_arc(&node)));
                 nodes.push(node);
             }
         }
@@ -8078,7 +8813,7 @@ mod cycle_registry_tests {
             for _ in 0..PURPLE_BUFFER_CAPACITY {
                 let node = Value::record(Fields::new());
                 let address = node.heap_address().expect("heap value");
-                buffer.push(address, Arc::downgrade(&heap_arc(&node)));
+                buffer.push(address, HeapRc::downgrade(&heap_arc(&node)));
                 nodes.push(node);
             }
         }
@@ -8088,7 +8823,7 @@ mod cycle_registry_tests {
     /// Builds and drops a registered self-cycle without noting the release, so
     /// only the registry backstop can see it once its write-buffered root is
     /// drained. Returns the handle that observes whether its storage is freed.
-    fn unbuffered_orphan_cycle() -> Weak<CycleCell> {
+    fn unbuffered_orphan_cycle() -> HeapWeak<CycleCell> {
         let mut orphan = Value::record(Fields::new());
         {
             let mut write = orphan.kind_mut();
@@ -8101,7 +8836,7 @@ mod cycle_registry_tests {
                 other => panic!("expected a record, got {other:?}"),
             }
         }
-        let watch = Arc::downgrade(&heap_arc(&orphan));
+        let watch = HeapRc::downgrade(&heap_arc(&orphan));
         // Drain the write-buffered root while the binding still holds the
         // cycle; the plain drop below then releases it with no candidate note.
         collect_cycles_locked();
@@ -8223,7 +8958,7 @@ mod cycle_registry_tests {
                 other => panic!("expected a record, got {other:?}"),
             }
         }
-        let orphan_watch = Arc::downgrade(&heap_arc(&orphan));
+        let orphan_watch = HeapRc::downgrade(&heap_arc(&orphan));
 
         // Drain the write-buffered roots while both bindings still hold the
         // cycles, then buffer only the live one so the candidate set is
@@ -8283,7 +9018,7 @@ mod cycle_registry_tests {
         let _serial = test_lock();
         let dead = Value::record(Fields::new());
         let address = dead.heap_address().expect("heap value");
-        let dead_weak = Arc::downgrade(&heap_arc(&dead));
+        let dead_weak = HeapRc::downgrade(&heap_arc(&dead));
         drop(dead);
         assert!(
             dead_weak.upgrade().is_none(),
@@ -8291,7 +9026,7 @@ mod cycle_registry_tests {
         );
 
         let live = Value::record(Fields::new());
-        let live_weak = Arc::downgrade(&heap_arc(&live));
+        let live_weak = HeapRc::downgrade(&heap_arc(&live));
 
         let mut buffer = PurpleBuffer::default();
         buffer.push(address, dead_weak);
@@ -8351,7 +9086,7 @@ mod cycle_registry_tests {
             )
             .with_cache(4),
         ));
-        let watch = Arc::downgrade(&heap_arc(&function));
+        let watch = HeapRc::downgrade(&heap_arc(&function));
 
         let answer = Value::list(vec![function.clone(), Value::Number(1.0)]);
         if let ValueKind::Function(inner) = function.kind() {
@@ -8379,8 +9114,8 @@ mod cycle_registry_tests {
         let p = Value::record(Fields::new());
         force_insert_record(&b, "next", p.clone());
         force_insert_record(&p, "next", b.clone());
-        let b_watch = Arc::downgrade(&heap_arc(&b));
-        let p_watch = Arc::downgrade(&heap_arc(&p));
+        let b_watch = HeapRc::downgrade(&heap_arc(&b));
+        let p_watch = HeapRc::downgrade(&heap_arc(&p));
         let b_seed = b_watch.upgrade().expect("B is alive");
         drop(b);
         drop(p);
@@ -8537,9 +9272,9 @@ mod cycle_registry_tests {
     }
     /// Builds a cycle with `depth + 1` records, larger than one bounded step's
     /// node budget, and returns its top and a handle watching the bottom cell.
-    fn bounded_overflow_cycle(depth: usize) -> (Value, Weak<CycleCell>) {
+    fn bounded_overflow_cycle(depth: usize) -> (Value, HeapWeak<CycleCell>) {
         let mut root = Value::record(Fields::new());
-        let watch = Arc::downgrade(&heap_arc(&root));
+        let watch = HeapRc::downgrade(&heap_arc(&root));
         let bottom = root.clone();
         for _ in 0..depth {
             let mut parent = Value::record(Fields::new());
@@ -8603,9 +9338,9 @@ mod cycle_registry_tests {
     /// registering any intermediate node, so only the root the caller buffers
     /// is in the purple buffer. Returns `bottom` (whose cell is the cycle's
     /// observation point) and a weak handle to it.
-    fn raw_cycle_over_budget() -> (Value, Weak<CycleCell>) {
+    fn raw_cycle_over_budget() -> (Value, HeapWeak<CycleCell>) {
         let mut root = Value::record(Fields::new());
-        let watch = Arc::downgrade(&heap_arc(&root));
+        let watch = HeapRc::downgrade(&heap_arc(&root));
         let bottom = root.clone();
         for _ in 0..(PURPLE_SWEEP_NODE_BUDGET + 64) {
             let parent = Value::record(Fields::new());
@@ -8680,7 +9415,7 @@ mod cycle_registry_tests {
         drop(dead);
 
         let live = Value::record(Fields::new());
-        let live_watch = Arc::downgrade(&heap_arc(&live));
+        let live_watch = HeapRc::downgrade(&heap_arc(&live));
         force_insert_record(&live, "self", live.clone());
         live.register_cycle_candidate();
         assert_eq!(purple_roots_buffered(), 3);
@@ -8777,7 +9512,7 @@ mod cycle_registry_tests {
         buffer_purple_root(&heap_arc(&dead_b));
 
         let cycle = Value::record(Fields::new());
-        let watch = Arc::downgrade(&heap_arc(&cycle));
+        let watch = HeapRc::downgrade(&heap_arc(&cycle));
         force_insert_record(&cycle, "self", cycle.clone());
         buffer_purple_root(&heap_arc(&cycle));
 
@@ -9004,12 +9739,12 @@ mod representation_invariants_tests {
     fn edge_indirect_heap_values_round_trip_and_release_their_slot() {
         let _serial = lock_indirect_table_tests();
         let before = INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst);
-        let handle = Arc::new(CycleCell::new(ValueKind::Text(SmallString::from(
+        let handle = HeapRc::new(CycleCell::new(ValueKind::Text(SmallString::from(
             "fallback",
         ))));
-        let address = Arc::as_ptr(&handle) as usize;
+        let address = HeapRc::as_ptr(&handle) as usize;
         let value = Value::from_word(Value::encode_heap_ptr_with_mode(
-            Arc::into_raw(handle),
+            HeapRc::into_raw(handle),
             true,
         ));
         let index = indirect_heap_slot_index(address)
@@ -9056,12 +9791,12 @@ mod representation_invariants_tests {
 
         // The `into_kind` teardown suppresses `CycleCell::drop`, so it must
         // release the indirect slot itself.
-        let handle = Arc::new(CycleCell::new(ValueKind::Text(SmallString::from(
+        let handle = HeapRc::new(CycleCell::new(ValueKind::Text(SmallString::from(
             "consume",
         ))));
-        let address = Arc::as_ptr(&handle) as usize;
+        let address = HeapRc::as_ptr(&handle) as usize;
         let value = Value::from_word(Value::encode_heap_ptr_with_mode(
-            Arc::into_raw(handle),
+            HeapRc::into_raw(handle),
             true,
         ));
         indirect_heap_slot_index(address).expect("the consumed value occupies a slot");
@@ -9293,5 +10028,95 @@ mod representation_invariants_tests {
         let other = Value::list(vec![Value::Number(1.0)]);
         assert!(!list.ptr_eq(&other));
         assert!(!Value::Number(1.0).ptr_eq(&list));
+    }
+
+    #[test]
+    fn edge_unique_mutation_unwind_releases_exclusive_write_lock() {
+        let mut value = Value::list(vec![Value::Number(1.0)]);
+        let identity = value.heap_identity().expect("list has a heap node");
+        let panicked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            value.with_unique_kind_mut(|_| panic!("simulated in-place mutation panic"));
+        }))
+        .is_err();
+        assert!(panicked, "the simulated mutation should unwind");
+        let weak = cycle_weak(&value).expect("a list has a weak cycle handle");
+        assert!(
+            weak.upgrade().is_some(),
+            "an unwound mutation must clear WRITER_BIT so weak upgrades do not spin"
+        );
+        assert!(value.append(Value::Number(2.0)));
+        assert_eq!(
+            value.heap_identity(),
+            Some(identity),
+            "the node must be writable in place again after the guard unwinds"
+        );
+    }
+
+    #[test]
+    fn edge_list_take_put_detaches_shell_until_restore() {
+        let mut value = Value::list(vec![Value::Number(1.0), Value::Number(2.0)]);
+        let identity = value.heap_identity().expect("list has a heap node");
+        let weak = cycle_weak(&value).expect("a list has a weak cycle handle");
+
+        let items = value
+            .take_unique_list_items()
+            .expect("a unique list yields its storage");
+        assert_eq!(items.len(), 2);
+        assert!(
+            weak.upgrade().is_none(),
+            "a weak handle must not upgrade onto the detached empty shell"
+        );
+        std::thread::scope(|scope| {
+            let weak = &weak;
+            let upgraded = scope
+                .spawn(move || weak.upgrade().is_some())
+                .join()
+                .expect("the weak-upgrade probe thread should finish");
+            assert!(
+                !upgraded,
+                "another thread must not upgrade a weak handle onto the detached shell"
+            );
+        });
+        value
+            .put_unique_list_items(items)
+            .expect("restoring the detached shell succeeds");
+        assert_eq!(value.heap_identity(), Some(identity));
+        assert!(
+            weak.upgrade().is_some(),
+            "weak upgrades must work again once the shell is restored"
+        );
+
+        let mapped = value
+            .into_mapped(|item| {
+                assert!(
+                    weak.upgrade().is_none(),
+                    "the transform closure runs while the shell is detached"
+                );
+                Ok(item)
+            })
+            .expect("unique map succeeds");
+        assert_eq!(
+            mapped.heap_identity(),
+            Some(identity),
+            "the detached shell must be restored instead of copied"
+        );
+        assert!(
+            weak.upgrade().is_some(),
+            "weak upgrades must work again after the consuming transform completes"
+        );
+
+        let err_value = Value::list(vec![Value::Number(3.0)]);
+        let err_weak = cycle_weak(&err_value).expect("a list has a weak cycle handle");
+        let failed = err_value.into_mapped(|_| {
+            Err(Error::Runtime(
+                "simulated transform failure".to_string(),
+                Span::unknown(),
+            ))
+        });
+        assert!(failed.is_err(), "the simulated transform must fail");
+        assert!(
+            err_weak.upgrade().is_none(),
+            "a failed transform must drop the detached shell cleanly"
+        );
     }
 }

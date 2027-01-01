@@ -1352,3 +1352,97 @@ When executing any optimization phase, the agent must adhere to the following pr
   TMPDIR="$PWD/target/tmp" python3 scripts/bench_vs_rust.py \
     --rb "$PWD/target/release/rb" --runs 5
   ```
+
+### Phase 342: MEM-001 Layer 2 — Thread-Local Non-Atomic Rc, Send-Boundary Promotion & Perceus Reuse (FBIP)
+
+* **Hardware**: AMD EPYC 9V45 96-Core Processor (4 online vCPUs), Linux
+  7.0.0-1024-azure x86_64, `rustc 1.101.0 (4fe83d837 2026-12-22)`, release
+  `rb` builds from the same machine.
+* **Local-mode RC and Send-boundary evidence** (`tests/phase_342_memory_layer2_test.rs`):
+  * A single-thread heap `Record`, `List`, `Text`, and `Object` cloned and
+    dropped 128 times performs **0 shared atomic fetch_add/fetch_sub operations**
+    (`shared_rc_atomic_operations()` delta `0`) and **0 promotions**
+    (`rc_promotion_operations()` delta `0`) while the thread-local fast-path
+    counter advances; a positive control promoted handle increments the shared
+    counter. The owner-biased fast path uses single-writer `local_count` plain
+    load/store instructions; only the last local drop takes the gate to elect a
+    destroyer, and no `SeqCst` fence or `lock` instruction executes on the
+    steady-state local clone/drop path.
+  * Weak upgrades (`SharedWeak::upgrade`, `HeapWeak::upgrade`) return `None`
+    immediately while an exclusive write guard or detached list-transform shell
+    is active — including on the thread that holds the guard — instead of
+    spinning on `WRITER_BIT`; same-thread clone/drop while guarded updates the
+    local count without deadlocking.
+  * Repeated unique in-place mutations (`10,000` record field writes and `500`
+    unique list transforms on one node) keep the thread cycle registry at one
+    weak handle per allocation and the purple buffer bounded (no linear growth).
+  * `Value::promote_for_send()` walks nested list/record/object graphs,
+    records promotions once, is idempotent on a second pass, handles actual
+    self-referential and two-node mutual cycles without recursion/loss of
+    reachability, and makes cross-thread clone/drop and copy-on-write field
+    updates use shared atomic counters.
+  * `LeakVerification` reports **0** net live `CycleCell` nodes, **0** net
+    `TAG_HEAP_INDIRECT` entries, and **0** detached registry slots after
+    walker and bytecode channel/parallel producer-consumer programs plus 64
+    rounds of single-thread shared-alias stress.
+* **Perceus/FBIP reuse evidence** (counting global allocator, serialized):
+  * Unique list append inside spare capacity, `set_index`, warm `map`/`filter`,
+    unique record/object existing-field updates, long-text append/concat
+    inside spare capacity, and inline short-text append allocate **0 extra
+    bytes** while preserving `heap_identity`; a heap-list construction positive
+    control allocates.
+  * Shared handles (`rc > 1`) preserve copy-on-write for list `append`/
+    `set_index`/`map`/`filter`, record/object field writes, and text append;
+    unique in-place mutations return clean `Error::Runtime` failures for
+    out-of-bounds/type-mismatched inputs rather than panicking.
+* **Same-machine benchmark delta** (release `rb`, `--runs 3 --no-c`, medians in
+  seconds; baseline tag `v0.59.1` vs current tree with package version `v0.59.2`):
+
+  | Benchmark | `rb run` JIT before | `rb run` JIT after | `--interpreter` before | `--interpreter` after | AOT before | AOT after |
+  |---|---:|---:|---:|---:|---:|---:|
+  | `tight_int_loop` | 0.0071 | 0.0068 | 0.1661 | 0.1869 | 0.0106 | 0.0106 |
+  | `call_loop_500k` | 0.0042 | 0.0043 | 0.2099 | 0.2101 | 0.0081 | 0.0079 |
+  | `fib_24` | 0.0026 | 0.0026 | 0.0573 | 0.0586 | 0.0061 | 0.0063 |
+  | `list_sum_50k` | 0.0725 | 0.0719 | 0.0306 | 0.0306 | 0.0730 | 0.0742 |
+  | `awfy_mandelbrot` | 0.0138 | 0.0141 | 0.1557 | 0.1556 | 0.0182 | 0.0180 |
+  | `kostya_matmul` | 0.0024 | 0.0023 | 0.0182 | 0.0187 | 0.0063 | 0.0060 |
+
+  The standard suite medians stayed within run-to-run noise, so the Layer 2
+  gain is measured directly by the zero-atomic-operation/zero-allocation
+  counters above rather than by these allocation-light benchmarks.
+  The full-suite table was recorded on the earlier EPYC 9V45 runner; the
+  focused clone/drop benchmark below was re-measured back-to-back on the
+  current runner (Intel Xeon Platinum 8370C, 4 online vCPUs, Linux
+  7.0.0-1024-azure x86_64, `rustc 1.101.0 (4fe83d837 2026-12-22)`). A
+  standalone 5,000,000-iteration `Shared<Vec<u8>>` clone/drop loop compiled
+  with `rustc -O -C target-cpu=native` against `v0.59.1`'s `src/intrusive.rs`
+  and this tree, interleaved (alternating order) over 9 measured rounds after
+  2 warmup rounds, measured medians of **60.586 ms** on `v0.59.1` vs
+  **23.582 ms** on this tree (**0.389×**, ~2.57× faster than the baseline's
+  per-op `lock inc`/`lock dec` path). Individual rounds: current
+  `[23.441, 23.487, 23.533, 23.541, 23.582, 23.628, 23.716, 23.813, 23.849]`
+  ms; baseline
+  `[60.507, 60.527, 60.562, 60.567, 60.586, 60.591, 60.595, 60.619, 60.645]`
+  ms. (The previous review-round runner was a different 4-vCPU EPYC host, so
+  absolute times are not comparable across hosts; the current runner measures
+  both implementations back-to-back.)
+* **Disassembly evidence (steady-state local fast path)**:
+  `objdump -d --no-show-raw-insn /tmp/bench342` shows the owner-biased branch
+  of `Shared<Vec<u8>>::clone` (`0x1a2e3`–`0x1a314`) uses only
+  `mov/cmp/inc` plus the thread-local operation-counter increment, and the
+  local branch of `Shared<Vec<u8>>::drop` (`0x1a526`–`0x1a55e`) uses only
+  `mov/sub/cmov` plus the TLS increment before branching to the epilogue.
+  Neither local block contains a `lock` instruction, `xchg`, `cmpxchg`, or
+  fence; the only `lock xadd` in the function prologue is the one-time
+  per-thread token claim when the TLS token is still zero (skipped in
+  steady state). Slow shared/gate paths retain atomic `lock` operations as
+  expected, and `edge_local_heap_clone_and_drop_perform_zero_shared_atomic_operations`
+  independently pins the zero-shared-RMW counter delta.
+* **Reproduction**:
+  ```bash
+  cargo test --test phase_342_memory_layer2_test
+  cargo test --lib
+  cargo build --release --bin rb
+  TMPDIR="$PWD/target/tmp" python3 scripts/bench_vs_rust.py \
+    --rb "$PWD/target/release/rb" --runs 3 --no-c
+  ```
