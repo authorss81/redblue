@@ -717,7 +717,7 @@ cargo clippy
 - [x] **Differential Dual-Engine Testing**: Automated differential test harness verifying that the tree-walking interpreter and bytecode VM produce identical outputs and error diagnostics across 370+ test programs.
 - [x] **Standard Library**: Native & bound modules including `files`, `time`, `network`, `json`, `csv`, `math`, `text`, `list` (with `sort`, `reverse`, `zip`, `enumerate`, `filter`, `reduce`), `matrix` (`ndarray` binding), `regex`, and `logging`.
 - [x] **Developer Tooling**: Formatter (`rb format`), linter (`rb lint`), project scaffolding (`rb new`), directory-aware test runner (`rb test`).
-- [x] **Self-Hosting Bootstrap**: 4-stage self-hosting compiler (`bootstrap/compiler.rb`) verifying byte-identical bytecode fixed points (`stage1.rbc == stage2.rbc`).
+- [x] **Self-Hosting Bootstrap**: 4-stage self-hosting compiler (`bootstrap/compiler.rbl`) verifying byte-identical bytecode fixed points (`stage1.rbc == stage2.rbc`).
 - [ ] **Package Management & Ecosystem**: Hermetic package registry and index (`authorss81/rb-pkg`).
 - [ ] **IDE & Language Server Protocol**: Standalone LSP daemon and editor extensions (`authorss81/rb-ide`).
 

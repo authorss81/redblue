@@ -62,10 +62,10 @@ pub const MAX_ITERATIONS_ENV: &str = "REDBLUE_MAX_ITERATIONS";
 /// one. It is what a test harness lowers to bound a run deterministically.
 ///
 /// It was 10 000 000, and that is below what the project needs its own compiler
-/// to be allowed to do. Ladder stage S3 — `bootstrap/compiler.rb` compiled by
+/// to be allowed to do. Ladder stage S3 — `bootstrap/compiler.rbl` compiled by
 /// itself, run as bytecode — takes **16 062 500** steps on this repository's
-/// `bootstrap/compiler.rb` (measured by bisecting `REDBLUE_MAX_STEPS` until the
-/// run stopped being refused), and `rb vm stage1.rbc bootstrap/compiler.rb
+/// `bootstrap/compiler.rbl` (measured by bisecting `REDBLUE_MAX_STEPS` until the
+/// run stopped being refused), and `rb vm stage1.rbc bootstrap/compiler.rbl
 /// stage2.rbc` is the command the ladder is named for. At 10 000 000 it died
 /// with `Step budget of 10000000 reached before the program finished` after
 /// doing most of the work, which is the worst of both: the guard spent its time

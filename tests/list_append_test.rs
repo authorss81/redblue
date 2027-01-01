@@ -4,7 +4,7 @@
 //! alone. That is the right contract for a value language and the wrong one for
 //! a loop that builds a list: `set xs to push(xs, v)` copies `xs` on every step,
 //! so building a list of n is n^2 copies of the whole list so far. It is the one
-//! shape `bootstrap/compiler.rb` uses for its token list, its instruction list
+//! shape `bootstrap/compiler.rbl` uses for its token list, its instruction list
 //! and its constant pool, which is why a self-compilation did not finish
 //! (`phases/phase-022/FINDINGS.md` §1 measures it at n^1.94 and extrapolates to
 //! roughly 24 minutes).

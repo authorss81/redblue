@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The S4 release build: the compiler the release carries is written by
-# bootstrap/compiler.rb itself.
+# bootstrap/compiler.rbl itself.
 #
 # From a clean checkout, with a Rust toolchain installed:
 #
@@ -13,7 +13,7 @@
 #      stage 0 and it is Rust; nothing in this script pretends otherwise. The
 #      ladder it starts is the ladder itself, not a shortcut past it.
 #   2. `rb bootstrap <out-dir>` writes stage1.rbc, stage2.rbc and compiler.rbc.
-#      Stage 1 is the Rust frontend over bootstrap/compiler.rb; stage 2 is that
+#      Stage 1 is the Rust frontend over bootstrap/compiler.rbl; stage 2 is that
 #      file compiled by itself, running as bytecode; compiler.rbc is stage 2's
 #      bytes. A stage 2 that is not byte-identical to stage 1 is a non-zero exit
 #      and nothing shipped — that is the whole of the ladder's rule.

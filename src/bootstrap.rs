@@ -15,7 +15,7 @@
 //! A build is four steps and it refuses at each of them:
 //!
 //! 1. **stage 1** — `compile_source`, the Rust frontend, over
-//!    `bootstrap/compiler.rb`.
+//!    `bootstrap/compiler.rbl`.
 //! 2. **stage 2** — the same source compiled by stage 1, running as bytecode in
 //!    a [`Chunk`] the Rust frontend wrote. Its output is a file, and a run that
 //!    wrote no file is a failure: an empty program exits successfully having
@@ -53,7 +53,7 @@ use crate::{compile_source, Error::Io, Error::Runtime};
 /// The compiler a release build produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Build {
-    /// `bootstrap/compiler.rb` compiled by the Rust frontend.
+    /// `bootstrap/compiler.rbl` compiled by the Rust frontend.
     pub stage1: Vec<u8>,
     /// The same source compiled by stage 1, running as bytecode.
     pub stage2: Vec<u8>,
@@ -184,7 +184,7 @@ fn build_with(compiler_path: &Path, out_dir: &Path, stage2: Stage2) -> Result<Bu
 /// The rollback path: the Rust frontend alone, with no self-hosted run and no
 /// fixed point to establish.
 ///
-/// This is `rb compile bootstrap/compiler.rb`, and it exists so a release can
+/// This is `rb compile bootstrap/compiler.rbl`, and it exists so a release can
 /// be cut from the Rust compiler when the ladder cannot be run — on a machine
 /// that cannot afford a self-compilation, or while a fixed point is being
 /// investigated. It produces the same bytes, which is what makes it a rollback
@@ -391,7 +391,7 @@ fn stage2_run(chunk: &Chunk) -> (crate::error::Result<crate::value::Value>, Stri
 ///
 /// The compiler refuses by writing to stderr and then raising, so what comes
 /// back is the VM's own failure — a [`Error::Runtime`] at a line in
-/// `bootstrap/compiler.rb`, or whatever kind of failure the run actually was.
+/// `bootstrap/compiler.rbl`, or whatever kind of failure the run actually was.
 /// This keeps that kind and position the way [`rendered`] keeps the frontend's,
 /// and only prepends the context a build has and a bare `rb vm` does not: which
 /// file it was compiling.

@@ -4782,6 +4782,22 @@ pub(crate) fn cycle_test_lock() -> CycleTestLock {
     }
 }
 
+#[cfg(test)]
+impl Drop for CycleTestLock {
+    /// Clears the per-thread and shared purple handoff buffers while the test
+    /// lock is still held.
+    ///
+    /// A test may finish with live roots still buffered, and libtest drops the
+    /// test closure's locals before the worker thread's TLS destructor runs.
+    /// Without this cleanup the destructor would publish those leftover roots
+    /// after the lock was released, so the next cycle test in the default
+    /// parallel run could observe unrelated buffered roots.
+    fn drop(&mut self) {
+        let _ = with_thread_purple(|buffer| *buffer = PurpleBuffer::default());
+        *lock_shared_purple_buffer() = PurpleBuffer::default();
+    }
+}
+
 impl Drop for ThreadCycleRegistry {
     /// Detaches the slot when the thread exits, so a cycle moved to another
     /// thread stays registered, and preserves a staged first node the same way.
