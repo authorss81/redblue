@@ -15,6 +15,10 @@
 | tests/common/vm.rs | +1 | Added the `ValueKind::Weak` arm to the shared test harness typed-value formatting match. |
 | tests/stdlib_module_docs_test.rs | +11 | Added runnable documentation rows for `weak`, `upgrade`, and `is_alive` to the registered-builtin reachability test. |
 | tests/phase_343_memory_layer3_test.rs | +483 (new) | Six integration tests covering weak references on both engines, malformed builtin calls, weak cycle breaking and zero-leak cyclic cleanup, deterministic `using` LIFO/early-return/loop-break/error cleanup under `LeakVerification`, cross-thread channel weak transfer and cycle handoff zero leaks, and per-thread private purple buffers. |
+| tests/phase_343_memory_layer3_test.rs | +113 | Resumed work: added empty/unicode/nested weak boundary coverage on both engines, nested weak-misuse failure assertions, and a four-thread cycle creation/collection stress test under `LeakVerification`. |
+| tests/doc_blocks_runs.txt | +17 −17 | Rebased SPEC.md block line keys after the new Weak references section shifted every following block by 17 lines. |
+| tests/doc_blocks_known_fail.txt | +1 −1 | Rebased the shifted SPEC.md known-fail block key. |
+| tests/doc_blocks_fragments.txt | +3 −3 | Rebased shifted SPEC.md fragment keys and classified the new SPEC.md weak-reference block as a fragment (its `record` sample is prose-introduced and unbound). |
 | SPEC.md | +17 | Documented `weak`, `upgrade`, and `is_alive` semantics and failure behavior. |
 | README.md | +14 | Documented the weak-reference builtins in the standard-library reference. |
 | NATIVE.md | +2 −2 | Updated both stale `ValueKind` variant-count references to fourteen. |
@@ -29,31 +33,35 @@
 | tests/phase_343_memory_layer3_test.rs::edge_using_closes_lifo_early_return_loop_break_and_error_with_zero_leaks | Resource/unwind: nested `using` closes inner before outer, early `give back` and loop `break` close exactly once, a runtime error inside `using` still closes, and both engines leave the leak verifier clean |
 | tests/phase_343_memory_layer3_test.rs::edge_cross_thread_channel_weak_transfer_and_cycle_handoff_leak_zero | Concurrency/resource: producer/consumer channel transfer of a `weak` payload plus host promotion of a self-cycle across a worker thread reclaims with zero net nodes/indirect entries/detached slots on both engines and host handoff |
 | tests/phase_343_memory_layer3_test.rs::edge_purple_roots_stay_private_to_their_thread_until_collection | Concurrency/isolation: a mutation buffers a purple root on the owning thread, a fresh thread observes zero, and explicit collection drains the private buffer |
+| tests/phase_343_memory_layer3_test.rs::edge_weak_empty_nested_text_and_identity_boundaries | Empty/unicode/nesting: empty list weak alive and upgrade length 0, unicode text target identity, nested record/list target indexing on both engines, and cloned weak aliases never keep an empty list alive |
+| tests/phase_343_memory_layer3_test.rs::failure_nested_weak_calls_reject_misuse_on_both_engines | Failure assertion: nested `upgrade(is_alive(...))` and `is_alive(upgrade(...))`, duplicate arguments, and scalar expressions produce clean runtime errors naming the builtin on both engines |
+| tests/phase_343_memory_layer3_test.rs::edge_parallel_threads_create_and_collect_cycles_without_global_registry | Concurrency/resource: four threads concurrently build and collect 400 self-cyclic records without deadlock and `LeakVerification` reports zero net nodes, indirect entries, and detached registry slots |
 | src/value.rs::cycle_registry_tests::edge_promoting_thread_registry_does_not_block_on_collector_registry_lock | Concurrency/non-blocking: normal cycle-capable writes on a worker thread finish within 2 seconds while the collector holds the global registry lock, then the graph collects cleanly |
 
 ## Edge-case matrix
-- empty — covered: no buffered purple roots after collection and a fresh thread sees zero; `weak()` with no argument fails cleanly.
-- singleton — covered: single weak handle lifecycle, single `using` resource close, single parent/child weak edge.
+- empty — covered: empty list weak upgrades with length 0, no buffered purple roots remain after collection and a fresh thread sees zero; `weak()` with no argument fails cleanly.
+- singleton — covered: single weak handle lifecycle, single `using` resource close, single parent/child weak edge, and cloned weak aliases of one target.
 - boundary — covered: `weak` rejects every inline scalar boundary (`nothing`, number, `yes`/`no`); wrong arity 0 and 2 rejected; `upgrade` of dead weak returns `nothing`.
 - out_of_bounds — N/A: no indexing or slicing changes in this phase; handled by existing suite.
-- type_mismatch — covered: `weak(1)`, `weak(nothing)`, `weak(yes)`, `upgrade(1)`, `upgrade("not a weak")`, `is_alive(1)`, `is_alive("not a weak")` are clean runtime errors naming the builtin.
+- type_mismatch — covered: `weak(1)`, `weak(nothing)`, `weak(yes)`, `upgrade(1)`, `upgrade("not a weak")`, `is_alive(1)`, `is_alive("not a weak")`, and nested non-weak results passed to `upgrade`/`is_alive` are clean runtime errors naming the builtin.
 - numeric_boundary — N/A: weak references and the collector do not change numeric conversion, equality, or arithmetic; numbers are explicitly rejected as inline `weak` targets.
-- unicode — N/A: no new text parsing or encoding surface; weak target identity is allocation-based, and existing text/unicode tests are unchanged.
-- nesting_recursion — covered: parent/child cycle, closure-captured record cycle, object self-cycle, and cross-thread self-cycle graphs all reclaim without recursion or leaks.
+- unicode — covered: a weak reference to a unicode text target (`"héllo ☃"`) stays alive and upgrades to an equal text on both engines.
+- nesting_recursion — covered: parent/child cycle, closure-captured record cycle, object self-cycle, nested record/list weak targets, and cross-thread self-cycle graphs all reclaim without recursion or leaks.
 - duplicate_missing_keys — N/A: no record field lookup/storage changes; cyclic record construction exercises existing field insertion.
-- malformed_input — covered: malformed weak builtin arity/types fail cleanly on both engines; runtime error during `using` still runs cleanup.
-- resource_limit — covered: leak verifier asserts zero net nodes, indirect entries, and detached registry slots across cyclic graphs, `using`, channel/thread transfers, and host handoff.
-- concurrency — covered: private purple buffer isolation across threads, cross-thread channel weak transfer, cross-thread cycle handoff, and non-blocking promotion while the collector holds the registry lock; lock-free publication and mutation rings conservatively detect races.
+- malformed_input — covered: malformed weak builtin arity/types and nested misuse fail cleanly on both engines; runtime error during `using` still runs cleanup.
+- resource_limit — covered: leak verifier asserts zero net nodes, indirect entries, and detached registry slots across cyclic graphs, `using`, channel/thread transfers, host handoff, and four-thread parallel cycle stress.
+- concurrency — covered: private purple buffer isolation across threads, cross-thread channel weak transfer, cross-thread cycle handoff, four-thread parallel cycle creation/collection, and non-blocking promotion while the collector holds the registry lock; lock-free publication and mutation rings conservatively detect races.
 - deterministic cleanup — covered: `using` LIFO order, early return, loop break, and error path all close exactly once on both engines.
 
 ## Gates
 | Gate | Result |
 |---|---|
+| cargo test | 2091 passed, 0 failed (fast suite aggregate) |
+| library unit tests | 1194 tests, 0 failed, 0 ignored |
+| phase-343 integration tests | 9 passed, 0 failed, 0 ignored |
+| documentation block tests | 30 passed, 0 failed, 0 ignored |
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass (0 warnings) |
-| cargo test --lib | 1194 passed, 0 failed, 0 ignored |
-| cargo test --test phase_343_memory_layer3_test | 6 passed, 0 failed |
-| targeted regression suites | capability_test 19 passed; phase_153_cycle_collector_test 31 passed; phase_158_purple_roots_test 5 passed; phase_181_using_test 24 passed; phase_341_leak_verifier_test 20 passed; phase_342_memory_layer2_test 13 passed; stdlib_module_docs_test 90 passed; stdlib_module_names_test 24 passed; stdlib_modules_test 136 passed; stdlib_signature_docs_test 15 passed; 0 failed |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-343" | PREFLIGHT CLEAN (exit 0) |
 
 ## Invariants touched

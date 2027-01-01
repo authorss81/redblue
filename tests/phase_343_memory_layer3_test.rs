@@ -481,3 +481,116 @@ fn edge_purple_roots_stay_private_to_their_thread_until_collection() {
         "explicit collection must drain the private purple buffer"
     );
 }
+
+#[test]
+fn edge_weak_empty_nested_text_and_identity_boundaries() {
+    let _guard = serial();
+    let source = r#"
+set empty to []
+set empty_weak to weak(empty)
+say is_alive(empty_weak)
+say empty_weak is empty_weak
+set empty_up to upgrade(empty_weak)
+say length of empty_up
+set holder to {text: "héllo ☃", nested: {levels: [[1], [2, 3]]}}
+set text_weak to weak(holder.text)
+say is_alive(text_weak)
+say upgrade(text_weak) is "héllo ☃"
+set nested_weak to weak(holder.nested)
+set nested_back to upgrade(nested_weak)
+say nested_back.levels[1][1]
+"#;
+    for engine in ["walker", "bytecode"] {
+        let output = run_source(source, engine)
+            .unwrap_or_else(|error| panic!("{engine} weak boundary program failed: {error}"));
+        assert_eq!(
+            output, "yes\nyes\n0\nyes\nyes\n3",
+            "{engine} weak boundary output is wrong"
+        );
+    }
+
+    let empty = Value::list(Vec::new());
+    let weak = empty.downgrade().expect("empty list is heap-backed");
+    let alias = weak.clone();
+    assert!(weak.ptr_eq(&alias));
+    assert!(alias.is_alive());
+    drop(empty);
+    assert!(
+        !alias.is_alive(),
+        "a weak alias must never keep an empty list alive"
+    );
+    assert!(alias.upgrade().is_none());
+    collect_cycles();
+}
+
+#[test]
+fn failure_nested_weak_calls_reject_misuse_on_both_engines() {
+    let _guard = serial();
+    for engine in ["walker", "bytecode"] {
+        for (source, needle) in [
+            (
+                "set target to {a: 1}\nsay upgrade(is_alive(weak(target)))",
+                "upgrade",
+            ),
+            (
+                "set target to {a: 1}\nsay is_alive(upgrade(weak(target)))",
+                "is_alive",
+            ),
+            ("set target to [1, 2]\nsay weak(target, target)", "weak"),
+            ("say weak(1 + 2)", "weak"),
+            ("say weak(no)", "weak"),
+        ] {
+            let error = run_source(source, engine)
+                .expect_err("nested misuse of weak builtins must be a clean runtime error");
+            assert!(
+                error.to_string().contains(needle),
+                "{engine} error for `{source}` should name `{needle}`: {error}"
+            );
+        }
+    }
+    collect_cycles();
+}
+
+#[test]
+fn edge_parallel_threads_create_and_collect_cycles_without_global_registry() {
+    let _guard = serial();
+    collect_cycles();
+    let verification = LeakVerification::start().expect("leak verifier window should open");
+
+    let mut handles = Vec::new();
+    for thread_index in 0..4 {
+        handles.push(std::thread::spawn(move || {
+            for round in 0..100 {
+                let record = Value::record(Fields::new());
+                let watch = Shared::downgrade(&fields_of(&record));
+                force_insert(&record, "next", record.clone());
+                assert!(
+                    watch.upgrade().is_some(),
+                    "thread {thread_index} round {round}: a live self-cycle must upgrade"
+                );
+                drop(record);
+                if round % 25 == 0 {
+                    collect_cycles();
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle
+            .join()
+            .expect("a worker creating local cycles should finish without deadlock");
+    }
+    collect_cycles();
+    let report = verification
+        .finish()
+        .unwrap_or_else(|report| panic!("parallel cycle cleanup leaked: {}", report.summary()));
+    assert_eq!(report.net_live_nodes, 0, "{}", report.summary());
+    assert_eq!(report.net_indirect_entries, 0, "{}", report.summary());
+    assert_eq!(
+        report.net_detached_registry_slots,
+        0,
+        "{}",
+        report.summary()
+    );
+    assert!(report.is_clean(), "{}", report.summary());
+}
