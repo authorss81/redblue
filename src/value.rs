@@ -4776,6 +4776,30 @@ static CYCLE_TEST_SERIAL: Mutex<()> = Mutex::new(());
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static DISCARDED_PURPLE_ROOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
+    /// Set when a guarded test releases its serial lock and cleared when a
+    /// guard is acquired again. The sibling thread-local destructors consult it
+    /// so a guarded test thread's TLS teardown never publishes purple roots or
+    /// a registry slot after the next test has taken the lock.
+    static CYCLE_TEST_SEALED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread has released a guarded test lock and not re-acquired it.
+///
+/// Production builds compile this to a constant `false`; guarded test threads
+/// only become sealed after their `CycleTestLock` drops, so a mid-test lock
+/// handoff does not affect the thread's live values or registry state.
+fn cycle_test_teardown_sealed() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        CYCLE_TEST_SEALED
+            .try_with(std::cell::Cell::get)
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        false
+    }
 }
 
 /// Guard for [`cycle_test_lock`]; the lock is held until the guard drops.
@@ -4789,11 +4813,11 @@ pub struct CycleTestLock {
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn cycle_test_lock() -> CycleTestLock {
-    CycleTestLock {
-        _guard: CYCLE_TEST_SERIAL
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()),
-    }
+    let guard = CYCLE_TEST_SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    CYCLE_TEST_SEALED.with(|sealed| sealed.set(false));
+    CycleTestLock { _guard: guard }
 }
 
 #[cfg(test)]
@@ -4835,22 +4859,12 @@ impl Drop for CycleTestLock {
         DISCARDED_PURPLE_ROOTS.with(|count| count.set(count.get() + discarded_roots));
         drop(discarded);
 
-        // The sibling thread-exit destructor `ThreadCycleRegistry::drop`
-        // publishes a staged pending node to the process-global registry when
-        // a live node moved off the thread. That publication must not happen
-        // after this guard releases the serial lock either: take the staged
-        // slot and detach a full slot now, while the lock is still held, so
-        // TLS teardown has nothing left to publish or mutate. A full slot was
-        // already published when it was promoted; marking it detached here
-        // simply lets the next collection prune it exactly as it would after
-        // thread exit, but deterministically under the serial lock.
-        let _ = with_thread_registry(|registry| {
-            registry.pending = None;
-            if let Some(full) = &registry.full {
-                full.detached.store(true, Ordering::SeqCst);
-            }
-            registry.full = None;
-        });
+        // Seal this thread so its TLS destructors cannot flush purple roots or
+        // publish a registry slot after the serial lock is released. The live
+        // registry is deliberately left untouched: dropping the guard mid-test
+        // (a lock handoff) must not detach a promoted slot or discard a staged
+        // node that is still alive. Only actual TLS teardown consults the seal.
+        CYCLE_TEST_SEALED.with(|sealed| sealed.set(true));
     }
 }
 
@@ -4859,6 +4873,18 @@ impl Drop for ThreadCycleRegistry {
     /// thread stays registered, and preserves a staged first node the same way.
     fn drop(&mut self) {
         if let Some(full) = &self.full {
+            if cycle_test_teardown_sealed() {
+                // A guarded test thread reached TLS teardown after releasing the
+                // serial lock. Do not mutate its published slot in that
+                // post-lock window: dropping the TLS `Arc` leaves the slot
+                // ownerless, so a live node it remembers stays registered
+                // through the global list and the next registry sweep prunes
+                // the slot once its nodes die.
+                return;
+            }
+            // Actual TLS teardown, never a mid-test guard handoff: detaching an
+            // already-published slot is thread-exit bookkeeping so a later
+            // collection can prune it once its nodes die.
             full.detached.store(true, Ordering::SeqCst);
             return;
         }
@@ -4869,6 +4895,12 @@ impl Drop for ThreadCycleRegistry {
             return;
         };
         if pending.strong_count() == 0 {
+            return;
+        }
+        if cycle_test_teardown_sealed() {
+            // A guarded test thread reached teardown after releasing the serial
+            // lock; publishing a new registry slot now would race the next
+            // guarded test, so discard the staged handle instead.
             return;
         }
         let mut nodes = CycleNodes::new();
@@ -5024,16 +5056,19 @@ fn lock_cycle_collection() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Snapshots every registry a collection must scan, pruning detached slots
-/// whose nodes have all been freed.
+/// Snapshots every registry a collection must scan, pruning detached or
+/// ownerless slots whose nodes have all been freed.
 ///
 /// A slot is detached when its creating thread has exited. It cannot receive new
 /// nodes after that, but it must stay visible while any node it remembered is
 /// still alive: the value may have been moved to another thread, and dropping
-/// the slot at thread exit is exactly the leak this design removes. The next
-/// collection releases the slot once the last node it remembered has died, so a
-/// process that keeps spawning short-lived threads does not accumulate one
-/// inline slot array per thread indefinitely.
+/// the slot at thread exit is exactly the leak this design removes. A sealed
+/// test thread leaves its slot ownerless without mutating the shared slot after
+/// its serial lock is released, so the global list holding the only reference
+/// (strong count one) identifies it the same way. The next collection releases
+/// the slot once the last node it remembered has died, so a process that keeps
+/// spawning short-lived threads does not accumulate one inline slot array per
+/// thread indefinitely.
 fn live_cycle_registries() -> Vec<Arc<RegistrySlot>> {
     let mut kept = Vec::new();
     let mut orphaned = Vec::new();
@@ -5042,7 +5077,11 @@ fn live_cycle_registries() -> Vec<Arc<RegistrySlot>> {
         registries.extend(drain_published_registries());
         kept.reserve(registries.len());
         for slot in registries.drain(..) {
-            if slot.detached.load(Ordering::SeqCst) {
+            // The only reference lives in this list once the owning thread's
+            // TLS handle is gone. A live owning thread still holds its own Arc
+            // in its thread registry, so the count is at least two.
+            let ownerless = Arc::strong_count(&slot) == 1;
+            if slot.detached.load(Ordering::SeqCst) || ownerless {
                 orphaned.push(slot);
             } else {
                 kept.push(slot);
@@ -6259,6 +6298,13 @@ impl Drop for ThreadPurpleState {
         if self.buffer.roots.is_empty() {
             return;
         }
+        if cycle_test_teardown_sealed() {
+            // A guarded test thread already discarded its private roots when
+            // the guard dropped. Anything buffered here afterwards belongs to a
+            // teardown path running after the serial lock was released and must
+            // not be injected into the process-global handoff queue.
+            return;
+        }
         let drained = std::mem::take(&mut self.buffer);
         flush_buffer_to_shared(drained);
     }
@@ -6347,6 +6393,11 @@ fn buffer_purple_root(node: &HeapRc<CycleCell>) {
         buffer.push(address, HeapRc::downgrade(node));
     });
     if pushed.is_none() {
+        if cycle_test_teardown_sealed() {
+            // A guarded test thread is past its serial lock release; a root
+            // buffered by a late teardown path must not enter the shared queue.
+            return;
+        }
         // The thread-local is gone during teardown; preserve the root in the
         // shared handoff queue instead of dropping it silently.
         lock_shared_purple_buffer().push(address, HeapRc::downgrade(node));
@@ -10447,6 +10498,99 @@ mod cycle_registry_tests {
         false
     }
 
+    /// Whether any live or still-published registry slot with `slot_id` exists,
+    /// and if so whether it has been marked detached.
+    fn registry_slot_detached(slot_id: u64) -> Option<bool> {
+        let _collection = lock_cycle_collection();
+        let slot_detached = |slot: &RegistrySlot| {
+            (slot.id == slot_id).then(|| slot.detached.load(Ordering::SeqCst))
+        };
+        {
+            let registries = lock_cycle_registries();
+            if let Some(detached) = registries.iter().find_map(|slot| slot_detached(slot)) {
+                return Some(detached);
+            }
+        }
+        let mut head = PUBLISHED_REGISTRY_SLOTS.load(Ordering::Acquire);
+        while !head.is_null() {
+            // SAFETY: the collection lock prevents a drain from freeing the
+            // published stack nodes while this probe walks them.
+            let node = unsafe { &*head };
+            if let Some(detached) = slot_detached(&node.slot) {
+                return Some(detached);
+            }
+            head = node.next.load(Ordering::Acquire);
+        }
+        None
+    }
+
+    /// Runs `after_guard` on a probe thread after the probe's serial guard has
+    /// dropped, while the parent holds the serial lock (and the collection
+    /// lock) so no other test can run during the post-lock window.
+    ///
+    /// `parent_setup` runs once the parent holds both locks and before the
+    /// probe is allowed to continue, so a test can prepare process-global state
+    /// that the probe's post-lock teardown must not perturb.
+    fn run_sealed_thread_probe<R, S>(
+        parent_setup: S,
+        after_guard: impl FnOnce() -> R + Send + 'static,
+    ) -> (R, super::CycleTestLock, std::sync::MutexGuard<'static, ()>)
+    where
+        R: Send + 'static,
+        S: FnOnce(),
+    {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel::<()>();
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel::<()>();
+        let (exit_tx, exit_rx) = std::sync::mpsc::channel::<()>();
+        let probe = std::thread::spawn(move || {
+            let guard = test_lock();
+            ready_tx
+                .send(())
+                .expect("the sealed probe should announce its lock");
+            proceed_rx
+                .recv()
+                .expect("the sealed probe should be told to release the lock");
+            drop(guard);
+            dropped_tx
+                .send(())
+                .expect("the sealed probe should announce the lock release");
+            exit_rx
+                .recv()
+                .expect("the sealed probe should be told to continue");
+            after_guard()
+        });
+        ready_rx
+            .recv()
+            .expect("the sealed probe should acquire the serial lock");
+        proceed_tx
+            .send(())
+            .expect("the sealed probe should be released");
+        dropped_rx
+            .recv()
+            .expect("the sealed probe should drop its guard");
+        let serial = test_lock();
+        assert!(
+            CYCLE_TEST_SERIAL.try_lock().is_err(),
+            "the parent must hold the serial lock while the probe runs its post-lock window"
+        );
+        let collection = lock_cycle_collection();
+        parent_setup();
+        exit_tx.send(()).expect("the sealed probe should exit");
+        let result = probe.join().expect("the sealed probe should not panic");
+        (result, serial, collection)
+    }
+
+    /// Clears shared purple roots and the overflow backstop before a test that
+    /// asserts on process-global purple-buffer state.
+    fn reset_shared_purple_state() {
+        let _serial = test_lock();
+        let _collection = lock_cycle_collection();
+        let _ = take_cycle_candidates();
+        collect_cycles_locked();
+        PURPLE_OVERFLOWED.store(false, Ordering::SeqCst);
+    }
+
     #[test]
     fn edge_serial_lock_drop_discards_private_roots_without_global_injection() {
         let guard = test_lock();
@@ -10553,6 +10697,192 @@ mod cycle_registry_tests {
             "guard drop must clear the staged pending node so thread exit never publishes a registry slot"
         );
         drop(value);
+    }
+
+    #[test]
+    fn edge_serial_lock_drop_preserves_live_promoted_cycle_registration() {
+        let guard = test_lock();
+        let _ = take_cycle_candidates();
+        collect_cycles();
+
+        let cycle = Value::record(Fields::new());
+        let watch = HeapRc::downgrade(&heap_arc(&cycle));
+        let address = HeapRc::as_ptr(&heap_arc(&cycle)) as *const () as usize;
+        force_insert_record(&cycle, "self", cycle.clone());
+        cycle.register_cycle_candidate();
+        mark_cycle_candidate_at(Some(address));
+
+        let promoted = with_thread_registry(|registry| {
+            registry.full.as_ref().is_some_and(|full| {
+                !full.detached.load(Ordering::SeqCst)
+                    && lock_cycle_registry(&full.nodes)
+                        .entries()
+                        .any(|weak| weak.as_ptr() as *const () as usize == address)
+            })
+        })
+        .unwrap_or(false);
+        assert!(
+            promoted,
+            "closing a cycle must promote its node into a live, non-detached full registry slot"
+        );
+
+        let _serial = hand_off_serial_lock(guard);
+
+        let still_live = with_thread_registry(|registry| {
+            registry.full.as_ref().is_some_and(|full| {
+                !full.detached.load(Ordering::SeqCst)
+                    && lock_cycle_registry(&full.nodes)
+                        .entries()
+                        .any(|weak| weak.as_ptr() as *const () as usize == address)
+            })
+        })
+        .unwrap_or(false);
+        assert!(
+            still_live,
+            "dropping the serial guard mid-test must keep a live promoted cycle registered"
+        );
+
+        drop(cycle);
+        collect_cycles();
+        assert!(
+            watch.upgrade().is_none(),
+            "a live cycle that crossed a mid-test guard drop must still be reclaimed once released"
+        );
+    }
+
+    #[test]
+    fn edge_serial_lock_drop_does_not_detach_promoted_slot_at_thread_exit() {
+        reset_shared_purple_state();
+
+        let (cycle, address, slot_id) = std::thread::spawn(|| {
+            let guard = test_lock();
+            let cycle = Value::record(Fields::new());
+            let address = HeapRc::as_ptr(&heap_arc(&cycle)) as *const () as usize;
+            force_insert_record(&cycle, "self", cycle.clone());
+            cycle.register_cycle_candidate();
+            mark_cycle_candidate_at(Some(address));
+            let slot_id =
+                with_thread_registry(|registry| registry.full.as_ref().map(|full| full.id))
+                    .flatten()
+                    .expect("closing a cycle must promote a full registry slot");
+            drop(guard);
+            (cycle, address, slot_id)
+        })
+        .join()
+        .expect("the promoted-registry probe thread should finish");
+
+        let _serial = test_lock();
+        assert_eq!(
+            registry_slot_detached(slot_id),
+            Some(false),
+            "sealed thread teardown must not detach a promoted registry slot after releasing the serial lock"
+        );
+        assert!(
+            registry_tracks_address(address),
+            "an ownerless sealed slot must still keep its live node visible to collectors"
+        );
+
+        drop(cycle);
+        {
+            let _collection = lock_cycle_collection();
+            let _ = take_cycle_candidates();
+            collect_cycles_locked();
+            collect_cycles_locked();
+        }
+        assert_eq!(
+            registry_slot_detached(slot_id),
+            None,
+            "the registry sweeps after the sealed owner and its nodes die must prune the slot"
+        );
+    }
+
+    #[test]
+    fn edge_serial_lock_drop_suppresses_purple_flush_at_thread_exit() {
+        reset_shared_purple_state();
+
+        let mut roots: Vec<Value> = Vec::with_capacity(PURPLE_BUFFER_CAPACITY - 1);
+        let ((record, address), _serial, _collection) = run_sealed_thread_probe(
+            || {
+                let mut shared = lock_shared_purple_buffer();
+                for _ in 0..(PURPLE_BUFFER_CAPACITY - 1) {
+                    let root = Value::record(Fields::new());
+                    let root_address = root.heap_address().expect("heap value");
+                    shared.push(root_address, HeapRc::downgrade(&heap_arc(&root)));
+                    roots.push(root);
+                }
+                assert_eq!(
+                    shared.roots.len(),
+                    PURPLE_BUFFER_CAPACITY - 1,
+                    "the shared handoff queue must sit one root below its cap"
+                );
+                drop(shared);
+                assert!(
+                    !cycle_backstop_pending(),
+                    "filling the shared queue below its cap must not arm the backstop"
+                );
+            },
+            || {
+                let record = Value::record(Fields::new());
+                let address = record.heap_address().expect("heap value");
+                buffer_purple_root(&heap_arc(&record));
+                let buffered = with_thread_purple(|buffer| {
+                    buffer.roots.iter().any(|(queued, _)| *queued == address)
+                })
+                .unwrap_or(false);
+                assert!(
+                    buffered,
+                    "a root buffered after guard drop must enter the still-live private buffer"
+                );
+                (record, address)
+            },
+        );
+
+        assert!(
+            !buffered_purple_addresses().contains(&address),
+            "sealed thread teardown must discard its private purple buffer instead of flushing it into the shared queue"
+        );
+        assert!(
+            !cycle_backstop_pending(),
+            "discarding a sealed private buffer must not overflow the shared queue and arm the backstop"
+        );
+
+        let _ = std::mem::take(&mut *lock_shared_purple_buffer());
+        drop(record);
+        drop(roots);
+    }
+
+    #[test]
+    fn edge_serial_lock_drop_suppresses_teardown_fallback_purple_push() {
+        reset_shared_purple_state();
+
+        let ((record, address), _serial, _collection) = run_sealed_thread_probe(
+            || {},
+            || {
+                let record = Value::record(Fields::new());
+                let address = record.heap_address().expect("heap value");
+                with_thread_purple(|_buffer| {
+                    // Hold the private-buffer borrow so `buffer_purple_root`
+                    // cannot reach TLS and must take its teardown fallback.
+                    buffer_purple_root(&heap_arc(&record));
+                });
+                assert!(
+                    !shared_purple_addresses().contains(&address),
+                    "a sealed thread's fallback buffer path must not inject into the shared queue"
+                );
+                (record, address)
+            },
+        );
+
+        assert!(
+            !buffered_purple_addresses().contains(&address),
+            "sealed thread teardown must not expose its fallback-buffered root in either purple queue"
+        );
+        assert!(
+            !cycle_backstop_pending(),
+            "the suppressed fallback push must leave the overflow backstop clear"
+        );
+
+        drop(record);
     }
 
     #[test]

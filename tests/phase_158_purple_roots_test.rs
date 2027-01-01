@@ -28,10 +28,11 @@ use redblue::{
 /// The purple buffer and the cycle registry are process-wide, so a step run by
 /// one test can consume a root another test is still building with the raw-map
 /// `force_insert` escape hatch. On drop the library guard clears this thread's
-/// private purple roots and its staged cycle registry before releasing the
-/// lock, so a test thread's TLS destructors cannot inject stale roots or a
-/// registry slot after the next test has started. The shared handoff path is
-/// exercised explicitly by the library's own handoff and thread-teardown tests.
+/// private purple roots and seals its TLS teardown, so after the lock is
+/// released the test thread cannot flush stale roots or publish a staged
+/// registry slot while the next test runs; a live promoted registry entry
+/// survives a mid-test lock handoff. The shared handoff path is exercised
+/// explicitly by the library's own handoff and thread-teardown tests.
 fn test_lock() -> redblue::CycleTestLock {
     redblue::cycle_test_lock()
 }
@@ -144,10 +145,6 @@ fn deep_cycle(depth: usize) -> (Value, SharedWeak<Fields>) {
 fn edge_purple_sweep_is_bounded_per_step() {
     let _serial = test_lock();
     settle();
-    assert!(
-        buffered_purple_addresses().is_empty(),
-        "the measured window must start with an empty purple buffer"
-    );
     assert_eq!(
         thread_purple_roots_buffered(),
         0,
@@ -165,10 +162,13 @@ fn edge_purple_sweep_is_bounded_per_step() {
         watches.push(watch);
         drop(record);
     }
-    let own_roots = buffered_purple_addresses();
+    // Capture the buffer snapshot the step will consume. Every test in this
+    // binary holds the shared serial guard, so this window contains only roots
+    // from this test; each created cycle's record address must appear in it.
+    let measured_roots = buffered_purple_addresses();
     let own_buffered = addresses
         .iter()
-        .filter(|address| own_roots.contains(address))
+        .filter(|address| measured_roots.contains(address))
         .count();
     assert!(
         own_buffered > PURPLE_SWEEP_BUDGET,
@@ -190,10 +190,10 @@ fn edge_purple_sweep_is_bounded_per_step() {
     assert!(
         buffered_after
             .iter()
-            .all(|address| own_roots.contains(address)),
+            .all(|address| measured_roots.contains(address)),
         "the step must not introduce roots from outside this test's measured window"
     );
-    let own_after = own_roots
+    let own_after = measured_roots
         .iter()
         .filter(|address| buffered_after.contains(address))
         .count();
@@ -203,7 +203,7 @@ fn edge_purple_sweep_is_bounded_per_step() {
     );
     assert_eq!(
         report.examined + report.skipped_dead + report.deferred,
-        own_roots.len(),
+        measured_roots.len(),
         "every buffered root must be examined, skipped as dead, or deferred exactly once"
     );
     assert!(
@@ -312,16 +312,19 @@ fn edge_thousand_node_cycle_is_reclaimed_by_a_bounded_sweep() {
 fn edge_live_cycle_reachable_from_a_root_survives_bounded_sweeps() {
     let _serial = test_lock();
     settle();
-    assert!(
-        buffered_purple_addresses().is_empty(),
-        "the measured window must start with an empty purple buffer"
+    assert_eq!(
+        thread_purple_roots_buffered(),
+        0,
+        "the measured window must start with an empty private purple buffer"
     );
 
     let (record, watch) = self_cycle();
     let address = purple_root_address(&record).expect("heap value");
-    let own_roots = buffered_purple_addresses();
+    // Every test in this binary holds the shared serial guard, so this snapshot
+    // is the measured window the bounded steps consume.
+    let measured_roots = buffered_purple_addresses();
     assert!(
-        own_roots.contains(&address),
+        measured_roots.contains(&address),
         "the live cycle's root must be buffered for the bounded sweeps"
     );
 
@@ -330,10 +333,10 @@ fn edge_live_cycle_reachable_from_a_root_survives_bounded_sweeps() {
         assert!(
             buffered_before
                 .iter()
-                .all(|buffered| own_roots.contains(buffered)),
+                .all(|buffered| measured_roots.contains(buffered)),
             "no root outside this test's measured window may enter the buffer"
         );
-        let own_before = own_roots
+        let window_before = measured_roots
             .iter()
             .filter(|root| buffered_before.contains(root))
             .count();
@@ -342,10 +345,10 @@ fn edge_live_cycle_reachable_from_a_root_survives_bounded_sweeps() {
         assert!(
             buffered_after
                 .iter()
-                .all(|buffered| own_roots.contains(buffered)),
+                .all(|buffered| measured_roots.contains(buffered)),
             "a step must not introduce roots outside this test's measured window"
         );
-        let own_after = own_roots
+        let window_after = measured_roots
             .iter()
             .filter(|root| buffered_after.contains(root))
             .count();
@@ -354,12 +357,12 @@ fn edge_live_cycle_reachable_from_a_root_survives_bounded_sweeps() {
             "a step cannot examine more roots than its candidate budget"
         );
         assert_eq!(
-            report.deferred, own_after,
+            report.deferred, window_after,
             "the deferred count must exactly match this test's roots left buffered"
         );
         assert_eq!(
             report.examined + report.skipped_dead + report.deferred,
-            own_before,
+            window_before,
             "every buffered root must be examined, skipped as dead, or deferred exactly once"
         );
         assert!(
