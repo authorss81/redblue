@@ -398,6 +398,7 @@ impl Compiler {
             body_kind,
         )?;
         self.insert_drops(&mut code, decl.kind, decl.params, decl.name);
+        thread_jumps(&mut code);
 
         Ok(Block {
             name: decl.name.to_string(),
@@ -2046,6 +2047,48 @@ fn emit(code: &mut Vec<Instruction>, opcode: Opcode, arg: u32, aux: u32, line: u
         line,
         column,
     });
+}
+
+/// Retargets jumps at the end of a chain of forward unconditional `JUMP`s.
+///
+/// Nested branches can leave an outer branch's `JUMP` pointing at another
+/// branch's trailing `JUMP`, which only forwards to the same destination. The
+/// thread disappears here so every jump names its real target. Only a forward
+/// `JUMP` is followed: a loop's back-edge `JUMP` is part of the loop protocol
+/// (a `for each` condition that fails jumps to it so the loop variable is drawn
+/// again), and retargeting past it would land directly on the loop header and
+/// skip the iterator's state. `MIGHT_FAIL` names a handler boundary rather than
+/// a control-flow transfer. A cycle or an out-of-range target is left alone.
+fn thread_jumps(code: &mut [Instruction]) {
+    let length = code.len();
+    let opcodes: Vec<Opcode> = code.iter().map(|instruction| instruction.opcode).collect();
+    let original: Vec<u32> = code.iter().map(|instruction| instruction.arg).collect();
+    let mut resolved = original.clone();
+    for index in 0..length {
+        if !matches!(code[index].opcode, Opcode::Jump | Opcode::JumpIfFalse) {
+            continue;
+        }
+        let mut target = original[index] as usize;
+        let mut steps = 0usize;
+        while target < length
+            && opcodes[target] == Opcode::Jump
+            && original[target] >= target as u32
+            && original[target] as usize != target
+            && steps <= length
+        {
+            target = original[target] as usize;
+            steps += 1;
+        }
+        if steps > length {
+            target = original[index] as usize;
+        }
+        resolved[index] = target as u32;
+    }
+    for (instruction, target) in code.iter_mut().zip(resolved) {
+        if matches!(instruction.opcode, Opcode::Jump | Opcode::JumpIfFalse) {
+            instruction.arg = target;
+        }
+    }
 }
 
 /// Appends a jump whose target is not known yet and returns the index to patch.

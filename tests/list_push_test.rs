@@ -2,7 +2,7 @@
 //!
 //! `push` is the only way a Redblue program grows a list, so every list a
 //! program builds goes through it — including the two hot loops of
-//! `bootstrap/compiler.rb`. Its contract is therefore load-bearing twice over:
+//! `bootstrap/compiler.rbl`. Its contract is therefore load-bearing twice over:
 //! the value semantics are what every other program relies on, and the cost of
 //! the call is what makes self-compilation slow (`phases/phase-021/FINDINGS.md`
 //! §3b measures `push` of a record at n^2, and §3d says why the obvious fix to

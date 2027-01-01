@@ -1,7 +1,7 @@
 //! Bootstrap ladder stage **S4**: the release is built by the self-hosted
 //! compiler.
 //!
-//! Stage 3 (phase-022) proved the fixed point: `bootstrap/compiler.rb` compiled
+//! Stage 3 (phase-022) proved the fixed point: `bootstrap/compiler.rbl` compiled
 //! by the Rust frontend and by itself are one file, byte for byte. S4 is the
 //! claim about *who writes the file that ships*.
 //!
@@ -46,7 +46,7 @@ fn expect_failure<T, E: std::fmt::Debug>(outcome: Result<T, E>, why: &str) -> E 
 
 /// The compiler under test.
 fn compiler() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap/compiler.rb")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap/compiler.rbl")
 }
 
 /// A path under `target/tmp/`. Nothing is written to `bootstrap/` or `corpus/`:
@@ -192,7 +192,7 @@ fn edge_the_shipped_compiler_agrees_with_the_frontend_on_a_corpus_family() {
 /// Non-ASCII is the one place a byte-oriented compiler and a character-oriented
 /// one can agree on every test that uses ASCII and disagree on a real program,
 /// because the length fields in the format are byte counts and the constant
-/// pool holds UTF-8. `bootstrap/compiler.rb` is itself ASCII, so the fixed point
+/// pool holds UTF-8. `bootstrap/compiler.rbl` is itself ASCII, so the fixed point
 /// — the strongest claim this file makes — cannot see it: stage 1 and stage 2
 /// would agree about the compiler whether it handled a CJK string or not.
 ///
@@ -602,7 +602,7 @@ fn edge_bare_rb_bootstrap_is_the_command_and_not_a_file_to_run() {
          `bootstrap` directory as a Redblue program: {stderr}"
     );
     assert!(
-        stderr.contains("bootstrap/compiler.rb"),
+        stderr.contains("bootstrap/compiler.rbl"),
         "`rb bootstrap` did not report reading the compiler it defaults to, so \
          the command did not run: {stderr}"
     );
