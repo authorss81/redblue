@@ -11,28 +11,28 @@ phase-105; rank 1 gained `filter` and `reduce` and rank 4 gained `sort` and
 `reverse` in phase-077. The entries are kept so the ranking and its history stay
 readable.
 
-- **Builtins in the registry**: 220 — `stdlib::BUILTIN_NAMES` at `src/stdlib.rs:2968`,
-  which closes with `"input"` at `src/stdlib.rs:3188`. The twelve module-only
+- **Builtins in the registry**: 231 — `stdlib::BUILTIN_NAMES` at `src/stdlib.rs:2991`,
+  which closes with `"input"` at `src/stdlib.rs:3222`. The twelve module-only
   `text.wrap`, `text.diff`, `text.dedent`, `text.template`, `text.pad`,
   `text.align`, `text.slice`, `text.index_of`, `text.last_index_of`,
   `text.count`, `text.graphemes` and `text.grapheme_count` utilities are
   deliberately not in this table, and neither is
   `sys.parse`, nor the nine `logging` calls, nor the nine `window` calls, whose
   only spellings are `sys.parse`, `logging.<member>` and `window.<member>`.
-- **Modules a dotted call may name**: 28 — `stdlib::MODULES` at `src/stdlib.rs:20`.
-- **Dotted members those modules accept**: 232 — `stdlib::MODULE_MEMBERS` at
-  `src/stdlib.rs:144`.
+- **Modules a dotted call may name**: 30 — `stdlib::MODULES` at `src/stdlib.rs:20`.
+- **Dotted members those modules accept**: 243 — `stdlib::MODULE_MEMBERS` at
+  `src/stdlib.rs:146`.
 
 The two tables are not a summary of what Redblue *could* do; they are the whole
 of what a dotted call is allowed to reach, because a name not in them is refused
-before a call happens (`src/stdlib.rs:462`, `module_has_member`). So the ceiling
+before a call happens (`src/stdlib.rs:477`, `module_has_member`). So the ceiling
 of the language is knowable by reading one file, and that is what this survey
 reads.
 
 ## Method
 
 1. **Enumerate what exists.** `MODULES` (`src/stdlib.rs:20`) and
-   `MODULE_MEMBERS` (`src/stdlib.rs:144`) are the authoritative surface, and
+   `MODULE_MEMBERS` (`src/stdlib.rs:146`) are the authoritative surface, and
    `tests/stdlib_module_names_test.rs` reconciles them against `SPEC.md` and
    `README.md` in both directions. Anything absent from those tables is absent
    from the language, whether or not a registry entry exists.
@@ -105,13 +105,13 @@ survey measures against, and it is short.
 | `collections` | `counter`, `count`, `most_common`, `defaultdict`, `get`, `put`, `deque`, `push_left`, `push_right`, `pop_left`, `pop_right`, `namedtuple`, `field` | `src/stdlib.rs:174` |
 | `console` | `log`, `error`, `clear` | `src/stdlib.rs:191` |
 | `logging` | `debug`, `info`, `warn`, `error`, `set_level`, `level`, `set_timestamps`, `set_destination`, `reset` | `src/stdlib.rs:193` |
-| `csv` | `parse`, `stringify` | `src/stdlib.rs:206` |
+| `csv` | `parse`, `stringify`, `open_stream`, `next_row`, `close` | `src/stdlib.rs:208` |
 | `decimal` | `from_text`, `from_number`, `to_text`, `to_number`, `sum`, `sub`, `mul`, `div`, `rem`, `abs`, `neg`, `cmp`, `min`, `max`, `round`, `floor`, `ceil`, `quantize`, `div_with_mode` | `src/stdlib.rs:287` |
 | `ffi` | `open`, `symbol`, `call`, `close` | `src/stdlib.rs:211` |
 | `files` | `read`, `write`, `append`, `exists`, `lines`, `open_lines`, `next_line`, `close`, `delete`, `copy`, `rename`, `create_exclusive`, `try_lock` | `src/stdlib.rs:213` |
 | `hash` | `sha256`, `sha512` | `src/stdlib.rs:230` |
 | `hex` | `encode`, `decode` | `src/stdlib.rs:231` |
-| `json` | `parse`, `stringify`, `parse_lines`, `stringify_lines` | `src/stdlib.rs:233` |
+| `json` | `parse`, `stringify`, `parse_lines`, `stringify_lines`, `open_lines`, `next_item`, `close` | `src/stdlib.rs:242` |
 | `list` | `map`, `length`, `filter`, `reduce`, `sort`, `reverse`, `zip`, `enumerate` | `src/stdlib.rs:251` |
 | `math` | `abs`, `floor`, `ceil`, `round`, `sqrt`, `pow`, `sin`, `cos`, `tan`, `log`, `exp`, `mean`, `median`, `mode`, `variance`, `standard_deviation`, `percentile`, `correlation` | `src/stdlib.rs:264` |
 | `matrix` | `zeros`, `ones`, `identity`, `from_lists`, `to_lists`, `shape`, `add`, `subtract`, `multiply`, `divide`, `scale`, `matmul`, `transpose`, `sum`, `mean`, `min`, `max`, `at`, `row`, `column` | `src/stdlib.rs:311` |
@@ -122,11 +122,13 @@ survey measures against, and it is short.
 | `tar` | `read`, `write` | `src/stdlib.rs:419` |
 | `text` | `uppercase`, `lowercase`, `trim`, `split`, `join`, `contains`, `starts_with`, `ends_with`, `replace`, `length`, `wrap`, `diff`, `dedent`, `template`, `pad`, `align`, `slice`, `index_of`, `last_index_of`, `count`, `graphemes`, `grapheme_count` | `src/stdlib.rs:360` |
 | `time` | `now`, `sleep`, `format`, `parse`, `unix`, `from_unix`, `date`, `datetime`, `duration`, `add_years`, `add_months`, `add_days`, `add_hours`, `add_minutes`, `add_seconds`, `monotonic_ns`, `elapsed_ms`, `in_zone`, `to_zone`, `offset_seconds`, `is_dst`, `zones` | `src/stdlib.rs:421` |
-| `toml` | `parse` | `src/stdlib.rs:393` |
+| `toml` | `parse`, `stringify` | `src/stdlib.rs:405` |
 | `tui` | `frame`, `hsplit`, `vsplit`, `gauge`, `list`, `select`, `poll_key` | `src/stdlib.rs:395` |
 | `uuid` | `generate`, `parse` | `src/stdlib.rs:400` |
-| `window` | `open`, `close`, `size`, `present`, `pixels`, `fill`, `poll_event`, `push_event`, `backend` | `src/stdlib.rs:405` |
-| `zip` | `read`, `write` | `src/stdlib.rs:418` |
+| `window` | `open`, `close`, `size`, `present`, `pixels`, `fill`, `poll_event`, `push_event`, `backend` | `src/stdlib.rs:407` |
+| `xml` | `parse`, `stringify` | `src/stdlib.rs:419` |
+| `yaml` | `parse`, `stringify` | `src/stdlib.rs:420` |
+| `zip` | `read`, `write` | `src/stdlib.rs:421` |
 Two observations from that table that the rest of this document depends on:
 
 - **`text` cannot take every piece of a text.** `split` and `join` can get
@@ -181,7 +183,7 @@ Answers `[2, 3]` since phase-077.
 - **Blocked programs**: 4 — 1, 6, 7, 21 (at survey time; 0 since phase-095)
 - **Implementable**: binding-required
 - **Rust crate**: `regex`
-- **Evidence**: `src/stdlib.rs:2538` — `regex_builtin` binds the crate the ranking
+- **Evidence**: `src/stdlib.rs:2564` — `regex_builtin` binds the crate the ranking
   named. The crate is **already a dependency**, `Cargo.toml:31` (`regex = "1.10"`,
   and again at `Cargo.toml:38` as a dev-dependency), and it had been reachable
   **only** from the test harness: `src/testing/assertions.rs:130` builds a

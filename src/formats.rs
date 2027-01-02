@@ -845,6 +845,1512 @@ fn insert_dotted(
     insert_dotted(fields, rest, value, line)
 }
 
+// ------------------------------------------------------------------ TOML out
+
+/// Writes a record as a TOML document. Every table is emitted with its keys in
+/// sorted order and nested tables/arrays are written inline, so two equal
+/// records always produce the same bytes.
+pub(crate) fn toml_stringify(value: &Value) -> Result<String, String> {
+    let ValueKind::Record(fields) = value.kind() else {
+        return Err(
+            "toml.stringify requires a record at the document root; TOML documents are tables"
+                .to_string(),
+        );
+    };
+    let mut lines = Vec::new();
+    let mut entries: Vec<(&String, &Value)> = fields.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    for (key, value) in entries {
+        let mut line = String::new();
+        write_toml_key(&mut line, key);
+        line.push_str(" = ");
+        write_toml_value(&mut line, value, 0)?;
+        lines.push(line);
+    }
+    Ok(lines.join("\n"))
+}
+
+fn write_toml_value(out: &mut String, value: &Value, depth: usize) -> Result<(), String> {
+    if depth > TOML_MAX_NESTING {
+        return Err(format!(
+            "toml.stringify: values nest deeper than the supported maximum of {TOML_MAX_NESTING}"
+        ));
+    }
+    match value.kind() {
+        ValueKind::Text(text) => write_toml_string(out, text.as_str()),
+        ValueKind::Number(number) => {
+            if !number.is_finite() {
+                return Err(
+                    "toml.stringify cannot write a non-finite number; TOML has no finite \
+                     spelling for it"
+                        .to_string(),
+                );
+            }
+            if number.fract() == 0.0
+                && number.abs() <= 9_007_199_254_740_992.0
+                && !(number == 0.0 && number.is_sign_negative())
+            {
+                out.push_str(&format!("{}", number as i64));
+            } else {
+                out.push_str(&format!("{number:?}"));
+            }
+        }
+        ValueKind::YesNo(flag) => out.push_str(if flag { "true" } else { "false" }),
+        ValueKind::List(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                write_toml_value(out, item, depth + 1)?;
+            }
+            out.push(']');
+        }
+        ValueKind::Record(fields) => {
+            out.push('{');
+            let mut entries: Vec<(&String, &Value)> = fields.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            for (index, (key, value)) in entries.into_iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                write_toml_key(out, key);
+                out.push_str(" = ");
+                write_toml_value(out, value, depth + 1)?;
+            }
+            out.push('}');
+        }
+        other => {
+            return Err(format!(
+                "toml.stringify cannot write a {} value; TOML has only strings, numbers, \
+                 booleans, arrays and tables",
+                other.type_name()
+            ))
+        }
+    }
+    Ok(())
+}
+
+fn write_toml_key(out: &mut String, key: &str) {
+    if !key.is_empty() && key.chars().all(is_bare_key) {
+        out.push_str(key);
+    } else {
+        write_toml_string(out, key);
+    }
+}
+
+fn write_toml_string(out: &mut String, text: &str) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+// ------------------------------------------------------------------ YAML
+
+const MAX_YAML_DEPTH: usize = 100;
+const MAX_YAML_ALIAS_NODES: usize = 10_000;
+
+struct YamlLine {
+    indent: usize,
+    text: String,
+    line: usize,
+}
+
+struct YamlParser {
+    lines: Vec<YamlLine>,
+    index: usize,
+    anchors: std::collections::HashMap<String, Value>,
+    alias_nodes: usize,
+}
+
+/// Parses a safe subset of YAML: mappings, sequences, flow collections,
+/// quoted and plain scalars, anchors and aliases. Arbitrary tags are refused,
+/// and alias expansion is capped so a billion-laughs document cannot consume
+/// memory or time unboundedly.
+pub(crate) fn yaml_parse(text: &str) -> Result<Value, String> {
+    let lines = yaml_lines(text)?;
+    if lines.is_empty() {
+        return Ok(Value::Nothing());
+    }
+    let mut parser = YamlParser {
+        lines,
+        index: 0,
+        anchors: std::collections::HashMap::new(),
+        alias_nodes: 0,
+    };
+    let first_indent = parser.lines[0].indent;
+    let value = parser.parse_block(first_indent, 0)?;
+    if parser.index < parser.lines.len() {
+        let line = &parser.lines[parser.index];
+        return Err(format!(
+            "Invalid YAML at line {}: unexpected trailing content",
+            line.line
+        ));
+    }
+    Ok(value)
+}
+
+fn yaml_lines(text: &str) -> Result<Vec<YamlLine>, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = Vec::new();
+    for (index, raw) in text.split('\n').enumerate() {
+        let number = index + 1;
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        let mut indent = 0;
+        let mut chars = raw.chars().peekable();
+        while let Some(c) = chars.peek().copied() {
+            match c {
+                ' ' => {
+                    indent += 1;
+                    chars.next();
+                }
+                '\t' => {
+                    return Err(format!(
+                        "Invalid YAML at line {number}: tabs are not allowed for indentation"
+                    ))
+                }
+                _ => break,
+            }
+        }
+        let rest = raw[indent..].to_string();
+        let content = strip_yaml_comment(&rest).trim_end();
+        if content.is_empty() || content == "---" || content == "..." {
+            continue;
+        }
+        if content.starts_with('%') {
+            return Err(format!(
+                "Invalid YAML at line {number}: directives are not supported"
+            ));
+        }
+        lines.push(YamlLine {
+            indent,
+            text: content.to_string(),
+            line: number,
+        });
+    }
+    Ok(lines)
+}
+
+/// Tracks whether YAML scanning is inside a quoted scalar.
+///
+/// A quote only opens a quoted scalar at a node boundary. An apostrophe in a
+/// plain scalar such as `O'Brien` is ordinary text, not an opening quote, so a
+/// following `#` still starts a comment and a flow collection still closes.
+struct YamlQuoteState {
+    quote: Option<char>,
+    escaped: bool,
+    skip_escaped_single: bool,
+    at_node_start: bool,
+    in_anchor: bool,
+}
+
+impl YamlQuoteState {
+    fn new() -> YamlQuoteState {
+        YamlQuoteState {
+            quote: None,
+            escaped: false,
+            skip_escaped_single: false,
+            at_node_start: true,
+            in_anchor: false,
+        }
+    }
+
+    fn in_quote(&self) -> bool {
+        self.quote.is_some()
+    }
+
+    /// Advances over `chars[index]`. Returns true when the character belongs
+    /// to a quoted scalar and must not be read as structure.
+    fn step(&mut self, chars: &[char], index: usize) -> bool {
+        let c = chars[index];
+        if let Some(open) = self.quote {
+            if self.skip_escaped_single {
+                self.skip_escaped_single = false;
+                return true;
+            }
+            if open == '"' {
+                if self.escaped {
+                    self.escaped = false;
+                } else if c == '\\' {
+                    self.escaped = true;
+                } else if c == open {
+                    self.quote = None;
+                    self.at_node_start = false;
+                }
+            } else if c == '\'' {
+                // A doubled single quote inside a single-quoted string is an
+                // escaped quote, not the end of the string.
+                if chars.get(index + 1) == Some(&'\'') {
+                    self.skip_escaped_single = true;
+                } else {
+                    self.quote = None;
+                    self.at_node_start = false;
+                }
+            }
+            return true;
+        }
+        if c.is_whitespace() {
+            if self.in_anchor {
+                self.in_anchor = false;
+                self.at_node_start = true;
+            }
+            return false;
+        }
+        if self.in_anchor {
+            return false;
+        }
+        if (c == '"' || c == '\'') && self.at_node_start {
+            self.quote = Some(c);
+            self.escaped = false;
+            self.skip_escaped_single = false;
+            return true;
+        }
+        if c == '&' && self.at_node_start {
+            self.in_anchor = true;
+            self.at_node_start = false;
+            return false;
+        }
+        if matches!(c, ':' | ',' | '[' | '{') {
+            self.at_node_start = true;
+            return false;
+        }
+        if c == '-' && self.at_node_start {
+            let next = chars.get(index + 1).copied();
+            if next.is_none_or(char::is_whitespace) {
+                self.at_node_start = true;
+                return false;
+            }
+        }
+        self.at_node_start = false;
+        false
+    }
+}
+
+fn strip_yaml_comment(line: &str) -> &str {
+    let chars: Vec<char> = line.chars().collect();
+    let mut state = YamlQuoteState::new();
+    for index in 0..chars.len() {
+        let c = chars[index];
+        if state.step(&chars, index) {
+            continue;
+        }
+        if c == '#' && (index == 0 || chars[index - 1].is_whitespace()) {
+            let byte = line
+                .char_indices()
+                .nth(index)
+                .map(|(byte, _)| byte)
+                .unwrap_or(line.len());
+            return &line[..byte];
+        }
+    }
+    line
+}
+
+fn is_yaml_seq(text: &str) -> bool {
+    text == "-" || text.starts_with("- ")
+}
+
+impl YamlParser {
+    fn parse_block(&mut self, indent: usize, depth: usize) -> Result<Value, String> {
+        if depth > MAX_YAML_DEPTH {
+            return Err(format!(
+                "Invalid YAML: nesting exceeds the {MAX_YAML_DEPTH}-level limit"
+            ));
+        }
+        let Some(line) = self.lines.get(self.index) else {
+            return Ok(Value::Nothing());
+        };
+        if line.indent != indent {
+            return Err(format!(
+                "Invalid YAML at line {}: unexpected indentation",
+                line.line
+            ));
+        }
+        if is_yaml_seq(&line.text) {
+            return self.parse_sequence(indent, depth);
+        }
+        if split_yaml_mapping_entry(&line.text).is_some() {
+            return self.parse_mapping(indent, depth, None);
+        }
+        let text = line.text.clone();
+        let number = line.line;
+        self.index += 1;
+        self.parse_inline(&text, depth, number)
+    }
+
+    fn parse_sequence(&mut self, indent: usize, depth: usize) -> Result<Value, String> {
+        let mut items = Vec::new();
+        while let Some(line) = self.lines.get(self.index) {
+            if line.indent != indent || !is_yaml_seq(&line.text) {
+                break;
+            }
+            let number = line.line;
+            let after = &line.text[1..];
+            if !after.is_empty() && !after.starts_with(' ') {
+                break;
+            }
+            let spaces = after.chars().take_while(|c| *c == ' ').count();
+            let rest = after.trim_start().to_string();
+            self.index += 1;
+            if rest.is_empty() {
+                if self
+                    .lines
+                    .get(self.index)
+                    .is_some_and(|next| next.indent > indent)
+                {
+                    let child_indent = self.lines[self.index].indent;
+                    items.push(self.parse_block(child_indent, depth + 1)?);
+                } else {
+                    items.push(Value::Nothing());
+                }
+                continue;
+            }
+            if let Some((key, value_text)) = split_yaml_mapping_entry(&rest) {
+                let map_indent = indent + 1 + spaces;
+                let value = self.parse_mapping(
+                    map_indent,
+                    depth + 1,
+                    Some((format!("{key}:{value_text}"), number)),
+                )?;
+                items.push(value);
+                continue;
+            }
+            let value = self.parse_value_text(&rest, indent, depth + 1, number)?;
+            items.push(value);
+        }
+        Ok(Value::list(items))
+    }
+
+    fn parse_mapping(
+        &mut self,
+        indent: usize,
+        depth: usize,
+        first: Option<(String, usize)>,
+    ) -> Result<Value, String> {
+        if depth > MAX_YAML_DEPTH {
+            return Err(format!(
+                "Invalid YAML: nesting exceeds the {MAX_YAML_DEPTH}-level limit"
+            ));
+        }
+        let mut fields = Fields::new();
+        let mut pending = first;
+        loop {
+            let (text, number) = if let Some((text, number)) = pending.take() {
+                (text, number)
+            } else {
+                let Some(line) = self.lines.get(self.index) else {
+                    break;
+                };
+                if line.indent < indent {
+                    break;
+                }
+                if line.indent > indent {
+                    return Err(format!(
+                        "Invalid YAML at line {}: unexpected indentation",
+                        line.line
+                    ));
+                }
+                if is_yaml_seq(&line.text) {
+                    break;
+                }
+                let text = line.text.clone();
+                let number = line.line;
+                self.index += 1;
+                (text, number)
+            };
+            let Some((key_text, rest)) = split_yaml_mapping_entry(&text) else {
+                return Err(format!(
+                    "Invalid YAML at line {number}: expected a 'key: value' mapping entry"
+                ));
+            };
+            let key = parse_yaml_key(key_text.trim(), number)?;
+            let value = self.parse_value_text(rest.trim(), indent, depth + 1, number)?;
+            if fields.contains_key(&key) {
+                return Err(format!(
+                    "Invalid YAML at line {number}: duplicate mapping key '{key}'"
+                ));
+            }
+            fields.insert(key, value);
+        }
+        Ok(Value::record(fields))
+    }
+
+    fn parse_value_text(
+        &mut self,
+        text: &str,
+        parent_indent: usize,
+        depth: usize,
+        line: usize,
+    ) -> Result<Value, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return self.parse_nested_or_nothing(parent_indent, depth);
+        }
+        if let Some(rest) = text.strip_prefix('&') {
+            let split = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let name = &rest[..split];
+            if name.is_empty() {
+                return Err(format!(
+                    "Invalid YAML at line {line}: an anchor needs a name"
+                ));
+            }
+            let remainder = rest[split..].trim();
+            let value = if remainder.is_empty() {
+                self.parse_nested_or_nothing(parent_indent, depth)?
+            } else {
+                self.parse_inline(remainder, depth, line)?
+            };
+            self.anchors.insert(name.to_string(), value.clone());
+            return Ok(value);
+        }
+        self.parse_inline(text, depth, line)
+    }
+
+    fn parse_nested_or_nothing(
+        &mut self,
+        parent_indent: usize,
+        depth: usize,
+    ) -> Result<Value, String> {
+        if let Some(next) = self.lines.get(self.index) {
+            if next.indent > parent_indent {
+                let child_indent = next.indent;
+                return self.parse_block(child_indent, depth + 1);
+            }
+            if next.indent == parent_indent && is_yaml_seq(&next.text) {
+                return self.parse_sequence(parent_indent, depth + 1);
+            }
+        }
+        Ok(Value::Nothing())
+    }
+
+    fn parse_inline(&mut self, text: &str, depth: usize, line: usize) -> Result<Value, String> {
+        if depth > MAX_YAML_DEPTH {
+            return Err(format!(
+                "Invalid YAML at line {line}: nesting exceeds the {MAX_YAML_DEPTH}-level limit"
+            ));
+        }
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(Value::Nothing());
+        }
+        if text.starts_with('!') {
+            return Err(format!(
+                "Invalid YAML at line {line}: yaml.parse refuses tag '{text}' in its safe subset"
+            ));
+        }
+        if let Some(rest) = text.strip_prefix('&') {
+            let split = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let name = &rest[..split];
+            if name.is_empty() {
+                return Err(format!(
+                    "Invalid YAML at line {line}: an anchor needs a name"
+                ));
+            }
+            let remainder = rest[split..].trim();
+            if remainder.is_empty() {
+                return Err(format!(
+                    "Invalid YAML at line {line}: anchor '{name}' has no value"
+                ));
+            }
+            let value = self.parse_inline(remainder, depth + 1, line)?;
+            self.anchors.insert(name.to_string(), value.clone());
+            return Ok(value);
+        }
+        if let Some(name) = text.strip_prefix('*') {
+            let name = name.trim();
+            if name.is_empty() || name.chars().any(char::is_whitespace) {
+                return Err(format!(
+                    "Invalid YAML at line {line}: malformed alias '{text}'"
+                ));
+            }
+            let Some(anchor) = self.anchors.get(name).cloned() else {
+                return Err(format!(
+                    "Invalid YAML at line {line}: unknown alias '*{name}'"
+                ));
+            };
+            let before = MAX_YAML_ALIAS_NODES.saturating_sub(self.alias_nodes);
+            let mut budget = before;
+            let expanded = clone_yaml_bounded(&anchor, &mut budget, line)?;
+            self.alias_nodes = self
+                .alias_nodes
+                .saturating_add(before.saturating_sub(budget));
+            return Ok(expanded);
+        }
+        if text.starts_with('[') {
+            let inner = yaml_flow_inner(text, '[', ']', line)?;
+            let mut items = Vec::new();
+            for part in split_yaml_flow(inner, line)? {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                items.push(self.parse_inline(part, depth + 1, line)?);
+            }
+            return Ok(Value::list(items));
+        }
+        if text.starts_with('{') {
+            let inner = yaml_flow_inner(text, '{', '}', line)?;
+            let mut fields = Fields::new();
+            for part in split_yaml_flow(inner, line)? {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                let Some((key, value)) = split_yaml_flow_colon(part) else {
+                    return Err(format!(
+                        "Invalid YAML at line {line}: expected 'key: value' in flow mapping"
+                    ));
+                };
+                let key = parse_yaml_key(key.trim(), line)?;
+                let value = self.parse_inline(value.trim(), depth + 1, line)?;
+                if fields.contains_key(&key) {
+                    return Err(format!(
+                        "Invalid YAML at line {line}: duplicate mapping key '{key}'"
+                    ));
+                }
+                fields.insert(key, value);
+            }
+            return Ok(Value::record(fields));
+        }
+        if text.starts_with('"') || text.starts_with('\'') {
+            return parse_yaml_quoted(text, line);
+        }
+        Ok(parse_yaml_plain(text))
+    }
+}
+
+fn yaml_flow_inner(text: &str, open: char, close: char, line: usize) -> Result<&str, String> {
+    if !text.starts_with(open) || !text.ends_with(close) {
+        return Err(format!(
+            "Invalid YAML at line {line}: malformed flow collection"
+        ));
+    }
+    // Verify the final close matches the opening one rather than closing an
+    // earlier nested collection.
+    let chars: Vec<char> = text.chars().collect();
+    let mut depth = 0usize;
+    let mut state = YamlQuoteState::new();
+    for (position, c) in chars.iter().copied().enumerate() {
+        if state.step(&chars, position) {
+            continue;
+        }
+        if c == '[' || c == '{' {
+            depth += 1;
+        } else if c == ']' || c == '}' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 && position + 1 != chars.len() {
+                return Err(format!(
+                    "Invalid YAML at line {line}: trailing text after flow collection"
+                ));
+            }
+        }
+    }
+    if depth != 0 || state.in_quote() {
+        return Err(format!(
+            "Invalid YAML at line {line}: unterminated flow collection"
+        ));
+    }
+    Ok(&text[open.len_utf8()..text.len() - close.len_utf8()])
+}
+
+fn split_yaml_flow(text: &str, line: usize) -> Result<Vec<&str>, String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut byte = 0usize;
+    let mut depth = 0usize;
+    let mut state = YamlQuoteState::new();
+    for (position, c) in chars.iter().copied().enumerate() {
+        if !state.step(&chars, position) {
+            match c {
+                '[' | '{' => depth += 1,
+                ']' | '}' => {
+                    if depth == 0 {
+                        return Err(format!("Invalid YAML at line {line}: unmatched '{c}'"));
+                    }
+                    depth -= 1;
+                }
+                ',' if depth == 0 => {
+                    parts.push(&text[start..byte]);
+                    start = byte + 1;
+                }
+                _ => {}
+            }
+        }
+        byte += c.len_utf8();
+    }
+    if state.in_quote() || depth != 0 {
+        return Err(format!(
+            "Invalid YAML at line {line}: unterminated flow collection"
+        ));
+    }
+    parts.push(&text[start..]);
+    Ok(parts)
+}
+
+fn split_yaml_flow_colon(text: &str) -> Option<(&str, &str)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut depth = 0usize;
+    let mut byte = 0usize;
+    let mut state = YamlQuoteState::new();
+    for (position, c) in chars.iter().copied().enumerate() {
+        if !state.step(&chars, position) {
+            match c {
+                '[' | '{' => depth += 1,
+                ']' | '}' => depth = depth.saturating_sub(1),
+                ':' if depth == 0 => return Some((&text[..byte], &text[byte + 1..])),
+                _ => {}
+            }
+        }
+        byte += c.len_utf8();
+    }
+    None
+}
+
+fn split_yaml_mapping_entry(text: &str) -> Option<(&str, &str)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut depth = 0usize;
+    let mut byte = 0usize;
+    let mut state = YamlQuoteState::new();
+    for (position, c) in chars.iter().copied().enumerate() {
+        if !state.step(&chars, position) {
+            match c {
+                '[' | '{' => depth += 1,
+                ']' | '}' => depth = depth.saturating_sub(1),
+                ':' if depth == 0 => {
+                    let after = chars.get(position + 1).copied();
+                    if after.is_none() || after.is_some_and(char::is_whitespace) {
+                        let rest = &text[byte + 1..];
+                        return Some((&text[..byte], rest));
+                    }
+                }
+                _ => {}
+            }
+        }
+        byte += c.len_utf8();
+    }
+    None
+}
+
+fn parse_yaml_key(text: &str, line: usize) -> Result<String, String> {
+    if text.is_empty() {
+        return Err(format!(
+            "Invalid YAML at line {line}: a mapping key is empty"
+        ));
+    }
+    if text.starts_with('"') || text.starts_with('\'') {
+        let parsed = parse_yaml_quoted(text, line)?;
+        return match parsed.kind() {
+            ValueKind::Text(value) => Ok(value.to_string()),
+            _ => Err(format!("Invalid YAML at line {line}: a key must be text")),
+        };
+    }
+    if text.starts_with('!') {
+        return Err(format!(
+            "Invalid YAML at line {line}: yaml.parse refuses tags in its safe subset"
+        ));
+    }
+    Ok(text.to_string())
+}
+
+fn parse_yaml_quoted(text: &str, line: usize) -> Result<Value, String> {
+    let chars: Vec<char> = text.chars().collect();
+    let quote = chars[0];
+    let mut out = String::new();
+    let mut index = 1;
+    loop {
+        if index >= chars.len() {
+            return Err(format!(
+                "Invalid YAML at line {line}: unterminated quoted string"
+            ));
+        }
+        let c = chars[index];
+        if quote == '\'' {
+            if c == '\'' {
+                if chars.get(index + 1) == Some(&'\'') {
+                    out.push('\'');
+                    index += 2;
+                    continue;
+                }
+                index += 1;
+                break;
+            }
+            out.push(c);
+            index += 1;
+            continue;
+        }
+        if c == '"' {
+            index += 1;
+            break;
+        }
+        if c == '\\' {
+            index += 1;
+            let Some(escaped) = chars.get(index).copied() else {
+                return Err(format!("Invalid YAML at line {line}: unterminated escape"));
+            };
+            index += 1;
+            match escaped {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '0' => out.push('\0'),
+                'b' => out.push('\u{8}'),
+                'f' => out.push('\u{c}'),
+                'u' | 'U' | 'x' => {
+                    let digits = match escaped {
+                        'u' => 4,
+                        'U' => 8,
+                        _ => 2,
+                    };
+                    let Some(end) = index.checked_add(digits) else {
+                        return Err(format!(
+                            "Invalid YAML at line {line}: incomplete unicode escape"
+                        ));
+                    };
+                    if end > chars.len() {
+                        return Err(format!(
+                            "Invalid YAML at line {line}: incomplete unicode escape"
+                        ));
+                    }
+                    let hex: String = chars[index..end].iter().collect();
+                    let code = u32::from_str_radix(&hex, 16).map_err(|_| {
+                        format!(
+                            "Invalid YAML at line {line}: bad unicode escape '\\{escaped}{hex}'"
+                        )
+                    })?;
+                    let Some(c) = char::from_u32(code) else {
+                        return Err(format!(
+                            "Invalid YAML at line {line}: unicode escape is not a scalar value"
+                        ));
+                    };
+                    out.push(c);
+                    index = end;
+                }
+                other => {
+                    return Err(format!(
+                        "Invalid YAML at line {line}: unknown escape '\\{other}'"
+                    ))
+                }
+            }
+            continue;
+        }
+        out.push(c);
+        index += 1;
+    }
+    if index != chars.len() {
+        return Err(format!(
+            "Invalid YAML at line {line}: trailing text after quoted string"
+        ));
+    }
+    Ok(Value::Text(out))
+}
+
+fn parse_yaml_plain(text: &str) -> Value {
+    match text {
+        "null" | "Null" | "NULL" | "~" => return Value::Nothing(),
+        "true" | "True" | "TRUE" => return Value::YesNo(true),
+        "false" | "False" | "FALSE" => return Value::YesNo(false),
+        _ => {}
+    }
+    if let Some(hex) = text.strip_prefix("0x") {
+        if let Ok(number) = i64::from_str_radix(hex, 16) {
+            return Value::Number(number as f64);
+        }
+    }
+    let bytes = text.as_bytes();
+    if !bytes.is_empty()
+        && (bytes[0].is_ascii_digit()
+            || matches!(bytes[0], b'+' | b'-' | b'.')
+            || (bytes[0].is_ascii_digit() && bytes.len() > 1))
+    {
+        let cleaned = text.replace('_', "");
+        if let Ok(number) = cleaned.parse::<f64>() {
+            if number.is_finite() {
+                return Value::Number(number);
+            }
+        }
+    }
+    Value::Text(text.to_string())
+}
+
+fn clone_yaml_bounded(value: &Value, budget: &mut usize, line: usize) -> Result<Value, String> {
+    if *budget == 0 {
+        return Err(format!(
+            "Invalid YAML at line {line}: alias expansion exceeds the {MAX_YAML_ALIAS_NODES}-node limit"
+        ));
+    }
+    *budget -= 1;
+    match value.kind() {
+        ValueKind::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                out.push(clone_yaml_bounded(item, budget, line)?);
+            }
+            Ok(Value::list(out))
+        }
+        ValueKind::Record(fields) => {
+            let mut out = Fields::new();
+            for (key, field) in fields.iter() {
+                out.insert(key.clone(), clone_yaml_bounded(field, budget, line)?);
+            }
+            Ok(Value::record(out))
+        }
+        _ => Ok(value.clone()),
+    }
+}
+
+/// Writes a value as block-style YAML with sorted mapping keys.
+pub(crate) fn yaml_stringify(value: &Value) -> Result<String, String> {
+    let mut out = String::new();
+    write_yaml_block(&mut out, value, 0, 0)?;
+    Ok(out.trim_end_matches('\n').to_string())
+}
+
+fn write_yaml_block(
+    out: &mut String,
+    value: &Value,
+    indent: usize,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_YAML_DEPTH {
+        return Err(format!(
+            "yaml.stringify: values nest deeper than the supported maximum of {MAX_YAML_DEPTH}"
+        ));
+    }
+    match value.kind() {
+        ValueKind::Record(fields) => {
+            if fields.is_empty() {
+                out.push_str("{}");
+                return Ok(());
+            }
+            let mut entries: Vec<(&String, &Value)> = fields.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            for (index, (key, field)) in entries.into_iter().enumerate() {
+                if index > 0 {
+                    out.push('\n');
+                }
+                for _ in 0..indent {
+                    out.push(' ');
+                }
+                write_yaml_key(out, key);
+                out.push(':');
+                write_yaml_child(out, field, indent, depth)?;
+            }
+        }
+        ValueKind::List(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return Ok(());
+            }
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push('\n');
+                }
+                for _ in 0..indent {
+                    out.push(' ');
+                }
+                out.push('-');
+                write_yaml_child(out, item, indent, depth)?;
+            }
+        }
+        _ => out.push_str(&yaml_scalar(value)?),
+    }
+    Ok(())
+}
+
+fn write_yaml_child(
+    out: &mut String,
+    value: &Value,
+    indent: usize,
+    depth: usize,
+) -> Result<(), String> {
+    match value.kind() {
+        ValueKind::Record(fields) if !fields.is_empty() => {
+            out.push('\n');
+            write_yaml_block(out, value, indent + 2, depth + 1)
+        }
+        ValueKind::List(items) if !items.is_empty() => {
+            out.push('\n');
+            write_yaml_block(out, value, indent + 2, depth + 1)
+        }
+        _ => {
+            out.push(' ');
+            write_yaml_block(out, value, indent, depth + 1)
+        }
+    }
+}
+
+fn write_yaml_key(out: &mut String, key: &str) {
+    let plain = !key.is_empty()
+        && !key.starts_with('-')
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if plain {
+        out.push_str(key);
+    } else {
+        write_yaml_string(out, key);
+    }
+}
+
+fn yaml_scalar(value: &Value) -> Result<String, String> {
+    Ok(match value.kind() {
+        ValueKind::Nothing => "null".to_string(),
+        ValueKind::YesNo(flag) => if flag { "true" } else { "false" }.to_string(),
+        ValueKind::Number(number) => {
+            if !number.is_finite() {
+                return Err(
+                    "yaml.stringify cannot write a non-finite number; YAML has no finite \
+                     spelling for it"
+                        .to_string(),
+                );
+            }
+            if number.fract() == 0.0
+                && number.abs() <= 9_007_199_254_740_992.0
+                && !(number == 0.0 && number.is_sign_negative())
+            {
+                format!("{}", number as i64)
+            } else {
+                format!("{number:?}")
+            }
+        }
+        ValueKind::Text(text) => {
+            let mut out = String::new();
+            write_yaml_string(&mut out, text.as_str());
+            out
+        }
+        other => {
+            return Err(format!(
+                "yaml.stringify cannot write a {} value; YAML output is limited to scalars, \
+                 sequences and mappings",
+                other.type_name()
+            ))
+        }
+    })
+}
+
+fn write_yaml_string(out: &mut String, text: &str) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+// ------------------------------------------------------------------ XML
+
+const MAX_XML_DEPTH: usize = 128;
+const MAX_XML_ENTITY_EXPANSIONS: usize = 10_000;
+
+struct XmlParser {
+    chars: Vec<char>,
+    at: usize,
+    entity_expansions: usize,
+}
+
+/// Parses XML into element records `{name, attributes, children}`. A DOCTYPE
+/// declaration is refused outright, so external entities (XXE) are disabled;
+/// only the five predefined entities and numeric character references are
+/// understood, and the total number of expansions is capped.
+pub(crate) fn xml_parse(text: &str) -> Result<Value, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut parser = XmlParser {
+        chars: text.chars().collect(),
+        at: 0,
+        entity_expansions: 0,
+    };
+    parser.skip_misc(true)?;
+    if parser.at_end() {
+        return Err("Invalid XML: the document has no root element".to_string());
+    }
+    let root = parser.parse_element(0)?;
+    parser.skip_misc(false)?;
+    if !parser.at_end() {
+        return Err(format!(
+            "Invalid XML: unexpected trailing content at character {}",
+            parser.at + 1
+        ));
+    }
+    Ok(root)
+}
+
+impl XmlParser {
+    fn at_end(&self) -> bool {
+        self.at >= self.chars.len()
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.at).copied()
+    }
+
+    fn starts_with(&self, pattern: &str) -> bool {
+        pattern
+            .chars()
+            .enumerate()
+            .all(|(offset, c)| self.chars.get(self.at + offset).copied() == Some(c))
+    }
+
+    fn skip_whitespace(&mut self) {
+        while self.peek().is_some_and(char::is_whitespace) {
+            self.at += 1;
+        }
+    }
+
+    fn skip_misc(&mut self, allow_doctype_check: bool) -> Result<(), String> {
+        loop {
+            self.skip_whitespace();
+            if self.starts_with("<!--") {
+                self.skip_comment()?;
+                continue;
+            }
+            if self.starts_with("<?") {
+                self.skip_pi()?;
+                continue;
+            }
+            if self.starts_with("<!DOCTYPE") || self.starts_with("<!ENTITY") {
+                return Err(
+                    "Invalid XML: DOCTYPE and entity declarations are refused; external DTD \
+                     and XXE resolution are disabled"
+                        .to_string(),
+                );
+            }
+            if self.starts_with("<!") && allow_doctype_check {
+                return Err("Invalid XML: unsupported declaration".to_string());
+            }
+            return Ok(());
+        }
+    }
+
+    fn skip_comment(&mut self) -> Result<(), String> {
+        if !self.starts_with("<!--") {
+            return Err("Invalid XML: malformed comment".to_string());
+        }
+        self.at += 4;
+        while !self.at_end() {
+            if self.starts_with("-->") {
+                self.at += 3;
+                return Ok(());
+            }
+            self.at += 1;
+        }
+        Err("Invalid XML: unterminated comment".to_string())
+    }
+
+    fn skip_pi(&mut self) -> Result<(), String> {
+        if !self.starts_with("<?") {
+            return Err("Invalid XML: malformed processing instruction".to_string());
+        }
+        self.at += 2;
+        while !self.at_end() {
+            if self.starts_with("?>") {
+                self.at += 2;
+                return Ok(());
+            }
+            self.at += 1;
+        }
+        Err("Invalid XML: unterminated processing instruction".to_string())
+    }
+
+    fn parse_name(&mut self) -> Result<String, String> {
+        let start = self.at;
+        let Some(first) = self.peek() else {
+            return Err("Invalid XML: expected a name".to_string());
+        };
+        if !(first.is_alphabetic() || first == '_' || first == ':') {
+            return Err(format!(
+                "Invalid XML: '{first}' cannot start a name at character {}",
+                self.at + 1
+            ));
+        }
+        self.at += 1;
+        while let Some(c) = self.peek() {
+            if c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':') {
+                self.at += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(self.chars[start..self.at].iter().collect())
+    }
+
+    fn parse_element(&mut self, depth: usize) -> Result<Value, String> {
+        if depth > MAX_XML_DEPTH {
+            return Err(format!(
+                "Invalid XML: nesting exceeds the {MAX_XML_DEPTH}-level limit"
+            ));
+        }
+        self.expect('<')?;
+        let name = self.parse_name()?;
+        let mut attributes = Fields::new();
+        loop {
+            self.skip_whitespace();
+            if self.starts_with("/>") {
+                self.at += 2;
+                return Ok(xml_element(name, attributes, Vec::new()));
+            }
+            if self.starts_with(">") {
+                self.at += 1;
+                break;
+            }
+            if self.at_end() {
+                return Err(format!("Invalid XML: unterminated start tag '<{name}>'"));
+            }
+            let attribute_name = self.parse_name()?;
+            self.skip_whitespace();
+            self.expect('=')?;
+            self.skip_whitespace();
+            let quote = match self.peek() {
+                Some(c @ ('"' | '\'')) => {
+                    self.at += 1;
+                    c
+                }
+                _ => {
+                    return Err(format!(
+                        "Invalid XML: attribute '{attribute_name}' needs a quoted value"
+                    ))
+                }
+            };
+            let mut raw = String::new();
+            let mut closed = false;
+            while let Some(c) = self.peek() {
+                if c == quote {
+                    self.at += 1;
+                    closed = true;
+                    break;
+                }
+                if c == '<' {
+                    return Err(
+                        "Invalid XML: '<' is not allowed inside an attribute value".to_string()
+                    );
+                }
+                raw.push(c);
+                self.at += 1;
+            }
+            if !closed {
+                return Err(format!(
+                    "Invalid XML: unterminated attribute value for '{attribute_name}'"
+                ));
+            }
+            let value = self.decode_entities(&raw)?;
+            if attributes.contains_key(&attribute_name) {
+                return Err(format!(
+                    "Invalid XML: duplicate attribute '{attribute_name}' on '<{name}>'"
+                ));
+            }
+            attributes.insert(attribute_name, Value::Text(value));
+        }
+
+        let mut children: Vec<Value> = Vec::new();
+        let mut text = String::new();
+        loop {
+            if self.at_end() {
+                return Err(format!("Invalid XML: element '<{name}>' is not closed"));
+            }
+            if self.starts_with("</") {
+                if !text.is_empty() {
+                    children.push(Value::Text(std::mem::take(&mut text)));
+                }
+                self.at += 2;
+                let closing = self.parse_name()?;
+                self.skip_whitespace();
+                self.expect('>')?;
+                if closing != name {
+                    return Err(format!(
+                        "Invalid XML: closing tag '</{closing}>' does not match '<{name}>'"
+                    ));
+                }
+                return Ok(xml_element(name, attributes, children));
+            }
+            if self.starts_with("<!--") {
+                self.skip_comment()?;
+                continue;
+            }
+            if self.starts_with("<![CDATA[") {
+                self.at += 9;
+                let mut data = String::new();
+                loop {
+                    if self.at_end() {
+                        return Err("Invalid XML: unterminated CDATA section".to_string());
+                    }
+                    if self.starts_with("]]>") {
+                        self.at += 3;
+                        break;
+                    }
+                    let c = self.chars[self.at];
+                    data.push(c);
+                    self.at += 1;
+                }
+                text.push_str(&data);
+                continue;
+            }
+            if self.starts_with("<?") {
+                self.skip_pi()?;
+                continue;
+            }
+            if self.starts_with("<!") {
+                return Err(
+                    "Invalid XML: DOCTYPE and entity declarations are refused; external DTD \
+                     and XXE resolution are disabled"
+                        .to_string(),
+                );
+            }
+            if self.peek() == Some('<') {
+                if !text.is_empty() {
+                    children.push(Value::Text(std::mem::take(&mut text)));
+                }
+                children.push(self.parse_element(depth + 1)?);
+                continue;
+            }
+            let c = self.chars[self.at];
+            if c == '&' {
+                let decoded = self.parse_entity()?;
+                text.push(decoded);
+            } else {
+                text.push(c);
+                self.at += 1;
+            }
+        }
+    }
+
+    fn expect(&mut self, expected: char) -> Result<(), String> {
+        match self.peek() {
+            Some(c) if c == expected => {
+                self.at += 1;
+                Ok(())
+            }
+            Some(c) => Err(format!(
+                "Invalid XML: expected '{expected}', found '{c}' at character {}",
+                self.at + 1
+            )),
+            None => Err(format!(
+                "Invalid XML: expected '{expected}', found end of input"
+            )),
+        }
+    }
+
+    fn decode_entities(&mut self, text: &str) -> Result<String, String> {
+        let original = self.chars.clone();
+        let saved = self.at;
+        self.chars = text.chars().collect();
+        self.at = 0;
+        let mut out = String::new();
+        let result = (|| {
+            while let Some(c) = self.peek() {
+                if c == '&' {
+                    out.push(self.parse_entity()?);
+                } else {
+                    out.push(c);
+                    self.at += 1;
+                }
+            }
+            Ok(out)
+        })();
+        self.chars = original;
+        self.at = saved;
+        result
+    }
+
+    fn parse_entity(&mut self) -> Result<char, String> {
+        if !self.starts_with("&") {
+            return Err("Invalid XML: expected an entity".to_string());
+        }
+        self.at += 1;
+        let start = self.at;
+        let mut saw_semicolon = false;
+        while let Some(c) = self.peek() {
+            if c == ';' {
+                saw_semicolon = true;
+                break;
+            }
+            if c.is_whitespace() || matches!(c, '<' | '&') {
+                break;
+            }
+            self.at += 1;
+        }
+        if !saw_semicolon {
+            return Err("Invalid XML: unterminated entity reference".to_string());
+        }
+        let name: String = self.chars[start..self.at].iter().collect();
+        self.at += 1;
+        self.entity_expansions += 1;
+        if self.entity_expansions > MAX_XML_ENTITY_EXPANSIONS {
+            return Err(format!(
+                "Invalid XML: entity expansion exceeds the {MAX_XML_ENTITY_EXPANSIONS}-entity limit"
+            ));
+        }
+        match name.as_str() {
+            "amp" => Ok('&'),
+            "lt" => Ok('<'),
+            "gt" => Ok('>'),
+            "quot" => Ok('"'),
+            "apos" => Ok('\''),
+            _ => {
+                let Some(number) = name.strip_prefix('#') else {
+                    return Err(format!("Invalid XML: unknown entity '&{name};'"));
+                };
+                let code = if let Some(hex) = number.strip_prefix('x') {
+                    u32::from_str_radix(hex, 16)
+                        .map_err(|_| format!("Invalid XML: bad numeric entity '&{name};'"))?
+                } else {
+                    number
+                        .parse::<u32>()
+                        .map_err(|_| format!("Invalid XML: bad numeric entity '&{name};'"))?
+                };
+                char::from_u32(code)
+                    .ok_or_else(|| format!("Invalid XML: bad numeric entity '&{name};'"))
+            }
+        }
+    }
+}
+
+fn xml_element(name: String, attributes: Fields, children: Vec<Value>) -> Value {
+    let mut element = Fields::new();
+    element.insert("name".to_string(), Value::Text(name));
+    element.insert("attributes".to_string(), Value::record(attributes));
+    element.insert("children".to_string(), Value::list(children));
+    Value::record(element)
+}
+
+/// Writes an element record as XML, sorting attributes by name.
+pub(crate) fn xml_stringify(value: &Value) -> Result<String, String> {
+    let mut out = String::new();
+    write_xml_element(&mut out, value, 0)?;
+    Ok(out)
+}
+
+fn write_xml_element(out: &mut String, value: &Value, depth: usize) -> Result<(), String> {
+    if depth > MAX_XML_DEPTH {
+        return Err(format!(
+            "xml.stringify: elements nest deeper than the supported maximum of {MAX_XML_DEPTH}"
+        ));
+    }
+    let ValueKind::Record(fields) = value.kind() else {
+        return Err(format!(
+            "xml.stringify requires an element record with name, attributes and children, \
+             got {}",
+            value.type_name()
+        ));
+    };
+    let Some(name) = fields.get("name").and_then(Value::as_text) else {
+        return Err("xml.stringify requires a text 'name' field".to_string());
+    };
+    if !is_xml_name(name) {
+        return Err(format!(
+            "xml.stringify: '{name}' is not a valid XML element name"
+        ));
+    }
+    out.push('<');
+    out.push_str(name);
+
+    let Some(attributes) = fields.get("attributes") else {
+        return Err("xml.stringify requires an 'attributes' record".to_string());
+    };
+    let ValueKind::Record(attributes) = attributes.kind() else {
+        return Err("xml.stringify requires 'attributes' to be a record".to_string());
+    };
+    let mut ordered: Vec<(&String, &Value)> = attributes.iter().collect();
+    ordered.sort_by(|a, b| a.0.cmp(b.0));
+    for (attribute_name, attribute_value) in ordered {
+        if !is_xml_name(attribute_name) {
+            return Err(format!(
+                "xml.stringify: '{attribute_name}' is not a valid XML attribute name"
+            ));
+        }
+        let ValueKind::Text(text) = attribute_value.kind() else {
+            return Err(format!(
+                "xml.stringify: attribute '{attribute_name}' must be text, got {}",
+                attribute_value.type_name()
+            ));
+        };
+        out.push(' ');
+        out.push_str(attribute_name);
+        out.push_str("=\"");
+        write_xml_escaped(out, text.as_str(), true);
+        out.push('"');
+    }
+
+    let Some(children) = fields.get("children") else {
+        return Err("xml.stringify requires a 'children' list".to_string());
+    };
+    let ValueKind::List(children) = children.kind() else {
+        return Err("xml.stringify requires 'children' to be a list".to_string());
+    };
+    if children.is_empty() {
+        out.push_str("/>");
+        return Ok(());
+    }
+    out.push('>');
+    for child in children.iter() {
+        match child.kind() {
+            ValueKind::Text(text) => write_xml_escaped(out, text.as_str(), false),
+            ValueKind::Record(_) => write_xml_element(out, child, depth + 1)?,
+            other => {
+                return Err(format!(
+                    "xml.stringify: a child must be text or an element record, got {}",
+                    other.type_name()
+                ))
+            }
+        }
+    }
+    out.push_str("</");
+    out.push_str(name);
+    out.push('>');
+    Ok(())
+}
+
+fn is_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_alphabetic() || first == '_' || first == ':') {
+        return false;
+    }
+    chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+}
+
+fn write_xml_escaped(out: &mut String, text: &str, attribute: bool) {
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if attribute => out.push_str("&quot;"),
+            '\'' if attribute => out.push_str("&apos;"),
+            '\r' => out.push_str("&#13;"),
+            '\n' if attribute => out.push_str("&#10;"),
+            '\t' if attribute => out.push_str("&#9;"),
+            c => out.push(c),
+        }
+    }
+}
+
 // ------------------------------------------------------------------ archives
 
 /// Reads a record of `name -> text` entries, or a byte list, into the bytes an

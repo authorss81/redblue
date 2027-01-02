@@ -2176,14 +2176,16 @@ set report to csv.stringify(rows)                 // "name,age\nAlice,30"
 set lines to json.stringify_lines([obj])          // one JSON value per line
 set decoded to json.parse_lines(lines)            // [obj]
 set config to toml.parse("name = \"Ada\"\n")      // {name: Ada}
+set toml_text to toml.stringify({name: "Ada"})    // "name = \"Ada\""
 ```
 
 A text is written between double quotes, and a quote *inside* one is escaped
 `\"` — there are no single-quoted strings, so `'{"name": "Alice"}'` is a
 `LexerError` at the first quote rather than a JSON document.
 
-There is no `formats` module. JSON, CSV, TOML and the archive formats are
-their own modules, spelled `json.*`, `csv.*`, `toml.*`, `zip.*` and `tar.*`.
+There is no `formats` module. JSON, CSV, TOML, YAML, XML and the archive formats
+are their own modules, spelled `json.*`, `csv.*`, `toml.*`, `yaml.*`, `xml.*`,
+`zip.*` and `tar.*`.
 
 `csv.stringify` writes a row of text cells and quotes a cell when it contains a
 comma, a quote, a carriage return or a newline, when it has leading or trailing
@@ -2225,6 +2227,41 @@ rather than rounded, and re-opening a table or turning an array value into an
 array of tables is refused like any other duplicate definition. A duplicate key
 is refused, and every refusal is a catchable `RuntimeError` naming the line. A
 leading UTF-8 BOM is accepted.
+
+`toml.stringify` writes a record as a TOML document with keys sorted, quoting
+keys and strings where TOML requires it and refusing `nothing` or a non-finite
+number. `yaml.parse` reads a safe subset of YAML — mappings, sequences, quoted
+and plain scalars, anchors and bounded aliases — and refuses custom `!` tags,
+undefined aliases and alias expansion past the node limit. `yaml.stringify`
+writes block-style YAML with sorted keys. `xml.parse` reads elements, attributes,
+text, comments, CDATA and processing instructions while refusing `DOCTYPE`,
+external entities and unknown entities; `xml.stringify` writes an element record
+`{name, attributes, children}` with sorted attributes and escaped text.
+
+`json.open_lines(path)`, `json.next_item(handle)` and `json.close(handle)` stream
+a JSON Lines file one value at a time, skipping blank lines and closing the
+handle on the first malformed line. `csv.open_stream(path)`, `csv.next_row(handle)`
+and `csv.close(handle)` stream CSV rows without holding the whole document,
+using the same quoting and trimming rules as `csv.parse`. A single physical line
+or reconstructed record past 1,048,576 bytes is refused with an error naming the
+maximum record size.
+
+Streaming handles and the safe YAML and XML modules are used like this:
+
+```text
+files.write("stream.jsonl", "{\"a\": 1}\n")
+set json_handle to json.open_lines("stream.jsonl")
+set json_item to json.next_item(json_handle)      // {a: 1}
+json.close(json_handle)
+files.write("stream.csv", "name,age\nAda,30\n")
+set csv_handle to csv.open_stream("stream.csv")
+set csv_row to csv.next_row(csv_handle)           // [name, age]
+csv.close(csv_handle)
+set yaml_text to yaml.stringify(obj)              // "name: Alice"
+set yaml_doc to yaml.parse(yaml_text)             // {name: Alice}
+set xml_text to xml.stringify({name: "root", attributes: {}, children: ["hi"]})
+set xml_doc to xml.parse(xml_text)                // {name: root, ...}
+```
 
 ### zip and tar
 

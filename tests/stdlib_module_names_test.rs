@@ -1408,6 +1408,16 @@ say network.post("{address}/echo", "ping")"#
             "{name: Ada}\n".to_string(),
         ),
         (
+            "yaml",
+            r#"say yaml.parse(yaml.stringify({a: 1})).a"#.to_string(),
+            "1\n".to_string(),
+        ),
+        (
+            "xml",
+            r#"say xml.parse("<a>hi</a>").children[0]"#.to_string(),
+            "hi\n".to_string(),
+        ),
+        (
             "tui",
             r#"say tui.frame("Hi", 4, 3)"#.to_string(),
             "+--+\n|Hi|\n+--+\n".to_string(),

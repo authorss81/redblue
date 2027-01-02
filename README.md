@@ -384,15 +384,26 @@ that cannot be forged or reused after `ffi.close`, and `ffi.call` type-checks th
 signature and every argument before it refuses: this build validates a
 declaration and does not yet marshal the native call.
 
-### JSON and CSV
+### JSON, CSV, TOML, YAML and XML
 ```
 json.parse(text)     // Parse JSON to record
 json.stringify(value)
 json.parse_lines(text)      // one JSON value per line -> list
 json.stringify_lines(list)  // a list -> one JSON value per line
+json.open_lines(path)       // streaming JSON Lines reader handle
+json.next_item(handle)      // next JSON value, or nothing at end of file
+json.close(handle)          // release the JSON reader
 csv.parse(text)     // Parse CSV to list of lists
 csv.stringify(rows) // Write rows, quoting commas, quotes, newlines and space
+csv.open_stream(path)       // streaming CSV reader handle
+csv.next_row(handle)        // next row, or nothing at end of file
+csv.close(handle)           // release the CSV reader
 toml.parse(text)    // the documented TOML subset -> record
+toml.stringify(record)      // record -> sorted TOML document
+yaml.parse(text)            // safe YAML subset -> value
+yaml.stringify(value)       // value -> block-style YAML with sorted keys
+xml.parse(text)             // XML document -> element record
+xml.stringify(element)      // element record -> XML with sorted attributes
 ```
 
 ### Zip and Tar

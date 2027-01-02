@@ -88,37 +88,268 @@ const TOKEN_BYTES: usize = 16;
 /// would be a capability bypass whenever any reader is live. The serial is
 /// drawn from the host's random source instead, so the only way to name a
 /// reader is to hold the handle `files.open_lines` answered for it.
-fn random_serial(span: Span) -> Result<String> {
+fn random_serial(stream_type: StreamType, span: Span) -> Result<String> {
     let mut bytes = [0u8; TOKEN_BYTES];
     crate::random::fill(&mut bytes).map_err(|error| {
         Error::Runtime(
-            format!("files.open_lines: could not read random bytes for a reader serial: {error}"),
+            format!(
+                "{}: could not read random bytes for a reader serial: {error}",
+                stream_type.open_call()
+            ),
             span,
         )
     })?;
     Ok(hex::encode(bytes))
 }
 
-/// The field that marks a record as a file reader handle.
+/// The field that marks a record as a streaming reader handle.
 const KIND_FIELD: &str = "kind";
 const KIND_VALUE: &str = "file_reader";
+const JSON_KIND_VALUE: &str = "json_reader";
+const CSV_KIND_VALUE: &str = "csv_reader";
 /// The id the registry issued for the reader.
 const ID_FIELD: &str = "id";
 /// The serial the registry issued for that id.
 const TOKEN_FIELD: &str = "token";
+
+/// The largest physical line or reconstructed record a streaming format reader
+/// will buffer. A record past this bound is refused rather than allowed to
+/// consume memory in proportion to the input.
+const MAX_RECORD_BYTES: usize = 1024 * 1024;
+
+/// Which streaming surface issued a handle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamType {
+    Files,
+    Json,
+    Csv,
+}
+
+impl StreamType {
+    fn marker(self) -> &'static str {
+        match self {
+            StreamType::Files => KIND_VALUE,
+            StreamType::Json => JSON_KIND_VALUE,
+            StreamType::Csv => CSV_KIND_VALUE,
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            StreamType::Files => "file",
+            StreamType::Json => "json",
+            StreamType::Csv => "csv",
+        }
+    }
+
+    fn open_call(self) -> &'static str {
+        match self {
+            StreamType::Files => "files.open_lines",
+            StreamType::Json => "json.open_lines",
+            StreamType::Csv => "csv.open_stream",
+        }
+    }
+
+    fn from_call(call: &str) -> StreamType {
+        if call.starts_with("json.") {
+            StreamType::Json
+        } else if call.starts_with("csv.") {
+            StreamType::Csv
+        } else {
+            StreamType::Files
+        }
+    }
+}
+
+/// A JSON Lines reader: one bounded line at a time.
+struct JsonReader {
+    reader: LineReader,
+    line: usize,
+}
+
+/// A CSV record reader. The state is the one `csv.parse` uses, driven one
+/// character at a time so a record can span physical lines inside quotes
+/// without the whole document ever being held.
+struct CsvReader {
+    reader: LineReader,
+    chars: Vec<char>,
+    pos: usize,
+    line_number: usize,
+    field: String,
+    row: Vec<Value>,
+    in_quotes: bool,
+    quote_pending: bool,
+    was_quoted: bool,
+    quote_closed: bool,
+    at_field_start: bool,
+    skip_lf: bool,
+    record_bytes: usize,
+}
+
+impl CsvReader {
+    fn new(reader: LineReader) -> CsvReader {
+        CsvReader {
+            reader,
+            chars: Vec::new(),
+            pos: 0,
+            line_number: 0,
+            field: String::new(),
+            row: Vec::new(),
+            in_quotes: false,
+            quote_pending: false,
+            was_quoted: false,
+            quote_closed: false,
+            at_field_start: true,
+            skip_lf: false,
+            record_bytes: 0,
+        }
+    }
+
+    fn next_char(&mut self) -> std::result::Result<Option<char>, String> {
+        loop {
+            if self.pos < self.chars.len() {
+                let c = self.chars[self.pos];
+                self.pos += 1;
+                return Ok(Some(c));
+            }
+            match self.reader.next_raw_line_bounded(MAX_RECORD_BYTES) {
+                Ok(Some(line)) => {
+                    self.line_number += 1;
+                    self.chars = line.chars().collect();
+                    self.pos = 0;
+                }
+                Ok(None) => return Ok(None),
+                Err(error) => {
+                    return Err(format!(
+                        "Failed to read CSV line {}: {error}",
+                        self.line_number + 1
+                    ))
+                }
+            }
+        }
+    }
+
+    fn next_row(&mut self) -> std::result::Result<Option<Value>, String> {
+        loop {
+            let Some(c) = self.next_char()? else {
+                return self.finish();
+            };
+            if self.skip_lf {
+                self.skip_lf = false;
+                if c == '\n' {
+                    continue;
+                }
+            }
+            self.record_bytes = self.record_bytes.saturating_add(c.len_utf8());
+            if self.record_bytes > MAX_RECORD_BYTES {
+                return Err(format!(
+                    "CSV record exceeds the maximum record size of {MAX_RECORD_BYTES} bytes"
+                ));
+            }
+            if self.quote_pending {
+                if c == '"' {
+                    self.field.push('"');
+                    self.quote_pending = false;
+                    continue;
+                }
+                self.quote_pending = false;
+                self.in_quotes = false;
+                self.quote_closed = true;
+            }
+            if self.in_quotes {
+                if c == '"' {
+                    self.quote_pending = true;
+                } else {
+                    self.field.push(c);
+                }
+                continue;
+            }
+            if self.quote_closed {
+                if matches!(c, ',' | '\n' | '\r') {
+                    self.quote_closed = false;
+                } else {
+                    continue;
+                }
+            }
+            match c {
+                '"' if self.at_field_start => {
+                    self.in_quotes = true;
+                    self.was_quoted = true;
+                    self.at_field_start = false;
+                }
+                ',' | '\n' | '\r' => {
+                    let cell = if self.was_quoted {
+                        std::mem::take(&mut self.field)
+                    } else {
+                        self.field.trim().to_string()
+                    };
+                    self.field.clear();
+                    self.row.push(Value::Text(cell));
+                    self.was_quoted = false;
+                    self.at_field_start = true;
+                    if c != ',' {
+                        if c == '\r' {
+                            self.skip_lf = true;
+                        }
+                        let row = Value::list(std::mem::take(&mut self.row));
+                        self.record_bytes = 0;
+                        return Ok(Some(row));
+                    }
+                }
+                _ => {
+                    self.field.push(c);
+                    self.at_field_start = false;
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self) -> std::result::Result<Option<Value>, String> {
+        if self.quote_pending {
+            self.quote_pending = false;
+            self.in_quotes = false;
+            self.quote_closed = true;
+        }
+        if self.in_quotes {
+            return Err("Invalid CSV: unterminated quoted field".to_string());
+        }
+        if self.at_field_start && self.row.is_empty() {
+            return Ok(None);
+        }
+        let cell = if self.was_quoted {
+            std::mem::take(&mut self.field)
+        } else {
+            self.field.trim().to_string()
+        };
+        self.field.clear();
+        self.row.push(Value::Text(cell));
+        self.was_quoted = false;
+        self.at_field_start = true;
+        self.record_bytes = 0;
+        Ok(Some(Value::list(std::mem::take(&mut self.row))))
+    }
+}
+
+enum StreamReader {
+    Lines(LineReader),
+    Json(JsonReader),
+    Csv(CsvReader),
+}
 
 /// One open reader.
 struct Open {
     id: u64,
     token: String,
     path: String,
-    reader: LineReader,
+    stream_type: StreamType,
+    reader: StreamReader,
 }
 
 /// One reader that reached end of file or failed to decode.
 struct Finished {
     id: u64,
     token: String,
+    stream_type: StreamType,
 }
 
 /// The table of readers one program running on one thread holds.
@@ -137,9 +368,19 @@ impl Registry {
         }
     }
 
-    /// Records a reader as finished, keeping the finished list bounded.
+    /// Records a file reader as finished, keeping the finished list bounded.
     fn finish(&mut self, id: u64, token: String) {
-        self.finished.push(Finished { id, token });
+        self.finish_kind(id, token, StreamType::Files);
+    }
+
+    /// Records a reader of any streaming surface as finished, keeping the
+    /// finished list bounded.
+    fn finish_kind(&mut self, id: u64, token: String, stream_type: StreamType) {
+        self.finished.push(Finished {
+            id,
+            token,
+            stream_type,
+        });
         if self.finished.len() > MAX_FINISHED {
             self.finished.remove(0);
         }
@@ -221,16 +462,133 @@ pub fn close(args: &[Value], span: Span) -> Result<Value> {
     REGISTRY.with(|cell| close_in(&mut cell.borrow_mut(), "files.close", handle, span))
 }
 
+/// `json.open_lines(path)` — opens a JSON Lines file as a streaming handle.
+pub fn json_open_lines(args: &[Value], span: Span) -> Result<Value> {
+    let Some(path) = args.first().and_then(crate::path::text_of) else {
+        return Err(Error::Runtime(
+            "json.open_lines requires a text path or a path value".to_string(),
+            span,
+        ));
+    };
+    REGISTRY.with(|cell| {
+        let mut registry = cell.borrow_mut();
+        refuse_when_full_for(&registry, "json.open_lines", StreamType::Json, path, span)?;
+        let reader = crate::vfs::open_lines(path)
+            .map_err(|error| Error::Io(format!("Failed to open '{path}': {error}")))?;
+        open_stream_in(
+            &mut registry,
+            path,
+            StreamType::Json,
+            StreamReader::Json(JsonReader { reader, line: 0 }),
+            span,
+        )
+    })
+}
+
+/// `json.next_item(handle)` — the next JSON value, or `nothing` at end of file.
+pub fn json_next_item(args: &[Value], span: Span) -> Result<Value> {
+    let Some(handle) = args.first() else {
+        return Err(Error::Runtime(
+            "json.next_item requires a json reader handle from json.open_lines".to_string(),
+            span,
+        ));
+    };
+    REGISTRY.with(|cell| json_next_item_in(&mut cell.borrow_mut(), "json.next_item", handle, span))
+}
+
+/// `json.close(handle)` — releases a JSON Lines reader.
+pub fn json_close(args: &[Value], span: Span) -> Result<Value> {
+    let Some(handle) = args.first() else {
+        return Err(Error::Runtime(
+            "json.close requires a json reader handle from json.open_lines".to_string(),
+            span,
+        ));
+    };
+    REGISTRY.with(|cell| {
+        close_kind_in(
+            &mut cell.borrow_mut(),
+            "json.close",
+            handle,
+            span,
+            StreamType::Json,
+        )
+    })
+}
+
+/// `csv.open_stream(path)` — opens a CSV file as a streaming handle.
+pub fn csv_open_stream(args: &[Value], span: Span) -> Result<Value> {
+    let Some(path) = args.first().and_then(crate::path::text_of) else {
+        return Err(Error::Runtime(
+            "csv.open_stream requires a text path or a path value".to_string(),
+            span,
+        ));
+    };
+    REGISTRY.with(|cell| {
+        let mut registry = cell.borrow_mut();
+        refuse_when_full_for(&registry, "csv.open_stream", StreamType::Csv, path, span)?;
+        let reader = crate::vfs::open_lines(path)
+            .map_err(|error| Error::Io(format!("Failed to open '{path}': {error}")))?;
+        open_stream_in(
+            &mut registry,
+            path,
+            StreamType::Csv,
+            StreamReader::Csv(CsvReader::new(reader)),
+            span,
+        )
+    })
+}
+
+/// `csv.next_row(handle)` — the next row, or `nothing` at end of file.
+pub fn csv_next_row(args: &[Value], span: Span) -> Result<Value> {
+    let Some(handle) = args.first() else {
+        return Err(Error::Runtime(
+            "csv.next_row requires a csv reader handle from csv.open_stream".to_string(),
+            span,
+        ));
+    };
+    REGISTRY.with(|cell| csv_next_row_in(&mut cell.borrow_mut(), "csv.next_row", handle, span))
+}
+
+/// `csv.close(handle)` — releases a CSV reader.
+pub fn csv_close(args: &[Value], span: Span) -> Result<Value> {
+    let Some(handle) = args.first() else {
+        return Err(Error::Runtime(
+            "csv.close requires a csv reader handle from csv.open_stream".to_string(),
+            span,
+        ));
+    };
+    REGISTRY.with(|cell| {
+        close_kind_in(
+            &mut cell.borrow_mut(),
+            "csv.close",
+            handle,
+            span,
+            StreamType::Csv,
+        )
+    })
+}
+
 /// Refuses a reader when every slot is taken, naming the path that was asked
 /// for. Shared by [`open`] — which checks before opening the OS file so a
 /// refused open never holds a descriptor — and [`open_in`], which keeps the
 /// bound pinned for a registry a test owns.
 fn refuse_when_full(registry: &Registry, path: &str, span: Span) -> Result<()> {
+    refuse_when_full_for(registry, "files.open_lines", StreamType::Files, path, span)
+}
+
+fn refuse_when_full_for(
+    registry: &Registry,
+    call: &str,
+    stream_type: StreamType,
+    path: &str,
+    span: Span,
+) -> Result<()> {
     if registry.open.len() >= MAX_READERS {
         return Err(Error::Runtime(
             format!(
-                "files.open_lines: this program already holds {MAX_READERS} open file \
-                 readers, the most it allows; close one before opening '{path}'"
+                "{call}: this program already holds {MAX_READERS} open {} readers, the most \
+                 it allows; close one before opening '{path}'",
+                stream_type.noun()
             ),
             span,
         ));
@@ -238,11 +596,28 @@ fn refuse_when_full(registry: &Registry, path: &str, span: Span) -> Result<()> {
     Ok(())
 }
 
-/// Opens a reader into `registry`. Split out so the slot bound and the serial
-/// check are testable against a registry a test owns, rather than the thread's
-/// table other tests in the same binary might be using at the same time.
+/// Opens a file reader into `registry`. Split out so the slot bound and the
+/// serial check are testable against a registry a test owns, rather than the
+/// thread's table other tests in the same binary might be using at the same
+/// time.
 fn open_in(registry: &mut Registry, path: &str, reader: LineReader, span: Span) -> Result<Value> {
-    refuse_when_full(registry, path, span)?;
+    open_stream_in(
+        registry,
+        path,
+        StreamType::Files,
+        StreamReader::Lines(reader),
+        span,
+    )
+}
+
+fn open_stream_in(
+    registry: &mut Registry,
+    path: &str,
+    stream_type: StreamType,
+    reader: StreamReader,
+    span: Span,
+) -> Result<Value> {
+    refuse_when_full_for(registry, stream_type.open_call(), stream_type, path, span)?;
     registry.serial = registry.serial.wrapping_add(1);
     // `serial` starts at zero and is incremented before use, so it names a
     // reader only once it is positive; a wrapped counter skips zero rather than
@@ -251,15 +626,19 @@ fn open_in(registry: &mut Registry, path: &str, reader: LineReader, span: Span) 
         registry.serial = 1;
     }
     let id = registry.serial;
-    let token = random_serial(span)?;
+    let token = random_serial(stream_type, span)?;
     registry.open.push(Open {
         id,
         token: token.clone(),
         path: path.to_string(),
+        stream_type,
         reader,
     });
     let mut fields = Fields::new();
-    fields.insert(KIND_FIELD.to_string(), Value::Text(KIND_VALUE.to_string()));
+    fields.insert(
+        KIND_FIELD.to_string(),
+        Value::Text(stream_type.marker().to_string()),
+    );
     fields.insert(ID_FIELD.to_string(), Value::Number(id as f64));
     fields.insert(TOKEN_FIELD.to_string(), Value::Text(token));
     fields.insert("path".to_string(), Value::Text(path.to_string()));
@@ -281,13 +660,24 @@ enum Named {
 /// issued. The serial is random, so a record built by hand cannot guess one
 /// from the id it copies off a real handle.
 fn named(registry: &Registry, call: &str, handle: &Value, span: Span) -> Result<Named> {
+    named_for(registry, call, handle, span, StreamType::from_call(call))
+}
+
+fn named_for(
+    registry: &Registry,
+    call: &str,
+    handle: &Value,
+    span: Span,
+    expected: StreamType,
+) -> Result<Named> {
+    let noun = expected.noun();
     let refuse = |detail: String| {
         Err(Error::Runtime(
             format!(
-                "{call} requires a file reader handle from files.open_lines, but was given \
-                 {}{detail}",
+                "{call} requires a {noun} reader handle from {}, but was given {}{detail}",
+                expected.open_call(),
                 if handle.type_name() == "record" {
-                    "a record that is not a live file reader handle".to_string()
+                    format!("a record that is not a live {noun} reader handle")
                 } else {
                     handle.type_name().to_string()
                 }
@@ -301,7 +691,7 @@ fn named(registry: &Registry, call: &str, handle: &Value, span: Span) -> Result<
     let Some(ValueKind::Text(marker)) = fields.get(KIND_FIELD).map(Value::kind) else {
         return refuse(String::new());
     };
-    if marker.as_str() != KIND_VALUE {
+    if marker.as_str() != expected.marker() {
         return refuse(String::new());
     }
     let Some(ValueKind::Number(number)) = fields.get(ID_FIELD).map(Value::kind) else {
@@ -322,19 +712,20 @@ fn named(registry: &Registry, call: &str, handle: &Value, span: Span) -> Result<
                 "; that serial is not the one this program issued for id {id}"
             ));
         }
+        if registry.open[index].stream_type != expected {
+            return refuse(String::new());
+        }
         return Ok(Named::Open(index));
     }
-    if let Some(index) = registry
-        .finished
-        .iter()
-        .position(|finished| finished.id == id && finished.token == token)
-    {
+    if let Some(index) = registry.finished.iter().position(|finished| {
+        finished.id == id && finished.token == token && finished.stream_type == expected
+    }) {
         return Ok(Named::Finished(index));
     }
     Err(Error::Runtime(
         format!(
-            "{call}: file reader id {id} is closed or was never issued; open one with \
-             files.open_lines"
+            "{call}: {noun} reader id {id} is closed or was never issued; open one with {}",
+            expected.open_call()
         ),
         span,
     ))
@@ -346,21 +737,24 @@ fn next_line_in(registry: &mut Registry, call: &str, handle: &Value, span: Span)
         Named::Finished(_) => Ok(Value::Nothing()),
         Named::Open(index) => {
             let label = registry.open[index].path.clone();
-            let id = registry.open[index].id;
-            let token = registry.open[index].token.clone();
-            let step = registry.open[index].reader.next_line();
+            let step = match &mut registry.open[index].reader {
+                StreamReader::Lines(reader) => reader.next_line(),
+                _ => unreachable!("a files handle holds a line reader"),
+            };
             match step {
                 Ok(Some(line)) => Ok(Value::Text(line)),
                 // End of file or a line that does not decode: either way the
                 // reader is done and its OS handle is dropped here.
                 Ok(None) => {
-                    registry.open.remove(index);
-                    registry.finish(id, token);
+                    finish_open_entry(registry, index);
                     Ok(Value::Nothing())
                 }
                 Err(error) => {
-                    registry.open.remove(index);
-                    registry.finish(id, token);
+                    // A line that does not decode finishes the file reader,
+                    // matching the documented `files.open_lines` contract: the
+                    // OS handle is released, the next read answers nothing, and
+                    // `files.close` still succeeds.
+                    finish_open_entry(registry, index);
                     Err(Error::Io(format!("Failed to read '{label}': {error}")))
                 }
             }
@@ -368,9 +762,120 @@ fn next_line_in(registry: &mut Registry, call: &str, handle: &Value, span: Span)
     }
 }
 
+/// `json.next_item(handle)` against `registry`.
+fn json_next_item_in(
+    registry: &mut Registry,
+    call: &str,
+    handle: &Value,
+    span: Span,
+) -> Result<Value> {
+    match named_for(registry, call, handle, span, StreamType::Json)? {
+        Named::Finished(_) => Ok(Value::Nothing()),
+        Named::Open(index) => loop {
+            let label = registry.open[index].path.clone();
+            let line_number = match &mut registry.open[index].reader {
+                StreamReader::Json(reader) => {
+                    reader.line += 1;
+                    reader.line
+                }
+                _ => unreachable!("a json handle holds a JSON Lines reader"),
+            };
+            let step = match &mut registry.open[index].reader {
+                StreamReader::Json(reader) => reader.reader.next_line_bounded(MAX_RECORD_BYTES),
+                _ => unreachable!("a json handle holds a JSON Lines reader"),
+            };
+            match step {
+                Ok(None) => {
+                    finish_open_entry(registry, index);
+                    return Ok(Value::Nothing());
+                }
+                Err(error) => {
+                    finish_open_entry(registry, index);
+                    return Err(Error::Runtime(
+                        format!("Invalid JSON on line {line_number} of '{label}': {error}"),
+                        span,
+                    ));
+                }
+                Ok(Some(raw)) => {
+                    let raw = if line_number == 1 {
+                        raw.strip_prefix('\u{feff}').unwrap_or(&raw)
+                    } else {
+                        &raw
+                    };
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match crate::runtime::parse_json_document(trimmed) {
+                        Ok(value) => return Ok(value),
+                        Err(message) => {
+                            finish_open_entry(registry, index);
+                            return Err(Error::Runtime(
+                                format!(
+                                    "Invalid JSON on line {line_number}: {}",
+                                    message.trim_start_matches("Invalid JSON: ")
+                                ),
+                                span,
+                            ));
+                        }
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// `csv.next_row(handle)` against `registry`.
+fn csv_next_row_in(
+    registry: &mut Registry,
+    call: &str,
+    handle: &Value,
+    span: Span,
+) -> Result<Value> {
+    match named_for(registry, call, handle, span, StreamType::Csv)? {
+        Named::Finished(_) => Ok(Value::Nothing()),
+        Named::Open(index) => {
+            let step = match &mut registry.open[index].reader {
+                StreamReader::Csv(reader) => reader.next_row(),
+                _ => unreachable!("a csv handle holds a CSV reader"),
+            };
+            match step {
+                Ok(Some(row)) => Ok(row),
+                Ok(None) => {
+                    finish_open_entry(registry, index);
+                    Ok(Value::Nothing())
+                }
+                Err(message) => {
+                    finish_open_entry(registry, index);
+                    Err(Error::Runtime(format!("{call}: {message}"), span))
+                }
+            }
+        }
+    }
+}
+
+fn finish_open_entry(registry: &mut Registry, index: usize) {
+    let open = registry.open.remove(index);
+    if open.stream_type == StreamType::Files {
+        registry.finish(open.id, open.token);
+    } else {
+        registry.finish_kind(open.id, open.token, open.stream_type);
+    }
+}
+
 /// `files.close(handle)` against `registry`.
 fn close_in(registry: &mut Registry, call: &str, handle: &Value, span: Span) -> Result<Value> {
-    match named(registry, call, handle, span)? {
+    close_kind_in(registry, call, handle, span, StreamType::from_call(call))
+}
+
+fn close_kind_in(
+    registry: &mut Registry,
+    call: &str,
+    handle: &Value,
+    span: Span,
+    expected: StreamType,
+) -> Result<Value> {
+    match named_for(registry, call, handle, span, expected)? {
         Named::Open(index) => {
             registry.open.remove(index);
             Ok(Value::Nothing())
