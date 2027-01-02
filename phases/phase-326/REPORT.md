@@ -8,11 +8,11 @@
 | src/stdlib.rs | +112 −0 | Registered 4 new math and 12 new matrix module builtins plus flat names, `MODULE_MEMBERS`, builtin names and signatures. |
 | src/capability.rs | +16 −0 | Listed the new pure builtins in the capability table. |
 | src/runtime.rs | +2 −1 | Allowed `.L` / `.U` properties on matrix values returned by `matrix.cholesky`. |
-| tests/stats_linalg_test.rs | new file, 1026 lines | 17-test integration suite exercising both the interpreter and bytecode VM. |
+| tests/stats_linalg_test.rs | new file, 1234 lines | 23-test integration suite exercising both the interpreter and bytecode VM. |
 | tests/stdlib_module_docs_test.rs | +87 −0 | Added answerable rows for the 16 new builtins. |
 | SPEC.md, README.md, SURVEY.md | +78 / +20 / +72 | Documented the new statistics and linear algebra surface and updated survey counts. |
 | docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md | 1 row | Marked `F-048-03` `[RESOLVED]` with phase reference and pinning test. |
-| tests/doc_blocks_{runs,fragments,known_fail}.txt | re-keyed | Re-keyed SPEC.md fenced blocks shifted by documentation additions. |
+| tests/doc_blocks_{runs,fragments,known_fail}.txt | re-keyed | Re-keyed SPEC.md fenced blocks shifted by documentation additions; corrected the final six keys to the current SPEC line numbers. |
 
 ## Tests added
 | Test | Edge class covered |
@@ -39,6 +39,12 @@
 | `edge_decompositions_name_the_operation_on_nonfinite_intermediates` | operation-named non-finite diagnostics for `det`, `rank`, `lu`, `qr`, and `cholesky` |
 | `edge_tiny_magnitudes_and_finite_determinants_keep_their_answers` | tiny-magnitude `z_scores` / `linear_regression`, finite mixed-extreme determinant, provenance-free Cholesky `.L` / `.U` equality |
 | `edge_max_abs_propagates_nan_and_entry_points_refuse_it` (unit) | latent NaN input is rejected by `det`, `rank`, `cholesky`, `svd`, and `eigvals` |
+| `edge_singleton_matrix_and_statistics_keep_their_answers` | singleton/zero-boundary statistics and 1x1 matrix operations |
+| `edge_diagonal_matrix_decompositions_reconstruct_and_sort` | diagonal QR/LU/Cholesky/SVD reconstruction and sorted symmetric eigenvalues |
+| `edge_singleton_and_diagonal_bad_inputs_produce_clean_failures` | singleton/non-square/singular/complex inputs refused on both engines |
+| `edge_determinant_of_f64_max_keeps_the_largest_finite_answer` | largest finite pivot determinant stays exact and does not collapse to zero |
+| `edge_svd_work_limits_accept_wide_small_matrices_and_refuse_tall_ones` | wide SVD accepted while tall over-budget SVD is refused with shape and limit |
+| `edge_svd_work_budget_counts_the_long_dimension_in_the_jacobi_term` (unit) | SVD work model accounts for the longer row/column dimension |
 
 Test matrix notes: `unicode`, `nesting_recursion`, `duplicate_missing_keys` are N/A for these numeric list/matrix kernels (no text or nested-record inputs). `resource_limit` is covered by the invalid-size / work-limit checks in `edge_statistics_and_matrix_operations_refuse_bad_input`. `malformed_input` is covered by malformed matrix shapes and non-list/non-number arguments. `empty`, `singleton`, `boundary`, `out_of_bounds`, `type_mismatch`, `numeric_boundary` are covered above.
 
@@ -47,8 +53,10 @@ Test matrix notes: `unicode`, `nesting_recursion`, `duplicate_missing_keys` are 
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
-| `cargo test --lib` | 1243 passed, 0 failed |
-| targeted integration suites | 242 passed, 0 failed (`stats_linalg_test` 17, `matrix_test` 23, `statistics_decimal_test` 34, `stdlib_module_docs_test` 90, `stdlib_module_names_test` 24, `stdlib_gap_survey_test` 9, `doc_blocks_test` 30, `stdlib_signature_docs_test` 15) |
+| `cargo test --lib` + touched integration targets | 1297 passed, 0 failed |
+| `cargo test --lib` | 1244 passed, 0 failed |
+| targeted `stats_linalg_test` | 23 passed, 0 failed |
+| targeted `doc_blocks_test` | 30 passed, 0 failed |
 | `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-326"` | PREFLIGHT CLEAN — phase-326 |
 
 ## Invariants touched
@@ -61,6 +69,12 @@ Test matrix notes: `unicode`, `nesting_recursion`, `duplicate_missing_keys` are 
 - Determinants accumulate pivots as a mantissa/exponent pair, so a finite result such as the diagonal `1e200 * 1e200 * 1e-200 = 1e200` is no longer refused because an intermediate product overflowed.
 - `max_abs_of` propagates `NaN` and the scalar entry points treat a non-finite maximum as an error.
 - Cholesky `.L` / `.U` are answered from matrix data through property access rather than stored as extra fields, so equal matrices compare identically regardless of provenance.
+
+## Review round 5 fixes
+- `split_power_of_two` now clamps the exponent to `1023` before forming `2f64.powi(exponent)`, so `f64::MAX` pivots keep their mantissa and `matrix.det([[f64::MAX]])` answers `f64::MAX` instead of `0`.
+- `check_svd_work` now budgets Jacobi sweeps against `max(rows, cols) * min(rows, cols)^2` (the taller working orientation actually passed to `one_sided_jacobi_svd`) instead of only `cols^3`, so tall matrices cannot bypass the 500,000,000 multiply-add ceiling while wide short-side matrices are not overcharged.
+- README now separates square-only operations (including `matrix.lu`) from rectangular `matrix.qr`/`matrix.svd`, and SPEC groups `matrix.lu` with the square-requiring operations.
+- Verified all 130 documentation block keys with the same fence scanner `tests/doc_blocks_test.rs` uses: every key resolves to a current fence line, with no dangling, unclassified, or duplicate keys.
 
 ## Known gaps / follow-ups
 - Non-symmetric `matrix.eigvals` returns real eigenvalues via Hessenberg shifted-QR and refuses complex-conjugate eigenvalues, non-convergence, and non-finite intermediates with a catchable `Runtime` error naming the operation.

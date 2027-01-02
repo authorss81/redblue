@@ -1018,7 +1018,7 @@ fn edge_statistics_and_matrix_operations_refuse_bad_input() {
             "complex",
         ),
         ("matrix.eigvals(matrix.identity(136))", "limit"),
-        ("matrix.svd(matrix.zeros(2, 257))", "limit"),
+        ("matrix.svd(matrix.zeros(257, 257))", "limit"),
         (
             "matrix.dot(matrix.from_lists([[1, 2]]), matrix.from_lists([[1], [2]]))",
             "shapes",
@@ -1072,5 +1072,163 @@ fn edge_decompositions_name_the_operation_on_nonfinite_intermediates() {
             message.contains(operation) && message.to_lowercase().contains("finite"),
             "`{source}` should name `{operation}` and a non-finite intermediate, got: {message}"
         );
+    }
+}
+
+#[test]
+fn edge_singleton_matrix_and_statistics_keep_their_answers() {
+    let stats = list_numbers(&both("[mean([7]), variance([7]), standard_deviation([7])]"));
+    assert_eq!(stats[0], 7.0, "singleton mean");
+    assert_eq!(stats[1], 0.0, "singleton variance");
+    assert_eq!(stats[2], 0.0, "singleton standard deviation");
+
+    let singleton = both(
+        r#"
+set a to matrix.from_lists([[5]])
+set inv to matrix.inv(a)
+set sol to matrix.solve(a, [10])
+[
+    matrix.det(a),
+    matrix.trace(a),
+    matrix.norm(a),
+    matrix.rank(a),
+    matrix.to_lists(inv)[0][0],
+    sol[0],
+    matrix.eigvals(a)[0],
+    matrix.to_lists(matrix.cholesky(matrix.from_lists([[9]])))[0][0],
+]
+"#,
+    );
+    let numbers = list_numbers(&singleton);
+    assert_eq!(numbers[0], 5.0, "singleton determinant");
+    assert_eq!(numbers[1], 5.0, "singleton trace");
+    assert_eq!(numbers[2], 5.0, "singleton norm");
+    assert_eq!(numbers[3], 1.0, "singleton rank");
+    assert_close(numbers[4], 0.2, 1e-12, "singleton inverse");
+    assert_eq!(numbers[5], 2.0, "singleton solve");
+    assert_eq!(numbers[6], 5.0, "singleton eigenvalue");
+    assert_eq!(numbers[7], 3.0, "singleton Cholesky factor");
+}
+
+#[test]
+fn edge_diagonal_matrix_decompositions_reconstruct_and_sort() {
+    let value = both(
+        r#"
+set a to matrix.from_lists([[4, 0, 0], [0, 1, 0], [0, 0, 9]])
+set lu to matrix.lu(a)
+set qr to matrix.qr(a)
+set svd to matrix.svd(a)
+set l to matrix.cholesky(a)
+[
+    matrix.to_lists(matrix.matmul(matrix.transpose(lu.P), matrix.matmul(lu.L, lu.U))),
+    matrix.to_lists(matrix.matmul(qr.Q, qr.R)),
+    matrix.to_lists(matrix.matmul(svd.U, matrix.matmul(svd.S, svd.Vt))),
+    matrix.to_lists(svd.S),
+    matrix.eigvals(a),
+    matrix.to_lists(matrix.matmul(l, matrix.transpose(l))),
+]
+"#,
+    );
+    let ValueKind::List(parts) = value.kind() else {
+        panic!("diagonal decompositions should answer lists: {value:?}");
+    };
+    let diagonal = [
+        &[4.0, 0.0, 0.0][..],
+        &[0.0, 1.0, 0.0][..],
+        &[0.0, 0.0, 9.0][..],
+    ];
+    for (index, part) in parts.iter().take(3).enumerate() {
+        assert_rows_close(
+            &matrix_rows(part),
+            &diagonal,
+            1e-9,
+            &format!("diagonal reconstruction {index}"),
+        );
+    }
+    let expected_s = [
+        &[9.0, 0.0, 0.0][..],
+        &[0.0, 4.0, 0.0][..],
+        &[0.0, 0.0, 1.0][..],
+    ];
+    assert_rows_close(
+        &matrix_rows(&parts[3]),
+        &expected_s,
+        1e-9,
+        "descending singular values",
+    );
+    let eigenvalues = list_numbers(&parts[4]);
+    assert_eq!(
+        eigenvalues,
+        vec![1.0, 4.0, 9.0],
+        "symmetric eigenvalues are sorted ascending"
+    );
+    assert_rows_close(
+        &matrix_rows(&parts[5]),
+        &diagonal,
+        1e-9,
+        "Cholesky reconstruction on a diagonal matrix",
+    );
+}
+
+#[test]
+fn edge_determinant_of_f64_max_keeps_the_largest_finite_answer() {
+    let largest = number("matrix.det(matrix.from_lists([[1.7976931348623157e308]]))");
+    assert_eq!(
+        largest,
+        f64::MAX,
+        "a singleton f64::MAX determinant must not collapse to zero"
+    );
+    let negative = number("matrix.det(matrix.from_lists([[-1.7976931348623157e308]]))");
+    assert_eq!(
+        negative,
+        -f64::MAX,
+        "a negative singleton f64::MAX determinant must keep its sign and magnitude"
+    );
+    let diagonal = number("matrix.det(matrix.from_lists([[1.7976931348623157e308, 0], [0, 1]]))");
+    assert_eq!(
+        diagonal,
+        f64::MAX,
+        "an f64::MAX elimination pivot must keep the diagonal determinant"
+    );
+}
+
+#[test]
+fn edge_svd_work_limits_accept_wide_small_matrices_and_refuse_tall_ones() {
+    let value = both("matrix.shape(matrix.svd(matrix.zeros(2, 257)).S)");
+    assert_eq!(
+        list_numbers(&value),
+        vec![2.0, 2.0],
+        "a 2x257 thin SVD only performs work proportional to the 2-row short side"
+    );
+    let error = fails_both("matrix.svd(matrix.zeros(1000, 80))");
+    let message = error.message();
+    assert!(
+        message.contains("1000 by 80") && message.contains("500000000"),
+        "a tall over-limit SVD must name its shape and the multiply-add limit, got: {message}"
+    );
+}
+
+#[test]
+fn edge_singleton_and_diagonal_bad_inputs_produce_clean_failures() {
+    for source in [
+        "matrix.det(matrix.from_lists([[5, 1]]))",
+        "matrix.inv(matrix.from_lists([[0]]))",
+        "matrix.solve(matrix.from_lists([[0]]), [1])",
+        "matrix.cholesky(matrix.from_lists([[-1]]))",
+        "matrix.qr(matrix.from_lists([[1, 2], [3]]))",
+        "matrix.lu(matrix.from_lists([[1, 2, 3]]))",
+        "matrix.eigvals(matrix.from_lists([[0, -1], [1, 0]]))",
+        "covariance([1], [2, 3])",
+        "covariance([2], [4])",
+        "spearman([2], [4])",
+        "linear_regression([1], [2])",
+        "z_scores([4])",
+    ] {
+        let result = redblue::run_source_value(source);
+        assert!(
+            result.is_err(),
+            "`{source}` must produce a clean error instead of a value"
+        );
+        fails_both(source);
     }
 }
