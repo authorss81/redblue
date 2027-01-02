@@ -149,7 +149,7 @@ fn edge_rb_build_wasm32_aliases_are_refused_with_a_reason_and_no_artifact() {
     let source = dir.join("hello.rb");
     fs::write(&source, "say 42\n").expect("source should be writable");
 
-    for alias in ["wasm32", "wasm32-wasi", "WASM32-WASI", "wasm32-wasip1"] {
+    for alias in ["wasm32", "wasm32-wasi", "WASM32-WASI", "wasm32-wasip2"] {
         let out = dir.join(format!("{alias}.wasm"));
         let built = run(&[
             "build",
@@ -364,6 +364,10 @@ fn edge_rb_build_refuses_a_foreign_triple_instead_of_writing_an_inert_artifact()
     assert!(
         message.to_lowercase().contains("backend"),
         "refusal must explain that no backend exists: {message}"
+    );
+    assert!(
+        message.contains("wasm32-unknown-unknown") && message.contains("wasm32-wasip1"),
+        "refusal must list the supported WebAssembly targets: {message}"
     );
     assert!(!out.exists(), "a refused target must write no artifact");
 }
