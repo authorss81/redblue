@@ -2749,6 +2749,22 @@ fn definition_at_token(analysis: &Analysis, index: usize) -> Option<Definition> 
     }
 }
 
+/// The definition kind each token in `source` resolves to, from one front-end
+/// analysis of the whole file.
+///
+/// A caller that needs to classify every identifier of a document (such as a
+/// semantic-token encoder) can look up each token by index from this table
+/// instead of re-running the analysis for every token.
+pub fn token_definition_kinds(source: &str) -> Result<Vec<Option<DefinitionKind>>, String> {
+    let analysis = analyze(source, None)?;
+    Ok((0..analysis.tokens.len())
+        .map(|index| {
+            name_of(&analysis.tokens[index])?;
+            definition_at_token(&analysis, index).map(|definition| definition.kind)
+        })
+        .collect())
+}
+
 struct InterpolationSource {
     source: String,
     map: SourceMap,
