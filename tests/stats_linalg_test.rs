@@ -156,6 +156,57 @@ set shifted to [1000000001, 1000000002, 1000000003]
 }
 
 #[test]
+fn edge_mean_preserves_cancelling_low_order_term() {
+    for source in [
+        "mean([10000000000000000, 1, -10000000000000000])",
+        "math.mean([10000000000000000, 1, -10000000000000000])",
+    ] {
+        assert_eq!(
+            number(source),
+            1.0 / 3.0,
+            "`{source}` should keep the cancellation residual"
+        );
+    }
+}
+
+#[test]
+fn edge_cholesky_fields_match_returned_factor_and_its_transpose() {
+    let value = both(
+        r#"
+set a to matrix.from_lists([[4, 12, -16], [12, 37, -43], [-16, -43, 98]])
+set factor to matrix.cholesky(a)
+[
+    matrix.to_lists(factor),
+    matrix.to_lists(factor.L),
+    matrix.to_lists(factor.U),
+    matrix.to_lists(matrix.transpose(factor)),
+]
+"#,
+    );
+    let ValueKind::List(parts) = value.kind() else {
+        panic!("cholesky fields should produce matrices: {value:?}");
+    };
+    let factor = matrix_rows(&parts[0]);
+    let lower = matrix_rows(&parts[1]);
+    let upper = matrix_rows(&parts[2]);
+    let transposed = matrix_rows(&parts[3]);
+    assert_eq!(
+        lower, factor,
+        "matrix.cholesky(a).L should equal the returned factor"
+    );
+    assert_eq!(
+        upper, transposed,
+        "matrix.cholesky(a).U should be the transpose of the returned factor"
+    );
+    assert_rows_close(
+        &lower,
+        &[&[2.0, 0.0, 0.0], &[6.0, 1.0, 0.0], &[-8.0, 5.0, 3.0]],
+        1e-12,
+        "cholesky .L values",
+    );
+}
+
+#[test]
 fn statistics_covariance_spearman_z_scores_and_regression_match_definitions() {
     assert_close(
         number("covariance([1, 2, 3], [2, 4, 6])"),
@@ -229,6 +280,90 @@ set fit to linear_regression([1, 2, 3], [2, 4, 5])
          [fit.slope, fit.intercept, fit.r_squared]",
     ));
     assert_eq!(extreme_fit, vec![1.0, 0.0, 1.0]);
+}
+
+#[test]
+fn edge_statistics_extreme_scaling_paths_produce_finite_answers() {
+    assert_close(
+        number("covariance([1e151, 5e150], [1e151, -5e150])"),
+        1.875e301,
+        1e-12,
+        "covariance restores both scale factors",
+    );
+    assert_close(
+        number("covariance([1e151, 5e150], [2, -2])"),
+        5e150,
+        1e-12,
+        "covariance restores the x scale factor",
+    );
+    assert_close(
+        number("covariance([2, -2], [1e151, 5e150])"),
+        5e150,
+        1e-12,
+        "covariance restores the y scale factor",
+    );
+    let scaled_fit = list_numbers(&both(
+        "set fit to linear_regression([1e160, 2e160, 3e160, 4e160], [2e160, 4e160, 6e160, 8e160])\n\
+         [fit.slope, fit.intercept, fit.r_squared, fit.correlation]",
+    ));
+    assert_eq!(
+        scaled_fit,
+        vec![2.0, 0.0, 1.0, 1.0],
+        "linear_regression restores both scales on a 1e160 stream"
+    );
+    let half_extreme = list_numbers(&both("z_scores([1e308, 0])"));
+    assert_close(half_extreme[0], 1.0, 1e-12, "extreme z score positive");
+    assert_close(half_extreme[1], -1.0, 1e-12, "extreme z score negative");
+}
+
+#[test]
+fn edge_tiny_magnitudes_and_finite_determinants_keep_their_answers() {
+    let z = list_numbers(&both("z_scores([0, 1e-200])"));
+    assert_close(z[0], -1.0, 1e-12, "tiny z score lower");
+    assert_close(z[1], 1.0, 1e-12, "tiny z score upper");
+
+    let fit = list_numbers(&both(
+        r#"
+set fit to linear_regression([0, 1e-200], [0, 1])
+[fit.slope, fit.intercept, fit.r_squared, fit.correlation]
+"#,
+    ));
+    assert_close(fit[0], 1e200, 1e-12, "tiny x regression slope");
+    assert_close(fit[1], 0.0, 1e-12, "tiny x regression intercept");
+    assert_close(fit[2], 1.0, 1e-12, "tiny x regression r_squared");
+    assert_close(fit[3], 1.0, 1e-12, "tiny x regression correlation");
+
+    let determinant =
+        number("matrix.det(matrix.from_lists([[1e200, 0, 0], [0, 1e200, 0], [0, 0, 1e-200]]))");
+    assert_close(
+        determinant,
+        1e200,
+        1e-12,
+        "finite determinant must not overflow an intermediate pivot product",
+    );
+
+    let properties = both(
+        r#"
+set factor to matrix.cholesky(matrix.from_lists([[4, 12, -16], [12, 37, -43], [-16, -43, 98]]))
+set plain to matrix.from_lists(matrix.to_lists(factor))
+[
+    factor is plain,
+    factor.L is factor,
+    factor.U is matrix.transpose(factor),
+    matrix.add(factor, matrix.zeros(3, 3)) is plain,
+]
+"#,
+    );
+    let ValueKind::List(flags) = properties.kind() else {
+        panic!("matrix properties should answer a list of booleans, got {properties:?}");
+    };
+    assert_eq!(flags.len(), 4, "all four matrix property checks run");
+    for (index, flag) in flags.iter().enumerate() {
+        assert!(
+            matches!(flag.kind(), ValueKind::YesNo(true)),
+            "matrix property check {index} should be yes, got {flag:?}"
+        );
+    }
 }
 
 #[test]
@@ -457,6 +592,60 @@ set svd to matrix.svd(a)
 }
 
 #[test]
+fn edge_svd_ill_conditioned_matrix_reconstructs_accurately() {
+    let value = both(
+        r#"
+set a to matrix.from_lists([[1, 1], [1, 1.00000001]])
+set factors to matrix.svd(a)
+set residual to matrix.subtract(matrix.matmul(factors.U, matrix.matmul(factors.S, factors.Vt)), a)
+[
+    matrix.to_lists(residual),
+    matrix.to_lists(factors.S),
+    matrix.to_lists(matrix.matmul(matrix.transpose(factors.U), factors.U)),
+    matrix.to_lists(matrix.matmul(matrix.transpose(factors.V), factors.V)),
+]
+"#,
+    );
+    let ValueKind::List(parts) = value.kind() else {
+        panic!("ill-conditioned SVD should return a record: {value:?}");
+    };
+    let residual = matrix_rows(&parts[0]);
+    for row in &residual {
+        for value in row {
+            assert!(
+                value.abs() < 1e-12,
+                "ill-conditioned SVD residual was {value}"
+            );
+        }
+    }
+    let s = matrix_rows(&parts[1]);
+    assert_close(
+        s[0][0],
+        2.000000005,
+        1e-9,
+        "ill-conditioned largest singular value",
+    );
+    let expected_small = 1e-8 / s[0][0];
+    assert!(
+        (s[1][1] - expected_small).abs() / expected_small < 1e-6,
+        "ill-conditioned smallest singular value should be about 5e-9, got {}",
+        s[1][1]
+    );
+    assert_rows_close(
+        &matrix_rows(&parts[2]),
+        &[&[1.0, 0.0], &[0.0, 1.0]],
+        1e-9,
+        "ill-conditioned SVD U orthogonality",
+    );
+    assert_rows_close(
+        &matrix_rows(&parts[3]),
+        &[&[1.0, 0.0], &[0.0, 1.0]],
+        1e-9,
+        "ill-conditioned SVD V orthogonality",
+    );
+}
+
+#[test]
 fn matrix_eigvals_returns_sorted_real_eigenvalues() {
     let values = list_numbers(&both(
         "matrix.eigvals(matrix.from_lists([[2, 1, 0], [1, 2, 1], [0, 1, 2]]))",
@@ -665,6 +854,108 @@ matrix.to_lists(residual)
 }
 
 #[test]
+fn welford_merge_matches_a_single_pass_and_extreme_streams() {
+    let mut merged = redblue::statistics::Welford::from_slice(&[1e9 + 1.0, 1e9 + 2.0]);
+    merged.merge(&redblue::statistics::Welford::from_slice(&[
+        1e9 + 3.0,
+        1e9 + 4.0,
+    ]));
+    assert_eq!(merged.count(), 4);
+    assert_close(merged.mean(), 1_000_000_002.5, 1e-9, "merged shifted mean");
+    assert_close(merged.variance(), 1.25, 1e-9, "merged shifted variance");
+    let mut huge = redblue::statistics::Welford::from_slice(&[1e308, 1e308]);
+    huge.merge(&redblue::statistics::Welford::from_slice(&[1e308]));
+    assert_eq!(huge.mean(), 1e308);
+    assert_eq!(huge.variance(), 0.0);
+}
+
+#[test]
+fn edge_welford_merge_handles_empty_and_opposite_extremes() {
+    let mut accumulator = redblue::statistics::Welford::new();
+    accumulator.merge(&redblue::statistics::Welford::new());
+    assert_eq!(accumulator.count(), 0);
+    assert!(accumulator.variance().is_nan());
+    accumulator.merge(&redblue::statistics::Welford::from_slice(&[2.0, 4.0, 6.0]));
+    assert_eq!(accumulator.count(), 3);
+    assert_eq!(accumulator.mean(), 4.0);
+    assert_close(accumulator.variance(), 8.0 / 3.0, 1e-12, "merge identity");
+    let mut opposite = redblue::statistics::Welford::from_slice(&[1e308]);
+    opposite.merge(&redblue::statistics::Welford::from_slice(&[-1e308]));
+    assert_eq!(opposite.mean(), 0.0);
+    assert!(opposite.m2().is_infinite() && opposite.m2() > 0.0);
+    assert!(opposite.variance().is_infinite());
+}
+
+#[test]
+fn edge_eigvals_scales_extreme_finite_matrix_before_reducing() {
+    let values = list_numbers(&both(
+        "matrix.eigvals(matrix.from_lists([[0, 0, 1], [1.5e308, 0, 0], [1.5e308, 0, 1]]))",
+    ));
+    assert_eq!(values.len(), 3);
+    let expected = 1.5e308f64.sqrt();
+    assert_close(values[0], -expected, 1e-9, "extreme smallest eigenvalue");
+    assert!(
+        values[1].abs() < expected * 1e-9,
+        "the zero eigenvalue must stay small relative to the spectrum, got {}",
+        values[1]
+    );
+    assert_close(values[2], expected, 1e-9, "extreme largest eigenvalue");
+}
+
+#[test]
+fn edge_inv_and_solve_accept_tiny_nonzero_pivots_but_refuse_nonfinite_results() {
+    let inverse = matrix_rows(&both(
+        "matrix.to_lists(matrix.inv(matrix.from_lists([[1e-20, 0], [0, 1]])))",
+    ));
+    assert_rows_close(
+        &inverse,
+        &[&[1e20, 0.0], &[0.0, 1.0]],
+        1e-12,
+        "inverse with a tiny non-zero pivot",
+    );
+    let solved = list_numbers(&both(
+        "matrix.solve(matrix.from_lists([[1e-20, 0], [0, 1]]), [1e-20, 2])",
+    ));
+    assert_close(solved[0], 1.0, 1e-12, "tiny pivot solve x0");
+    assert_close(solved[1], 2.0, 1e-12, "tiny pivot solve x1");
+    let overflow = fails_both("matrix.inv(matrix.from_lists([[1e-320, 0], [0, 1]]))");
+    assert!(
+        overflow.message().to_lowercase().contains("finite"),
+        "an inverse that overflows the finite range must be refused, got: {}",
+        overflow.message()
+    );
+}
+
+#[test]
+fn edge_decompositions_and_statistics_refuse_malformed_inputs() {
+    assert!(
+        redblue::run_source_value("matrix.det(matrix.from_lists([[1, 2]]))").is_err(),
+        "determinant of a non-square matrix must be refused"
+    );
+    for (source, needle) in [
+        ("matrix.lu(matrix.from_lists([[1, 2, 3]]))", "square"),
+        ("matrix.qr(matrix.from_lists([[1, 2], [3]]))", "same length"),
+        (
+            "matrix.solve(matrix.zeros(0, 0), matrix.from_lists([[1]]))",
+            "right-hand side",
+        ),
+        ("matrix.cholesky(matrix.zeros(2, 2))", "positive definite"),
+        (
+            "matrix.eigvals(matrix.from_lists([[0, -2], [2, 0]]))",
+            "complex",
+        ),
+        ("covariance([1, 2], [3, \"x\"])", "item 1 is text"),
+    ] {
+        let error = fails_both(source);
+        let message = error.message();
+        assert!(
+            message.to_lowercase().contains(&needle.to_lowercase()),
+            "`{source}` should be refused mentioning `{needle}`, got: {message}"
+        );
+    }
+}
+
+#[test]
 fn edge_statistics_and_matrix_operations_refuse_bad_input() {
     for (source, needle) in [
         ("covariance([], [])", "covariance"),
@@ -691,6 +982,7 @@ fn edge_statistics_and_matrix_operations_refuse_bad_input() {
             "singular",
         ),
         ("matrix.inv(matrix.from_lists([[1, 2]]))", "square"),
+        ("matrix.inv(matrix.identity(790))", "limit"),
         (
             "matrix.solve(matrix.from_lists([[1, 2], [2, 4]]), matrix.from_lists([[1], [2]]))",
             "singular",
@@ -746,6 +1038,39 @@ fn edge_statistics_and_matrix_operations_refuse_bad_input() {
         assert!(
             !message.contains("Unknown function"),
             "`{source}` names a registered operation, got: {message}"
+        );
+    }
+}
+
+#[test]
+fn edge_decompositions_name_the_operation_on_nonfinite_intermediates() {
+    for (source, operation) in [
+        (
+            "matrix.det(matrix.from_lists([[1e200, 1e200], [1e200, -1e200]]))",
+            "matrix.det",
+        ),
+        (
+            "matrix.rank(matrix.from_lists([[1e308, 1e308], [-1e308, 1e308]]))",
+            "matrix.rank",
+        ),
+        (
+            "matrix.lu(matrix.from_lists([[1e308, 1e308], [-1e308, 1e308]]))",
+            "matrix.lu",
+        ),
+        (
+            "matrix.qr(matrix.from_lists([[1e308, 1e308], [1e308, -1e308]]))",
+            "matrix.qr",
+        ),
+        (
+            "matrix.cholesky(matrix.from_lists([[1e-300, 1e308], [1e308, 1e308]]))",
+            "matrix.cholesky",
+        ),
+    ] {
+        let error = fails_both(source);
+        let message = error.message();
+        assert!(
+            message.contains(operation) && message.to_lowercase().contains("finite"),
+            "`{source}` should name `{operation}` and a non-finite intermediate, got: {message}"
         );
     }
 }

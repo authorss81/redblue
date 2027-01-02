@@ -639,7 +639,7 @@ matrix.inv(a)                         // inverse of a non-singular square matrix
 matrix.solve(a, b)                    // solve a * x = b; b and the answer are a list or a matrix
 matrix.lu(a)                          // {P, L, U} with P * a = L * U
 matrix.qr(a)                          // {Q, R} with a = Q * R
-matrix.cholesky(a)                    // lower L with L * L^T = a; also carries .L and .U
+matrix.cholesky(a)                    // lower L with L * L^T = a; also answers .L and .U
 matrix.svd(a)                         // {U, S, V, Vt} with a = U * S * V^T
 matrix.eigvals(a)                     // sorted real eigenvalues of a square matrix
 ```
@@ -654,8 +654,11 @@ fractional, negative or out-of-range index. A `0x0` matrix is defined: its sum i
 empty matrix has none. `matrix.solve`, `matrix.inv`, `matrix.lu`, `matrix.qr`,
 `matrix.cholesky`, `matrix.svd` and `matrix.eigvals` provide linear algebra:
 solving `a * x = b`, inversion, LU/QR/Cholesky/SVD factorizations and sorted
-real eigenvalues. Singular, non-square, complex-eigenvalue, unconverged and
-over-the-work-limit inputs are catchable runtime errors naming the operation.
+real eigenvalues. `matrix.inv` and `matrix.solve` refuse singular inputs,
+`matrix.cholesky` refuses non-positive-definite inputs, and `matrix.lu`/`matrix.qr`
+still factor singular or rank-deficient matrices. Non-square,
+complex-eigenvalue, unconverged and over-the-work-limit inputs are catchable
+runtime errors naming the operation.
 
 ### TUI
 ```

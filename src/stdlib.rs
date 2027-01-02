@@ -4039,7 +4039,7 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
     ),
     (
         "matrix_cholesky",
-        "matrix.cholesky(matrix) -> lower-triangular L with L * L^T = A; also carries fields L and U",
+        "matrix.cholesky(matrix) -> lower-triangular L with L * L^T = A; also answers properties L and U",
     ),
     (
         "matrix_svd",

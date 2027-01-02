@@ -16,8 +16,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         "mean" => {
             let numbers = one_list(span, name, args)?;
             non_empty(span, name, &numbers)?;
-            let accumulator = Welford::from_slice(&numbers);
-            Value::number(accumulator.mean(), span)?
+            Value::number(mean_of(&numbers), span)?
         }
         "median" => {
             let mut numbers = one_list(span, name, args)?;
@@ -161,6 +160,56 @@ impl Welford {
         } else {
             self.m2 = f64::INFINITY;
         }
+    }
+
+    /// Merges another accumulator's stream into this one using Chan's
+    /// parallel update, so separately accumulated halves combine without a
+    /// rescan. This is a public Rust-library combinator, not a Redblue
+    /// builtin: no language-level value constructs a streaming accumulator.
+    /// When the group means are so far apart that their difference overflows,
+    /// the mean falls back to a weighted ratio form. The between-group term is
+    /// computed from the raw means, so a combined sum of squared deviations
+    /// beyond `f64::MAX` saturates to infinity; builtin callers such as
+    /// `variance` pre-scale extreme inputs by a power of two so a finite
+    /// variance remains finite.
+    pub fn merge(&mut self, other: &Self) {
+        if other.count == 0 {
+            return;
+        }
+        if self.count == 0 {
+            *self = other.clone();
+            return;
+        }
+        let n1 = self.count as f64;
+        let n2 = other.count as f64;
+        let total = n1 + n2;
+        let delta = other.mean - self.mean;
+        let candidate = self.mean + delta * (n2 / total);
+        self.mean = if delta.is_finite() && candidate.is_finite() {
+            candidate
+        } else {
+            self.mean * (n1 / total) + other.mean * (n2 / total)
+        };
+        let correction = if delta.is_finite() {
+            let weight = (n1 / total) * n2;
+            let increment = delta * delta * weight;
+            if increment.is_finite() {
+                increment
+            } else {
+                f64::INFINITY
+            }
+        } else {
+            f64::INFINITY
+        };
+        let combined = self.m2 + other.m2 + correction;
+        self.m2 = if self.m2.is_nan() || other.m2.is_nan() || correction.is_nan() {
+            f64::NAN
+        } else if combined.is_finite() {
+            combined
+        } else {
+            f64::INFINITY
+        };
+        self.count += other.count;
     }
 
     /// The number of observations pushed so far.
@@ -394,15 +443,23 @@ fn scaled_compensated_sum(numbers: &[f64], scale: f64) -> f64 {
 fn mean_of(numbers: &[f64]) -> f64 {
     let count = numbers.len() as f64;
     if let Some(sum) = compensated_sum(numbers.iter().copied()) {
-        return sum / count;
+        let mean = sum / count;
+        if mean.is_finite() {
+            return mean;
+        }
     }
     let scale = overflow_scale(numbers.len());
     let scaled = scaled_compensated_sum(numbers, scale);
     let restored = scaled * scale;
-    if restored.is_finite() {
+    let mean = if restored.is_finite() {
         restored / count
     } else {
         (scaled / count) * scale
+    };
+    if mean.is_finite() {
+        mean
+    } else {
+        Welford::from_slice(numbers).mean()
     }
 }
 
@@ -479,16 +536,18 @@ fn modes_of(span: Span, name: &str, numbers: &[f64]) -> Result<Vec<f64>> {
     Ok(modes)
 }
 
-/// A power of two that brings extremely large magnitudes back below one.
+/// A power of two that brings the largest magnitude near one.
 ///
 /// Dividing by a power of two is exact in binary floating point, so this adds
 /// no rounding error while keeping Welford's products inside the finite range.
-/// Ordinary magnitudes are left alone, preserving the direct recurrence.
+/// Rescaling in both directions also keeps tiny magnitudes from underflowing
+/// their squared deviations to zero, where a varying list would otherwise look
+/// constant; the scale cancels from every scale-invariant answer.
 fn overflow_safe_scale(max_abs: f64) -> f64 {
-    if !max_abs.is_finite() || max_abs <= 1e150 {
+    if !max_abs.is_finite() || max_abs == 0.0 {
         return 1.0;
     }
-    let exponent = (max_abs.log2().ceil() as i32).min(1023);
+    let exponent = (max_abs.log2().ceil() as i32).clamp(-1022, 1023);
     2f64.powi(exponent)
 }
 
@@ -496,6 +555,33 @@ fn max_abs_of(numbers: &[f64]) -> f64 {
     numbers
         .iter()
         .fold(0.0f64, |scale, value| scale.max(value.abs()))
+}
+
+/// Multiplies `value` by `2^exponent` without forming an overflowing
+/// intermediate power of two, so a finite result is restored intact.
+fn scale_by_power_of_two(value: f64, exponent: i32) -> f64 {
+    if value == 0.0 || !value.is_finite() {
+        return value;
+    }
+    let mut result = value;
+    let mut remaining = exponent;
+    while remaining > 0 {
+        let step = remaining.min(1023);
+        result *= 2f64.powi(step);
+        if !result.is_finite() {
+            return result;
+        }
+        remaining -= step;
+    }
+    while remaining < 0 {
+        let step = (-remaining).min(1022);
+        result *= 2f64.powi(-step);
+        if result == 0.0 {
+            return result;
+        }
+        remaining += step;
+    }
+    result
 }
 
 fn variance_of(span: Span, name: &str, numbers: &[f64]) -> Result<f64> {
@@ -677,7 +763,8 @@ fn regression_value(span: Span, x: &[f64], y: &[f64]) -> Result<Value> {
             span,
         ));
     }
-    let slope = (covariance / variance_x) * (scale_y / scale_x);
+    let scale_exponent = scale_y.log2() as i32 - scale_x.log2() as i32;
+    let slope = scale_by_power_of_two(covariance / variance_x, scale_exponent);
     let mean_x = accumulator.mean_x * scale_x;
     let mean_y = accumulator.mean_y * scale_y;
     let intercept = mean_y - slope * mean_x;

@@ -175,14 +175,6 @@ pub fn array_of(span: Span, value: &Value) -> Result<Array2<f64>> {
 }
 
 pub fn value_of(span: Span, array: &Array2<f64>) -> Result<Value> {
-    value_of_with_extras(span, array, &[])
-}
-
-fn value_of_with_extras(
-    span: Span,
-    array: &Array2<f64>,
-    extras: &[(&str, Value)],
-) -> Result<Value> {
     let (rows, cols) = array.dim();
     let mut data = Vec::with_capacity(rows * cols);
     for number in array.iter() {
@@ -198,10 +190,27 @@ fn value_of_with_extras(
     fields.insert(ROWS_FIELD.to_string(), Value::Number(rows as f64));
     fields.insert(COLS_FIELD.to_string(), Value::Number(cols as f64));
     fields.insert(DATA_FIELD.to_string(), Value::list(data));
-    for (name, value) in extras {
-        fields.insert((*name).to_string(), value.clone());
-    }
     Ok(Value::object(OBJECT_NAME.to_string(), fields))
+}
+
+/// Properties a matrix exposes beyond its stored fields.
+///
+/// A Cholesky factor `L` answers `.L` as the factor itself and `.U` as its
+/// transpose. They are computed from the matrix data rather than stored as
+/// extra fields, so a matrix holding the same entries compares and serialises
+/// identically regardless of which operation produced it.
+pub fn property(span: Span, value: &Value, name: &str) -> Result<Option<Value>> {
+    match name {
+        "L" => {
+            let array = array_of(span, value)?;
+            value_of(span, &array).map(Some)
+        }
+        "U" => {
+            let array = array_of(span, value)?;
+            value_of(span, &array.t().to_owned()).map(Some)
+        }
+        _ => Ok(None),
+    }
 }
 
 fn record(fields: Vec<(&str, Value)>) -> Value {
@@ -213,9 +222,17 @@ fn record(fields: Vec<(&str, Value)>) -> Value {
 }
 
 fn max_abs_of(array: &Array2<f64>) -> f64 {
-    array
-        .iter()
-        .fold(0.0f64, |scale, value| scale.max(value.abs()))
+    let mut scale = 0.0f64;
+    for value in array.iter() {
+        if value.is_nan() {
+            return f64::NAN;
+        }
+        let magnitude = value.abs();
+        if magnitude > scale {
+            scale = magnitude;
+        }
+    }
+    scale
 }
 
 fn require_square(span: Span, function: &str, array: &Array2<f64>) -> Result<usize> {
@@ -249,6 +266,18 @@ fn check_cubic_work(span: Span, function: &str, size: usize) -> Result<()> {
     check_work(span, function, format!("{size} by {size}"), work)
 }
 
+fn check_solve_work(span: Span, function: &str, size: usize, right_columns: usize) -> Result<()> {
+    let n = size as u128;
+    let cubic = n.saturating_mul(n).saturating_mul(n);
+    let right = n.saturating_mul(n).saturating_mul(right_columns as u128);
+    check_work(
+        span,
+        function,
+        format!("{size} by {size}"),
+        cubic.saturating_add(right),
+    )
+}
+
 fn check_iterative_cubic_work(span: Span, function: &str, size: usize, factor: u128) -> Result<()> {
     let cubic = size as u128 * size as u128 * size as u128;
     check_work(
@@ -275,6 +304,21 @@ fn overflow_safe_scale(max_abs: f64) -> f64 {
         return 1.0;
     }
     let exponent = (max_abs.log2().ceil() as i32).min(1023);
+    2f64.powi(exponent)
+}
+
+/// A power-of-two scale that brings a huge eigvals input down to the largest
+/// finite magnitude the shifted-QR arithmetic can square without overflowing,
+/// while keeping eigenvalues out of the subnormal range.
+///
+/// Dividing by a power of two is exact in binary floating point. Eigenvalues
+/// scale linearly, so the reduction runs on the scaled matrix and the answers
+/// are multiplied back afterwards.
+fn eigvals_scale(max_abs: f64) -> f64 {
+    if !max_abs.is_finite() || max_abs <= 1e150 {
+        return 1.0;
+    }
+    let exponent = ((max_abs / 1e150).log2().ceil() as i32).clamp(1, 1023);
     2f64.powi(exponent)
 }
 
@@ -329,9 +373,16 @@ fn solve_system(
             format!("{function} requires a non-singular matrix, but the matrix is singular"),
         ));
     }
-    let tolerance = scale * f64::EPSILON * n as f64 * 16.0;
     let mut a = a.clone();
     let mut b = b.clone();
+    let not_finite = || {
+        failure(
+            span,
+            format!(
+                "{function} produced a solution that is not finite; the matrix is singular or too ill-conditioned to solve"
+            ),
+        )
+    };
     for column in 0..n {
         let mut pivot_row = column;
         let mut pivot_size = a[[column, column]].abs();
@@ -342,7 +393,7 @@ fn solve_system(
                 pivot_row = row;
             }
         }
-        if pivot_size <= tolerance {
+        if pivot_size == 0.0 || !pivot_size.is_finite() {
             return Err(failure(
                 span,
                 format!("{function} requires a non-singular matrix, but the matrix is singular"),
@@ -361,31 +412,108 @@ fn solve_system(
             }
         }
         let pivot = a[[column, column]];
+        if pivot == 0.0 || !pivot.is_finite() {
+            return Err(failure(
+                span,
+                format!("{function} requires a non-singular matrix, but the matrix is singular"),
+            ));
+        }
         for row in (column + 1)..n {
             let factor = a[[row, column]] / pivot;
             if factor == 0.0 {
                 continue;
             }
+            if !factor.is_finite() {
+                return Err(not_finite());
+            }
             a[[row, column]] = 0.0;
             for j in (column + 1)..n {
-                a[[row, j]] -= factor * a[[column, j]];
+                let updated = a[[row, j]] - factor * a[[column, j]];
+                if !updated.is_finite() {
+                    return Err(not_finite());
+                }
+                a[[row, j]] = updated;
             }
             for j in 0..right_columns {
-                b[[row, j]] -= factor * b[[column, j]];
+                let updated = b[[row, j]] - factor * b[[column, j]];
+                if !updated.is_finite() {
+                    return Err(not_finite());
+                }
+                b[[row, j]] = updated;
             }
         }
     }
     for row in (0..n).rev() {
         let pivot = a[[row, row]];
+        if pivot == 0.0 || !pivot.is_finite() {
+            return Err(failure(
+                span,
+                format!("{function} requires a non-singular matrix, but the matrix is singular"),
+            ));
+        }
         for column in 0..right_columns {
             let mut value = b[[row, column]];
             for j in (row + 1)..n {
                 value -= a[[row, j]] * b[[j, column]];
             }
-            b[[row, column]] = value / pivot;
+            let solved = value / pivot;
+            if !solved.is_finite() {
+                return Err(not_finite());
+            }
+            b[[row, column]] = solved;
         }
     }
     Ok(b)
+}
+
+/// Splits a finite non-zero value into a mantissa with magnitude in `[1, 2)`
+/// and a power-of-two exponent, lifting subnormals first so `log2` is finite.
+fn split_power_of_two(value: f64) -> (f64, i32) {
+    let abs = value.abs();
+    if abs == 0.0 {
+        return (value, 0);
+    }
+    let (scaled, offset) = if abs < f64::MIN_POSITIVE {
+        (value * 2f64.powi(52), -52)
+    } else {
+        (value, 0)
+    };
+    let mut exponent = scaled.abs().log2().floor() as i32;
+    let mut mantissa = scaled / 2f64.powi(exponent);
+    if mantissa.abs() >= 2.0 {
+        mantissa *= 0.5;
+        exponent += 1;
+    } else if mantissa.abs() < 1.0 {
+        mantissa *= 2.0;
+        exponent -= 1;
+    }
+    (mantissa, exponent + offset)
+}
+
+/// Rebuilds `mantissa * 2^exponent`, refusing only when the finite result
+/// range is genuinely exceeded.
+fn restore_power_of_two(mantissa: f64, exponent: i32) -> Option<f64> {
+    if mantissa == 0.0 {
+        return Some(0.0);
+    }
+    if exponent > 1023 {
+        return None;
+    }
+    if exponent < -1075 {
+        return Some(0.0);
+    }
+    let mut result = mantissa;
+    if exponent >= 0 {
+        result *= 2f64.powi(exponent);
+    } else {
+        let mut remaining = exponent;
+        while remaining < 0 {
+            let step = (-remaining).min(1022);
+            result *= 2f64.powi(-step);
+            remaining += step;
+        }
+    }
+    result.is_finite().then_some(result)
 }
 
 fn determinant_of(span: Span, function: &str, a: &Array2<f64>) -> Result<f64> {
@@ -393,12 +521,24 @@ fn determinant_of(span: Span, function: &str, a: &Array2<f64>) -> Result<f64> {
     if n == 0 {
         return Ok(1.0);
     }
+    let not_finite = || {
+        failure(
+            span,
+            format!("{function} produced a number that is not finite"),
+        )
+    };
     let scale = max_abs_of(a);
+    if !scale.is_finite() {
+        return Err(not_finite());
+    }
     if scale == 0.0 {
         return Ok(0.0);
     }
     let mut work = a.clone();
-    let mut determinant = 1.0;
+    // Accumulate the pivot product as a mantissa/exponent pair so a finite
+    // determinant never overflows or underflows an intermediate product.
+    let mut mantissa = 1.0f64;
+    let mut exponent = 0i32;
     for column in 0..n {
         let mut pivot_row = column;
         let mut pivot_size = work[[column, column]].abs();
@@ -409,8 +549,10 @@ fn determinant_of(span: Span, function: &str, a: &Array2<f64>) -> Result<f64> {
                 pivot_row = row;
             }
         }
+        if !pivot_size.is_finite() {
+            return Err(not_finite());
+        }
         if pivot_size == 0.0 {
-            let _ = (span, function);
             return Ok(0.0);
         }
         if pivot_row != column {
@@ -419,29 +561,54 @@ fn determinant_of(span: Span, function: &str, a: &Array2<f64>) -> Result<f64> {
                 work[[column, j]] = work[[pivot_row, j]];
                 work[[pivot_row, j]] = temporary;
             }
-            determinant = -determinant;
+            mantissa = -mantissa;
         }
         let pivot = work[[column, column]];
-        determinant *= pivot;
+        if !pivot.is_finite() {
+            return Err(not_finite());
+        }
+        let (pivot_mantissa, pivot_exponent) = split_power_of_two(pivot);
+        mantissa *= pivot_mantissa;
+        exponent = exponent.saturating_add(pivot_exponent);
+        if mantissa.abs() >= 2.0 {
+            mantissa *= 0.5;
+            exponent = exponent.saturating_add(1);
+        }
         for row in (column + 1)..n {
             let factor = work[[row, column]] / pivot;
+            if !factor.is_finite() {
+                return Err(not_finite());
+            }
             work[[row, column]] = 0.0;
             for j in (column + 1)..n {
-                work[[row, j]] -= factor * work[[column, j]];
+                let updated = work[[row, j]] - factor * work[[column, j]];
+                if !updated.is_finite() {
+                    return Err(not_finite());
+                }
+                work[[row, j]] = updated;
             }
         }
     }
-    Ok(determinant)
+    restore_power_of_two(mantissa, exponent).ok_or_else(not_finite)
 }
 
-fn rank_of(a: &Array2<f64>) -> f64 {
+fn rank_of(span: Span, function: &str, a: &Array2<f64>) -> Result<f64> {
     let (rows, cols) = a.dim();
     if rows == 0 || cols == 0 {
-        return 0.0;
+        return Ok(0.0);
     }
+    let not_finite = || {
+        failure(
+            span,
+            format!("{function} produced a number that is not finite"),
+        )
+    };
     let scale = max_abs_of(a);
+    if !scale.is_finite() {
+        return Err(not_finite());
+    }
     if scale == 0.0 {
-        return 0.0;
+        return Ok(0.0);
     }
     let dimension = rows.max(cols) as f64;
     let tolerance = scale * f64::EPSILON * dimension * 16.0;
@@ -460,6 +627,9 @@ fn rank_of(a: &Array2<f64>) -> f64 {
                 pivot_row = row;
             }
         }
+        if !pivot_size.is_finite() {
+            return Err(not_finite());
+        }
         if pivot_size <= tolerance {
             continue;
         }
@@ -476,18 +646,35 @@ fn rank_of(a: &Array2<f64>) -> f64 {
             if factor == 0.0 {
                 continue;
             }
+            if !factor.is_finite() {
+                return Err(not_finite());
+            }
             work[[row, column]] = 0.0;
             for j in (column + 1)..cols {
-                work[[row, j]] -= factor * work[[rank, j]];
+                let updated = work[[row, j]] - factor * work[[rank, j]];
+                if !updated.is_finite() {
+                    return Err(not_finite());
+                }
+                work[[row, j]] = updated;
             }
         }
         rank += 1;
     }
-    rank as f64
+    Ok(rank as f64)
 }
 
-fn lu_decomposition(a: &Array2<f64>) -> (Array2<f64>, Array2<f64>, Array2<f64>) {
+fn lu_decomposition(
+    span: Span,
+    function: &str,
+    a: &Array2<f64>,
+) -> Result<(Array2<f64>, Array2<f64>, Array2<f64>)> {
     let n = a.nrows();
+    let not_finite = || {
+        failure(
+            span,
+            format!("{function} produced a number that is not finite"),
+        )
+    };
     let mut upper = a.clone();
     let mut lower = Array2::<f64>::zeros((n, n));
     let mut permutation = Array2::<f64>::eye(n);
@@ -500,6 +687,9 @@ fn lu_decomposition(a: &Array2<f64>) -> (Array2<f64>, Array2<f64>, Array2<f64>) 
                 pivot_size = candidate;
                 pivot_row = row;
             }
+        }
+        if !pivot_size.is_finite() {
+            return Err(not_finite());
         }
         if pivot_row != column {
             for j in 0..n {
@@ -521,20 +711,40 @@ fn lu_decomposition(a: &Array2<f64>) -> (Array2<f64>, Array2<f64>, Array2<f64>) 
         if pivot == 0.0 {
             continue;
         }
+        if !pivot.is_finite() {
+            return Err(not_finite());
+        }
         for row in (column + 1)..n {
             let factor = upper[[row, column]] / pivot;
+            if !factor.is_finite() {
+                return Err(not_finite());
+            }
             lower[[row, column]] = factor;
             upper[[row, column]] = 0.0;
             for j in (column + 1)..n {
-                upper[[row, j]] -= factor * upper[[column, j]];
+                let updated = upper[[row, j]] - factor * upper[[column, j]];
+                if !updated.is_finite() {
+                    return Err(not_finite());
+                }
+                upper[[row, j]] = updated;
             }
         }
     }
-    (permutation, lower, upper)
+    Ok((permutation, lower, upper))
 }
 
-fn qr_decomposition(span: Span, a: &Array2<f64>) -> Result<(Array2<f64>, Array2<f64>)> {
+fn qr_decomposition(
+    span: Span,
+    function: &str,
+    a: &Array2<f64>,
+) -> Result<(Array2<f64>, Array2<f64>)> {
     let (rows, cols) = a.dim();
+    let not_finite = || {
+        failure(
+            span,
+            format!("{function} produced a number that is not finite"),
+        )
+    };
     let mut r = a.clone();
     let mut q = Array2::<f64>::eye(rows);
     let steps = rows.min(cols);
@@ -545,13 +755,10 @@ fn qr_decomposition(span: Span, a: &Array2<f64>) -> Result<(Array2<f64>, Array2<
             x.push(r[[step + i, step]]);
         }
         let norm = vector_norm(&x);
-        if norm == 0.0 || !norm.is_finite() {
-            if !norm.is_finite() {
-                return Err(failure(
-                    span,
-                    "matrix.qr produced a number that is not finite",
-                ));
-            }
+        if !norm.is_finite() {
+            return Err(not_finite());
+        }
+        if norm == 0.0 {
             continue;
         }
         let first = x[0];
@@ -559,6 +766,9 @@ fn qr_decomposition(span: Span, a: &Array2<f64>) -> Result<(Array2<f64>, Array2<
         let mut v = x;
         v[0] -= alpha;
         let v_scale = v.iter().fold(0.0f64, |scale, value| scale.max(value.abs()));
+        if !v_scale.is_finite() {
+            return Err(not_finite());
+        }
         if v_scale == 0.0 {
             continue;
         }
@@ -566,21 +776,44 @@ fn qr_decomposition(span: Span, a: &Array2<f64>) -> Result<(Array2<f64>, Array2<
             *value /= v_scale;
         }
         let v_squared: f64 = v.iter().map(|value| value * value).sum();
+        if !v_squared.is_finite() {
+            return Err(not_finite());
+        }
         if v_squared == 0.0 {
             continue;
         }
         for col in step..cols {
             let dot: f64 = (0..length).map(|i| v[i] * r[[step + i, col]]).sum();
+            if !dot.is_finite() {
+                return Err(not_finite());
+            }
             let factor = 2.0 * dot / v_squared;
+            if !factor.is_finite() {
+                return Err(not_finite());
+            }
             for i in 0..length {
-                r[[step + i, col]] -= factor * v[i];
+                let updated = r[[step + i, col]] - factor * v[i];
+                if !updated.is_finite() {
+                    return Err(not_finite());
+                }
+                r[[step + i, col]] = updated;
             }
         }
         for row in 0..rows {
             let dot: f64 = (0..length).map(|i| q[[row, step + i]] * v[i]).sum();
+            if !dot.is_finite() {
+                return Err(not_finite());
+            }
             let factor = 2.0 * dot / v_squared;
+            if !factor.is_finite() {
+                return Err(not_finite());
+            }
             for i in 0..length {
-                q[[row, step + i]] -= factor * v[i];
+                let updated = q[[row, step + i]] - factor * v[i];
+                if !updated.is_finite() {
+                    return Err(not_finite());
+                }
+                q[[row, step + i]] = updated;
             }
         }
         r[[step, step]] = alpha;
@@ -593,7 +826,16 @@ fn qr_decomposition(span: Span, a: &Array2<f64>) -> Result<(Array2<f64>, Array2<
 
 fn cholesky_decomposition(span: Span, function: &str, a: &Array2<f64>) -> Result<Array2<f64>> {
     let n = a.nrows();
+    let not_finite = || {
+        failure(
+            span,
+            format!("{function} produced a number that is not finite"),
+        )
+    };
     let scale = max_abs_of(a);
+    if !scale.is_finite() {
+        return Err(not_finite());
+    }
     let symmetry_tolerance = f64::EPSILON * n.max(1) as f64 * 64.0 * scale.max(f64::MIN_POSITIVE);
     for row in 0..n {
         for col in (row + 1)..n {
@@ -612,14 +854,21 @@ fn cholesky_decomposition(span: Span, function: &str, a: &Array2<f64>) -> Result
             for k in 0..col {
                 sum -= lower[[row, k]] * lower[[col, k]];
             }
+            if !sum.is_finite() {
+                return Err(not_finite());
+            }
             if row == col {
-                if !sum.is_finite() || sum <= 0.0 {
+                if sum <= 0.0 {
                     return Err(failure(
                         span,
                         format!("{function} requires a positive definite matrix"),
                     ));
                 }
-                lower[[row, col]] = sum.sqrt();
+                let root = sum.sqrt();
+                if !root.is_finite() {
+                    return Err(not_finite());
+                }
+                lower[[row, col]] = root;
             } else {
                 let diagonal = lower[[col, col]];
                 if diagonal == 0.0 {
@@ -628,7 +877,14 @@ fn cholesky_decomposition(span: Span, function: &str, a: &Array2<f64>) -> Result
                         format!("{function} requires a positive definite matrix"),
                     ));
                 }
-                lower[[row, col]] = sum / diagonal;
+                if !diagonal.is_finite() {
+                    return Err(not_finite());
+                }
+                let quotient = sum / diagonal;
+                if !quotient.is_finite() {
+                    return Err(not_finite());
+                }
+                lower[[row, col]] = quotient;
             }
         }
     }
@@ -661,7 +917,14 @@ fn jacobi_eigen_with_sweeps(
         return Ok((Vec::new(), Array2::<f64>::zeros((0, 0))));
     }
     check_iterative_cubic_work(span, function, n, JACOBI_MAX_SWEEPS as u128)?;
-    let scale = overflow_safe_scale(max_abs_of(a));
+    let max_abs = max_abs_of(a);
+    if !max_abs.is_finite() {
+        return Err(failure(
+            span,
+            format!("{function} produced a number that is not finite"),
+        ));
+    }
+    let scale = overflow_safe_scale(max_abs);
     let mut work = a.mapv(|value| value / scale);
     let mut vectors = Array2::<f64>::eye(n);
     let norm = max_abs_of(&work).max(f64::MIN_POSITIVE);
@@ -773,7 +1036,16 @@ fn qr_shift_step(work: &mut Array2<f64>, size: usize, shift: f64) {
     }
 }
 
-fn hessenberg_reduce(matrix: &Array2<f64>) -> Array2<f64> {
+fn reduction_failure(span: Span, function: &str) -> Error {
+    failure(
+        span,
+        format!(
+            "{function} cannot reduce the matrix to Hessenberg form without a non-finite intermediate value"
+        ),
+    )
+}
+
+fn hessenberg_reduce(span: Span, function: &str, matrix: &Array2<f64>) -> Result<Array2<f64>> {
     let n = matrix.nrows();
     let mut h = matrix.clone();
     for k in 0..n.saturating_sub(2) {
@@ -782,14 +1054,28 @@ fn hessenberg_reduce(matrix: &Array2<f64>) -> Array2<f64> {
         for i in 0..length {
             x.push(h[[k + 1 + i, k]]);
         }
-        let norm = vector_norm(&x);
-        if norm == 0.0 || !norm.is_finite() {
+        let x_scale = x.iter().fold(0.0f64, |scale, value| scale.max(value.abs()));
+        if !x_scale.is_finite() {
+            return Err(reduction_failure(span, function));
+        }
+        if x_scale == 0.0 {
             continue;
         }
-        let first = x[0];
-        let alpha = if first >= 0.0 { -norm } else { norm };
-        let mut v = x;
-        v[0] -= alpha;
+        let mut v: Vec<f64> = x.iter().map(|value| value / x_scale).collect();
+        let scaled_norm = v.iter().map(|value| value * value).sum::<f64>().sqrt();
+        if !scaled_norm.is_finite() {
+            return Err(reduction_failure(span, function));
+        }
+        let alpha_scaled = if v[0] >= 0.0 {
+            -scaled_norm
+        } else {
+            scaled_norm
+        };
+        let alpha = alpha_scaled * x_scale;
+        if !alpha.is_finite() {
+            return Err(reduction_failure(span, function));
+        }
+        v[0] -= alpha_scaled;
         let v_scale = v.iter().fold(0.0f64, |scale, value| scale.max(value.abs()));
         if v_scale == 0.0 {
             continue;
@@ -801,18 +1087,35 @@ fn hessenberg_reduce(matrix: &Array2<f64>) -> Array2<f64> {
         if v_squared == 0.0 {
             continue;
         }
+        if !v_squared.is_finite() {
+            return Err(reduction_failure(span, function));
+        }
         for col in 0..n {
             let dot: f64 = (0..length).map(|i| v[i] * h[[k + 1 + i, col]]).sum();
             let factor = 2.0 * dot / v_squared;
+            if !factor.is_finite() {
+                return Err(reduction_failure(span, function));
+            }
             for i in 0..length {
-                h[[k + 1 + i, col]] -= factor * v[i];
+                let updated = h[[k + 1 + i, col]] - factor * v[i];
+                if !updated.is_finite() {
+                    return Err(reduction_failure(span, function));
+                }
+                h[[k + 1 + i, col]] = updated;
             }
         }
         for row in 0..n {
             let dot: f64 = (0..length).map(|i| h[[row, k + 1 + i]] * v[i]).sum();
             let factor = 2.0 * dot / v_squared;
+            if !factor.is_finite() {
+                return Err(reduction_failure(span, function));
+            }
             for i in 0..length {
-                h[[row, k + 1 + i]] -= factor * v[i];
+                let updated = h[[row, k + 1 + i]] - factor * v[i];
+                if !updated.is_finite() {
+                    return Err(reduction_failure(span, function));
+                }
+                h[[row, k + 1 + i]] = updated;
             }
         }
         h[[k + 1, k]] = alpha;
@@ -820,12 +1123,34 @@ fn hessenberg_reduce(matrix: &Array2<f64>) -> Array2<f64> {
             h[[i, k]] = 0.0;
         }
     }
-    h
+    Ok(h)
 }
 
 fn eigvals_of(span: Span, function: &str, a: &Array2<f64>) -> Result<Vec<f64>> {
     let n = require_square(span, function, a)?;
     eigvals_of_with_iteration_limit(span, function, a, QR_ITERATIONS_PER_ROW * n.max(1))
+}
+
+fn restore_eigenvalues(
+    span: Span,
+    function: &str,
+    values: Vec<f64>,
+    scale: f64,
+) -> Result<Vec<f64>> {
+    values
+        .into_iter()
+        .map(|value| {
+            let restored = value * scale;
+            if restored.is_finite() {
+                Ok(restored)
+            } else {
+                Err(failure(
+                    span,
+                    format!("{function} produced an eigenvalue that is not finite"),
+                ))
+            }
+        })
+        .collect()
 }
 
 fn eigvals_of_with_iteration_limit(
@@ -838,12 +1163,21 @@ fn eigvals_of_with_iteration_limit(
     if n == 0 {
         return Ok(Vec::new());
     }
-    let scale = max_abs_of(a);
-    let symmetry_tolerance = f64::EPSILON * n as f64 * 64.0 * scale.max(f64::MIN_POSITIVE);
+    let max_abs = max_abs_of(a);
+    if !max_abs.is_finite() {
+        return Err(failure(
+            span,
+            format!("{function} produced a number that is not finite"),
+        ));
+    }
+    let scale = eigvals_scale(max_abs);
+    let scaled = a.mapv(|value| value / scale);
+    let symmetry_tolerance =
+        f64::EPSILON * n as f64 * 64.0 * max_abs_of(&scaled).max(f64::MIN_POSITIVE);
     let mut symmetric = true;
     for row in 0..n {
         for col in (row + 1)..n {
-            if (a[[row, col]] - a[[col, row]]).abs() > symmetry_tolerance {
+            if (scaled[[row, col]] - scaled[[col, row]]).abs() > symmetry_tolerance {
                 symmetric = false;
                 break;
             }
@@ -853,16 +1187,20 @@ fn eigvals_of_with_iteration_limit(
         }
     }
     if symmetric {
-        let (mut values, _) = jacobi_eigen(span, function, a)?;
+        let (values, _) = jacobi_eigen(span, function, &scaled)?;
+        let mut values = restore_eigenvalues(span, function, values, scale)?;
         values.sort_by(f64::total_cmp);
         return Ok(values);
     }
     if n == 2 {
-        let a00 = a[[0, 0]];
-        let a01 = a[[0, 1]];
-        let a10 = a[[1, 0]];
-        let a11 = a[[1, 1]];
+        let a00 = scaled[[0, 0]];
+        let a01 = scaled[[0, 1]];
+        let a10 = scaled[[1, 0]];
+        let a11 = scaled[[1, 1]];
         let discriminant = (a00 - a11) * (a00 - a11) + 4.0 * a01 * a10;
+        if !discriminant.is_finite() {
+            return Err(reduction_failure(span, function));
+        }
         if discriminant < 0.0 {
             return Err(failure(
                 span,
@@ -872,11 +1210,16 @@ fn eigvals_of_with_iteration_limit(
             ));
         }
         let root = discriminant.sqrt();
-        let mut values = vec![(a00 + a11 + root) / 2.0, (a00 + a11 - root) / 2.0];
+        let mut values = restore_eigenvalues(
+            span,
+            function,
+            vec![(a00 + a11 + root) / 2.0, (a00 + a11 - root) / 2.0],
+            scale,
+        )?;
         values.sort_by(f64::total_cmp);
         return Ok(values);
     }
-    let mut h = hessenberg_reduce(a);
+    let mut h = hessenberg_reduce(span, function, &scaled)?;
     let mut active = n;
     let mut eigenvalues = Vec::with_capacity(n);
     let mut iterations = 0usize;
@@ -899,6 +1242,9 @@ fn eigvals_of_with_iteration_limit(
             let a10 = h[[1, 0]];
             let a11 = h[[1, 1]];
             let discriminant = (a00 - a11) * (a00 - a11) + 4.0 * a01 * a10;
+            if !discriminant.is_finite() {
+                return Err(reduction_failure(span, function));
+            }
             if discriminant < 0.0 {
                 return Err(failure(
                     span,
@@ -923,6 +1269,9 @@ fn eigvals_of_with_iteration_limit(
         let c = h[[active - 1, active - 2]];
         let d = h[[active - 1, active - 1]];
         let discriminant = (a - d) * (a - d) + 4.0 * b * c;
+        if !discriminant.is_finite() {
+            return Err(reduction_failure(span, function));
+        }
         let shift = if discriminant >= 0.0 {
             let root = discriminant.sqrt();
             let first = ((a + d) + root) / 2.0;
@@ -935,6 +1284,9 @@ fn eigvals_of_with_iteration_limit(
         } else {
             d
         };
+        if !shift.is_finite() {
+            return Err(reduction_failure(span, function));
+        }
         let mut block = Array2::<f64>::zeros((active, active));
         for row in 0..active {
             for col in 0..active {
@@ -944,20 +1296,213 @@ fn eigvals_of_with_iteration_limit(
         qr_shift_step(&mut block, active, shift);
         for row in 0..active {
             for col in 0..active {
-                h[[row, col]] = block[[row, col]];
+                let value = block[[row, col]];
+                if !value.is_finite() {
+                    return Err(reduction_failure(span, function));
+                }
+                h[[row, col]] = value;
             }
         }
         iterations += 1;
     }
+    let mut eigenvalues = restore_eigenvalues(span, function, eigenvalues, scale)?;
     eigenvalues.sort_by(f64::total_cmp);
     Ok(eigenvalues)
+}
+
+fn svd_scale(max_abs: f64) -> f64 {
+    if !max_abs.is_finite() || max_abs == 0.0 {
+        return 1.0;
+    }
+    let exponent = (max_abs.log2().ceil() as i32).clamp(-1022, 1023);
+    2f64.powi(exponent)
+}
+
+/// Computes the thin SVD of a `rows >= cols` matrix with one-sided Jacobi
+/// rotations directly on the columns of `a`, never on the normal matrix
+/// `A^T A` (which would square the condition number).
+fn one_sided_jacobi_svd(
+    span: Span,
+    function: &str,
+    a: &Array2<f64>,
+    max_sweeps: usize,
+) -> Result<(Vec<f64>, Array2<f64>, Array2<f64>)> {
+    let (rows, cols) = a.dim();
+    let not_finite = || {
+        failure(
+            span,
+            format!("{function} produced a number that is not finite"),
+        )
+    };
+    let mut b = a.clone();
+    let mut v = Array2::<f64>::eye(cols);
+    let tolerance = f64::EPSILON * cols.max(1) as f64 * 8.0;
+    let mut converged = false;
+    for _ in 0..max_sweeps {
+        let mut rotated = false;
+        for p in 0..cols {
+            for q in (p + 1)..cols {
+                let mut alpha = 0.0;
+                let mut beta = 0.0;
+                let mut gamma = 0.0;
+                for row in 0..rows {
+                    let bp = b[[row, p]];
+                    let bq = b[[row, q]];
+                    if !bp.is_finite() || !bq.is_finite() {
+                        return Err(not_finite());
+                    }
+                    alpha += bp * bp;
+                    beta += bq * bq;
+                    gamma += bp * bq;
+                }
+                if !alpha.is_finite() || !beta.is_finite() || !gamma.is_finite() {
+                    return Err(not_finite());
+                }
+                if alpha == 0.0 || beta == 0.0 || gamma == 0.0 {
+                    continue;
+                }
+                if gamma.abs() <= tolerance * alpha.sqrt() * beta.sqrt() {
+                    continue;
+                }
+                rotated = true;
+                let zeta = (beta - alpha) / (2.0 * gamma);
+                if !zeta.is_finite() {
+                    return Err(not_finite());
+                }
+                let t = if zeta >= 0.0 {
+                    1.0 / (zeta + zeta.hypot(1.0))
+                } else {
+                    -1.0 / (-zeta + (-zeta).hypot(1.0))
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = c * t;
+                if !t.is_finite() || !c.is_finite() || !s.is_finite() {
+                    return Err(not_finite());
+                }
+                for row in 0..rows {
+                    let bp = b[[row, p]];
+                    let bq = b[[row, q]];
+                    let new_p = c * bp - s * bq;
+                    let new_q = s * bp + c * bq;
+                    if !new_p.is_finite() || !new_q.is_finite() {
+                        return Err(not_finite());
+                    }
+                    b[[row, p]] = new_p;
+                    b[[row, q]] = new_q;
+                }
+                for row in 0..cols {
+                    let vp = v[[row, p]];
+                    let vq = v[[row, q]];
+                    let new_p = c * vp - s * vq;
+                    let new_q = s * vp + c * vq;
+                    if !new_p.is_finite() || !new_q.is_finite() {
+                        return Err(not_finite());
+                    }
+                    v[[row, p]] = new_p;
+                    v[[row, q]] = new_q;
+                }
+            }
+        }
+        if !rotated {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return Err(failure(
+            span,
+            format!("{function} did not converge after {max_sweeps} sweeps"),
+        ));
+    }
+    let mut singular = Vec::with_capacity(cols);
+    for col in 0..cols {
+        let column: Vec<f64> = (0..rows).map(|row| b[[row, col]]).collect();
+        let sum_squares: f64 = column.iter().map(|value| value * value).sum();
+        let norm = if sum_squares.is_finite() && sum_squares > f64::MIN_POSITIVE {
+            sum_squares.sqrt()
+        } else {
+            vector_norm(&column)
+        };
+        if !norm.is_finite() {
+            return Err(not_finite());
+        }
+        singular.push(norm);
+    }
+    let mut order: Vec<usize> = (0..cols).collect();
+    order.sort_by(|&left, &right| {
+        singular[right]
+            .partial_cmp(&singular[left])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(left.cmp(&right))
+    });
+    let mut sorted_singular = Vec::with_capacity(cols);
+    let mut u = Array2::<f64>::zeros((rows, cols));
+    let mut sorted_v = Array2::<f64>::zeros((cols, cols));
+    for (new_col, &old_col) in order.iter().enumerate() {
+        sorted_singular.push(singular[old_col]);
+        for row in 0..cols {
+            sorted_v[[row, new_col]] = v[[row, old_col]];
+        }
+        let norm = singular[old_col];
+        if norm > 0.0 {
+            let mut candidate: Vec<f64> = (0..rows).map(|row| b[[row, old_col]] / norm).collect();
+            for previous in 0..new_col {
+                let mut dot = 0.0;
+                for row in 0..rows {
+                    dot += candidate[row] * u[[row, previous]];
+                }
+                for row in 0..rows {
+                    candidate[row] -= dot * u[[row, previous]];
+                }
+            }
+            let candidate_norm = vector_norm(&candidate);
+            if candidate_norm > 0.0 {
+                for row in 0..rows {
+                    u[[row, new_col]] = candidate[row] / candidate_norm;
+                }
+            }
+        }
+    }
+    for col in 0..cols {
+        let column: Vec<f64> = (0..rows).map(|row| u[[row, col]]).collect();
+        if vector_norm(&column) > 0.0 {
+            continue;
+        }
+        for basis in 0..rows {
+            let mut candidate = vec![0.0; rows];
+            candidate[basis] = 1.0;
+            for previous in 0..col {
+                let mut dot = 0.0;
+                for row in 0..rows {
+                    dot += candidate[row] * u[[row, previous]];
+                }
+                for row in 0..rows {
+                    candidate[row] -= dot * u[[row, previous]];
+                }
+            }
+            let norm = vector_norm(&candidate);
+            if norm > 0.0 {
+                for row in 0..rows {
+                    u[[row, col]] = candidate[row] / norm;
+                }
+                break;
+            }
+        }
+    }
+    Ok((sorted_singular, u, sorted_v))
 }
 
 fn svd_value(span: Span, a: &Array2<f64>) -> Result<Value> {
     let (rows, cols) = a.dim();
     let k = rows.min(cols);
-    let scale = overflow_safe_scale(max_abs_of(a));
-    if max_abs_of(a) == 0.0 {
+    let max_abs = max_abs_of(a);
+    if !max_abs.is_finite() {
+        return Err(failure(
+            span,
+            "matrix.svd produced a number that is not finite",
+        ));
+    }
+    if max_abs == 0.0 {
         // Thin SVD shapes: U is rows x k, S is k x k, V is cols x k and
         // Vt is k x cols, so U * S * Vt is rows x cols and both U and V
         // carry orthonormal columns even when no singular value is non-zero.
@@ -975,104 +1520,29 @@ fn svd_value(span: Span, a: &Array2<f64>) -> Result<Value> {
         let v = value_of(span, &v)?;
         return Ok(record(vec![("U", u), ("S", s), ("V", v), ("Vt", vt)]));
     }
+    let scale = svd_scale(max_abs);
     let scaled = a.mapv(|value| value / scale);
-    let mut ata = Array2::<f64>::zeros((cols, cols));
-    for i in 0..cols {
-        for j in 0..cols {
-            let mut sum = 0.0;
-            for r in 0..rows {
-                sum += scaled[[r, i]] * scaled[[r, j]];
-            }
-            ata[[i, j]] = sum;
-        }
-    }
-    let (values, eigenvectors) = jacobi_eigen(span, "matrix.svd", &ata)?;
-    let mut order: Vec<usize> = (0..cols).collect();
-    order.sort_by(|&left, &right| {
-        values[right]
-            .partial_cmp(&values[left])
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(left.cmp(&right))
-    });
-    let mut singular = vec![0.0; k];
-    for i in 0..k {
-        let value = values[order[i]].max(0.0);
-        singular[i] = value.sqrt();
-    }
-    let largest = singular.first().copied().unwrap_or(0.0);
-    let tolerance = if largest == 0.0 {
-        0.0
+    let (mut singular, u, v) = if rows >= cols {
+        one_sided_jacobi_svd(span, "matrix.svd", &scaled, JACOBI_MAX_SWEEPS)?
     } else {
-        largest * f64::EPSILON * rows.max(cols) as f64 * 64.0
+        let transposed = scaled.t().to_owned();
+        let (values, ut, vt) =
+            one_sided_jacobi_svd(span, "matrix.svd", &transposed, JACOBI_MAX_SWEEPS)?;
+        (values, vt, ut)
     };
-    let mut v = Array2::<f64>::zeros((cols, k));
-    for column in 0..k {
-        let source = order[column];
-        for row in 0..cols {
-            v[[row, column]] = eigenvectors[[row, source]];
+    for value in &mut singular {
+        let restored = *value * scale;
+        if !restored.is_finite() {
+            return Err(failure(
+                span,
+                "matrix.svd produced a singular value that is not finite",
+            ));
         }
-    }
-    let mut u = Array2::<f64>::zeros((rows, k));
-    for column in 0..k {
-        if singular[column] > tolerance {
-            let mut candidate = vec![0.0; rows];
-            for row in 0..rows {
-                let mut sum = 0.0;
-                for j in 0..cols {
-                    sum += scaled[[row, j]] * v[[j, column]];
-                }
-                candidate[row] = sum / singular[column];
-            }
-            // Modified Gram-Schmidt removes tiny rounding components against
-            // earlier singular vectors and supplies a clean basis column when
-            // the singular value is zero.
-            for previous in 0..column {
-                let mut dot = 0.0;
-                for row in 0..rows {
-                    dot += candidate[row] * u[[row, previous]];
-                }
-                for row in 0..rows {
-                    candidate[row] -= dot * u[[row, previous]];
-                }
-            }
-            let norm = vector_norm(&candidate);
-            if norm > 0.0 {
-                for row in 0..rows {
-                    u[[row, column]] = candidate[row] / norm;
-                }
-            }
-        }
-    }
-    for column in 0..k {
-        let has_norm =
-            vector_norm(&(0..rows).map(|row| u[[row, column]]).collect::<Vec<_>>()) > 0.0;
-        if has_norm {
-            continue;
-        }
-        for basis in 0..rows {
-            let mut candidate = vec![0.0; rows];
-            candidate[basis] = 1.0;
-            for previous in 0..column {
-                let mut dot = 0.0;
-                for row in 0..rows {
-                    dot += candidate[row] * u[[row, previous]];
-                }
-                for row in 0..rows {
-                    candidate[row] -= dot * u[[row, previous]];
-                }
-            }
-            let norm = vector_norm(&candidate);
-            if norm > 0.0 {
-                for row in 0..rows {
-                    u[[row, column]] = candidate[row] / norm;
-                }
-                break;
-            }
-        }
+        *value = restored;
     }
     let mut s = Array2::<f64>::zeros((k, k));
     for i in 0..k {
-        s[[i, i]] = singular[i] * scale;
+        s[[i, i]] = singular[i];
     }
     let vt = v.t().to_owned();
     let u_value = value_of(span, &u)?;
@@ -1500,6 +1970,10 @@ pub fn index_row(span: Span, value: &Value, index: &Value) -> Result<Value> {
 }
 
 pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let operation = name
+        .strip_prefix("matrix_")
+        .map(|member| format!("matrix.{member}"))
+        .unwrap_or_else(|| name.to_string());
     let result = match name {
         "matrix_zeros" => {
             let (rows, cols) = dimensions(span, args, name)?;
@@ -1803,7 +2277,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
             };
             let array = array_of(span, value)?;
             check_cubic_work(span, name, array.nrows().max(array.ncols()))?;
-            Value::number(rank_of(&array), span)?
+            Value::number(rank_of(span, &operation, &array)?, span)?
         }
         "matrix_trace" => {
             let [value] = args else {
@@ -1824,7 +2298,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
             let array = array_of(span, value)?;
             let n = require_square(span, name, &array)?;
             check_cubic_work(span, name, n)?;
-            Value::number(determinant_of(span, name, &array)?, span)?
+            Value::number(determinant_of(span, &operation, &array)?, span)?
         }
         "matrix_inv" => {
             let [value] = args else {
@@ -1832,9 +2306,9 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
             };
             let array = array_of(span, value)?;
             let n = require_square(span, name, &array)?;
-            check_cubic_work(span, name, n)?;
+            check_solve_work(span, name, n, n)?;
             let identity = Array2::<f64>::eye(n);
-            let inverse = solve_system(span, name, &array, &identity)?;
+            let inverse = solve_system(span, &operation, &array, &identity)?;
             value_of(span, &inverse)?
         }
         "matrix_solve" => {
@@ -1846,7 +2320,6 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
             };
             let array = array_of(span, left)?;
             let n = require_square(span, name, &array)?;
-            check_cubic_work(span, name, n)?;
             match (right).kind() {
                 ValueKind::List(items) => {
                     if items.len() != n {
@@ -1858,12 +2331,13 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                             ),
                         ));
                     }
+                    check_solve_work(span, name, n, 1)?;
                     let values: Result<Vec<f64>> =
                         items.iter().map(|item| finite_number(span, item)).collect();
                     let rhs = Array2::from_shape_vec((n, 1), values?).map_err(|_| {
                         failure(span, "The right-hand side does not match its shape")
                     })?;
-                    let solved = solve_system(span, name, &array, &rhs)?;
+                    let solved = solve_system(span, &operation, &array, &rhs)?;
                     let mut answers = Vec::with_capacity(n);
                     for row in 0..n {
                         answers.push(Value::number(solved[[row, 0]], span)?);
@@ -1882,7 +2356,8 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                             ),
                         ));
                     }
-                    let solved = solve_system(span, name, &array, &rhs)?;
+                    check_solve_work(span, name, n, rhs.ncols())?;
+                    let solved = solve_system(span, &operation, &array, &rhs)?;
                     value_of(span, &solved)?
                 }
                 other => {
@@ -1903,7 +2378,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
             let array = array_of(span, value)?;
             let n = require_square(span, name, &array)?;
             check_cubic_work(span, name, n)?;
-            let (permutation, lower, upper) = lu_decomposition(&array);
+            let (permutation, lower, upper) = lu_decomposition(span, &operation, &array)?;
             let p_value = value_of(span, &permutation)?;
             let l_value = value_of(span, &lower)?;
             let u_value = value_of(span, &upper)?;
@@ -1915,7 +2390,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
             };
             let array = array_of(span, value)?;
             check_cubic_work(span, name, array.nrows().max(array.ncols()))?;
-            let (q, r) = qr_decomposition(span, &array)?;
+            let (q, r) = qr_decomposition(span, &operation, &array)?;
             let q_value = value_of(span, &q)?;
             let r_value = value_of(span, &r)?;
             record(vec![("Q", q_value), ("R", r_value)])
@@ -1927,11 +2402,8 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
             let array = array_of(span, value)?;
             let n = require_square(span, name, &array)?;
             check_cubic_work(span, name, n)?;
-            let lower = cholesky_decomposition(span, name, &array)?;
-            let upper = lower.t().to_owned();
-            let l_value = value_of(span, &lower)?;
-            let u_value = value_of(span, &upper)?;
-            value_of_with_extras(span, &lower, &[("L", l_value), ("U", u_value)])?
+            let lower = cholesky_decomposition(span, &operation, &array)?;
+            value_of(span, &lower)?
         }
         "matrix_svd" => {
             let [value] = args else {
@@ -2292,6 +2764,43 @@ mod tests {
         assert!(
             message.contains("did not converge"),
             "the refusal must say it did not converge, got {message}"
+        );
+    }
+
+    #[test]
+    fn edge_max_abs_propagates_nan_and_entry_points_refuse_it() {
+        let nan_matrix = Array2::from_shape_vec((2, 2), vec![f64::NAN, 0.0, 0.0, 0.0])
+            .expect("2x2 shape matches");
+        assert!(
+            max_abs_of(&nan_matrix).is_nan(),
+            "a NaN entry must not be hidden by the maximum fold"
+        );
+        assert!(determinant_of(Span::unknown(), "matrix.det", &nan_matrix).is_err());
+        assert!(rank_of(Span::unknown(), "matrix.rank", &nan_matrix).is_err());
+        assert!(cholesky_decomposition(Span::unknown(), "matrix.cholesky", &nan_matrix).is_err());
+        assert!(svd_value(Span::unknown(), &nan_matrix).is_err());
+        assert!(eigvals_of(Span::unknown(), "matrix.eigvals", &nan_matrix).is_err());
+        let sparse_nan = Array2::from_shape_vec((2, 2), vec![0.0, f64::NAN, 0.0, 0.0])
+            .expect("2x2 shape matches");
+        assert!(
+            eigvals_of(Span::unknown(), "matrix.eigvals", &sparse_nan).is_err(),
+            "an off-diagonal NaN must not be mistaken for a symmetric zero matrix"
+        );
+    }
+
+    #[test]
+    fn edge_solve_work_budget_counts_the_right_hand_side_columns() {
+        assert!(
+            check_solve_work(Span::unknown(), "matrix.inv", 790, 790).is_err(),
+            "a 790 by 790 inverse performs two cubic terms and must be refused"
+        );
+        assert!(
+            check_solve_work(Span::unknown(), "matrix.solve", 700, 1428).is_err(),
+            "a 700 by 1428 right-hand side must count toward the solve budget"
+        );
+        assert!(
+            check_solve_work(Span::unknown(), "matrix.solve", 700, 1).is_ok(),
+            "a 700 by 700 solve with one right-hand side is under the limit"
         );
     }
 }

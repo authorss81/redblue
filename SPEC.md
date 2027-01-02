@@ -1738,12 +1738,22 @@ silent `0`.
 
 #### Online statistics, correlation and regression
 
-`mean` and `variance` accumulate through Welford's recurrence, with an exact
-power-of-two scale applied first when values are extreme, so
-`mean([1e308, 1e308, 1e308])` is `1e308` and `variance` of a shifted stream such
-as `[1000000001, 1000000002, 1000000003]` is the same `0.666...` a small stream
-of the same shape gives. `variance([1e154, -1e154])` is `1e308`; a variance whose
-true value leaves the finite `number` range is a catchable `Runtime` error.
+`mean` sums through compensated summation, with an exact power-of-two scale
+applied when the direct sum overflows, so `mean([1e308, 1e308, 1e308])` is
+`1e308` and a cancelling stream such as
+`[10000000000000000, 1, -10000000000000000]` keeps its low-order residual.
+`variance` accumulates through Welford's recurrence, with an exact power-of-two
+scale applied first when values are extreme, so `variance` of a shifted stream
+such as `[1000000001, 1000000002, 1000000003]` is the same `0.666...` a small
+stream of the same shape gives. `variance([1e154, -1e154])` is `1e308`; a
+variance whose true value leaves the finite `number` range is a catchable
+`Runtime` error. For Rust embedders, `redblue::statistics::Welford` is a public
+online accumulator: `Welford::from_slice` accumulates a stream and
+`Welford::merge` combines two independently accumulated streams with Chan's
+parallel update. It is a library API rather than a Redblue builtin (the
+language's list functions do not expose streaming accumulators), and a merged
+`m2` may saturate to infinity when the combined sum of squared deviations
+exceeds the finite range.
 
 `covariance(xs, ys)` is the **population** covariance, dividing the paired
 centered products by `n`; the two lists must have the same length and hold at
@@ -2854,6 +2864,11 @@ refuse other shapes; `matrix.inv` and `matrix.solve` refuse singularity rather t
 answer is a list of `n` numbers, and when `b` is an `n`-by-`m` matrix the answer
 is an `n`-by-`m` matrix. A right-hand side whose row count does not match the
 left side, or that is neither a matrix nor a list, is refused by name.
+Singularity is an exact zero pivot: a tiny but non-zero pivot is solved
+normally, while a non-finite elimination or solution value is refused by name
+with a catchable `Runtime` error. `matrix.inv` estimates `n^3 + n^3`
+multiply-adds and `matrix.solve` estimates `n^3 + n^2 * m` against the same
+500,000,000 limit.
 
 `matrix.lu(a)` answers the record `{P, L, U}` of a partial-pivoted
 factorization with `P * a = L * U`, `L` unit lower-triangular and `U`
@@ -2861,7 +2876,8 @@ upper-triangular. `matrix.qr(a)` answers `{Q, R}` with `a = Q * R` and `Q`
 having orthonormal columns; `R` is upper-triangular (or upper-trapezoidal for a
 wide matrix). `matrix.cholesky(a)` requires a symmetric positive-definite square
 matrix and answers the lower-triangular factor `L` with `L * L^T = a`; the
-matrix value also carries the fields `.L` and `.U` (`U = L^T`), and a
+matrix value also answers the properties `.L` (the factor itself) and `.U`
+(`L^T`), computed from its data rather than stored as extra fields, and a
 non-symmetric or non-positive-definite matrix is refused by name.
 `matrix.svd(a)` answers `{U, S, V, Vt}` in thin form, with `U` holding
 orthonormal columns and `S` diagonal singular values sorted descending,
