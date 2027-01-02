@@ -10,9 +10,10 @@
 //! rather than the ones a program writes: a NUL byte in a path, a `..` that
 //! climbs out of its root, a path with a space in it, and the empty path.
 
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use redblue::vfs::memory;
+use redblue::vfs::{memory, rooted};
 
 /// The playground filesystem is one process-wide map, so two of these tests
 /// running at once would clear each other's fixtures. The lock makes the suite
@@ -340,6 +341,164 @@ fn edge_a_backslash_is_a_filename_character_in_the_playground() {
         memory::read_to_string("a\\b.txt").expect("the backslashed name reads back"),
         "one file",
         "the file must be reachable by the exact name it was written as"
+    );
+}
+
+#[test]
+fn edge_rooted_preserves_a_backslash_filename_on_posix() {
+    // A root is joined to a relative path with the host's separator rules. On
+    // POSIX a backslash is an ordinary filename character, so joining must not
+    // rewrite it into a directory separator; on Windows it is a separator and
+    // the joined path is spelled with `/` so the playground map agrees.
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            rooted(Path::new("subdir"), "a\\b.rb"),
+            "subdir/a\\b.rb",
+            "on POSIX a backslash in a relative path is part of the filename"
+        );
+        assert_eq!(
+            rooted(Path::new("a\\b"), "c.rb"),
+            "a\\b/c.rb",
+            "on POSIX a backslash in the root is part of its filename too"
+        );
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            rooted(Path::new("subdir"), "a\\b.rb"),
+            "subdir/a/b.rb",
+            "on Windows a backslash is a separator and the VFS spells it with `/`"
+        );
+        assert_eq!(
+            rooted(Path::new("."), ".\\a\\b.rb"),
+            "a/b.rb",
+            "a rootless Windows path normalizes its separators and strips `./` too"
+        );
+    }
+    // Unconditional on every target (including ones where neither `unix` nor
+    // `windows` is set, e.g. wasm32), so the test never passes vacuously.
+    assert_eq!(
+        rooted(Path::new("subdir"), "a/b.rb"),
+        "subdir/a/b.rb",
+        "a slash-separated relative path joins under any host separator"
+    );
+    assert_eq!(
+        rooted(Path::new(""), "./a/b.rb"),
+        "a/b.rb",
+        "a rootless slash path strips `./` without rewriting its separators"
+    );
+}
+
+#[test]
+fn edge_rooted_and_the_memory_filesystem_agree_on_a_backslash_filename() {
+    let _guard = fresh();
+    // Unconditional on every target: `rooted` and the in-memory filesystem
+    // must agree on a plain slash path, and an unwritten path must fail.
+    memory::write("subdir/plain.rb", "plain").expect("a slash path is writable on every host");
+    let slash_resolved = rooted(Path::new("subdir"), "plain.rb");
+    assert_eq!(
+        slash_resolved, "subdir/plain.rb",
+        "the joined slash path spells the VFS key on every host"
+    );
+    assert_eq!(
+        memory::read_to_string(&slash_resolved)
+            .expect("the rooted slash path reads the stored file"),
+        "plain",
+        "the path rooted() returns must be the path memory::write stored"
+    );
+    let absent = memory::read_to_string("subdir/absent.rb")
+        .expect_err("an unwritten slash path names no file on any host");
+    assert_eq!(
+        absent.kind(),
+        std::io::ErrorKind::NotFound,
+        "a missing VFS key must be NotFound: {absent}"
+    );
+    #[cfg(unix)]
+    {
+        memory::write("subdir/a\\b.rb", "content").expect("the POSIX filename is writable");
+        let resolved = rooted(Path::new("subdir"), "a\\b.rb");
+        assert_eq!(
+            memory::read_to_string(&resolved).expect("the rooted path reaches the stored file"),
+            "content",
+            "the path the import search asks for must be the path files.write stored"
+        );
+        // Failure assertion: splitting on the backslash invents a directory
+        // separator the POSIX filesystem never had, so the split path is absent.
+        assert_ne!(
+            resolved, "subdir/a/b.rb",
+            "the joined path must not split a POSIX backslash filename"
+        );
+        let split = memory::read_to_string("subdir/a/b.rb")
+            .expect_err("the split path names no file in the POSIX filesystem");
+        assert_eq!(
+            split.kind(),
+            std::io::ErrorKind::NotFound,
+            "the mangled path must be NotFound, not an alias for the real file: {split}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        memory::write("subdir/a/b.rb", "content").expect("the Windows-spelled path is writable");
+        let resolved = rooted(Path::new("subdir"), "a\\b.rb");
+        assert_eq!(
+            resolved, "subdir/a/b.rb",
+            "the manifest search reaches the VFS key by the same slash spelling"
+        );
+        assert_eq!(
+            memory::read_to_string(&resolved).expect("the VFS key reads back"),
+            "content",
+            "the rooted path must reach the stored file, not a hard-coded literal"
+        );
+    }
+}
+
+#[test]
+fn edge_rooted_keeps_empty_and_dot_roots_consistent_with_joined_roots() {
+    // Both rootless shapes (`""` and `"."`) and a real root must agree on the
+    // filename characters they preserve and the leading `./` they strip.
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            rooted(Path::new(""), "./a\\b.rb"),
+            "a\\b.rb",
+            "an empty root strips `./` without rewriting a POSIX backslash"
+        );
+        assert_eq!(
+            rooted(Path::new("."), "./a\\b.rb"),
+            "a\\b.rb",
+            "the working directory strips `./` without rewriting a POSIX backslash"
+        );
+        assert_eq!(
+            rooted(Path::new("subdir"), "./a\\b.rb"),
+            "subdir/a\\b.rb",
+            "a non-empty root agrees with the rootless shapes on the backslash"
+        );
+    }
+    assert_eq!(
+        rooted(Path::new(""), "modules/Fixture.rb"),
+        "modules/Fixture.rb"
+    );
+    assert_eq!(
+        rooted(Path::new("."), "modules/Fixture.rb"),
+        "modules/Fixture.rb"
+    );
+    assert_eq!(
+        rooted(Path::new("subdir"), "modules/Fixture.rb"),
+        "subdir/modules/Fixture.rb"
+    );
+    // Empty relative path: an empty root answers the empty path, while a real
+    // root keeps `Path::join("")`'s trailing-separator spelling (the in-memory
+    // filesystem normalizes that to the root directory itself).
+    assert_eq!(
+        rooted(Path::new(""), ""),
+        "",
+        "an empty root with an empty relative path stays empty"
+    );
+    assert_eq!(
+        rooted(Path::new("subdir"), ""),
+        "subdir/",
+        "joining an empty relative path keeps the root's directory spelling"
     );
 }
 

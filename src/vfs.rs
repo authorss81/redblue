@@ -328,12 +328,38 @@ pub use native::{
 /// loader has to look up, and `./modules/Foo.rb` would be a second name for that
 /// same file which the map has never heard of.
 pub fn rooted(root: &std::path::Path, relative: &str) -> String {
-    if root.as_os_str().is_empty() || root == std::path::Path::new(".") {
-        return relative.strip_prefix("./").unwrap_or(relative).to_string();
+    rooted_with_separator(root, relative, std::path::MAIN_SEPARATOR)
+}
+
+/// [`rooted`] with the host's path separator supplied explicitly, so the
+/// POSIX and Windows normalization branches are testable on any host for
+/// rootless (`""` or `.`) roots.
+///
+/// On Windows `\` is a separator: it is rewritten to `/` before stripping a
+/// leading `./` or `.\` and after joining, because the playground map follows
+/// POSIX spelling. On POSIX a backslash is an ordinary filename character and
+/// is never rewritten. Only the normalization and final spelling are
+/// parameterized: joining a non-empty root delegates to [`std::path::Path`]'s
+/// `join`, which always uses the host's [`std::path::MAIN_SEPARATOR`].
+fn rooted_with_separator(root: &std::path::Path, relative: &str, separator: char) -> String {
+    let normalized_relative = if separator == '\\' {
+        relative.replace('\\', "/")
+    } else {
+        relative.to_string()
+    };
+    let relative = normalized_relative
+        .strip_prefix("./")
+        .unwrap_or(&normalized_relative);
+    let joined = if root.as_os_str().is_empty() || root == std::path::Path::new(".") {
+        relative.to_string()
+    } else {
+        root.join(relative).to_string_lossy().into_owned()
+    };
+    if separator == '\\' {
+        joined.replace('\\', "/")
+    } else {
+        joined
     }
-    root.join(relative.strip_prefix("./").unwrap_or(relative))
-        .to_string_lossy()
-        .replace('\\', "/")
 }
 
 /// The playground's filesystem: a flat path → bytes map that lives as long as
@@ -881,3 +907,72 @@ pub use memory::{
     append, copy, create_exclusive, exists, is_file, open_lines, read_bytes, read_bytes_bounded,
     read_dir, read_to_string, remove_file, rename, write, write_bytes, LineReader,
 };
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::rooted_with_separator;
+
+    #[test]
+    fn edge_rooted_with_separator_pins_both_host_separator_branches() {
+        // Rootless shapes (`""` and `.`) never call `Path::join`, so both
+        // normalization branches are exercised on every host.
+        //
+        // Windows: backslashes are separators and are rewritten to `/`, and a
+        // `.\` prefix is stripped just like `./` on POSIX.
+        assert_eq!(
+            rooted_with_separator(Path::new("."), ".\\a\\b.rb", '\\'),
+            "a/b.rb"
+        );
+        assert_eq!(
+            rooted_with_separator(Path::new(""), ".\\a\\b.rb", '\\'),
+            "a/b.rb"
+        );
+        // The rootless POSIX shape must not mistake a backslash for a separator.
+        assert_eq!(
+            rooted_with_separator(Path::new("."), ".\\a\\b.rb", '/'),
+            ".\\a\\b.rb"
+        );
+        // Empty inputs that take the rootless branch.
+        assert_eq!(rooted_with_separator(Path::new(""), "", '/'), "");
+        assert_eq!(rooted_with_separator(Path::new(""), "", '\\'), "");
+
+        // Joining a non-empty root delegates to `Path::join`, which always uses
+        // the host's `MAIN_SEPARATOR`; only the matching host branch is pinned
+        // here, while the opposite host is covered by the `cfg`-gated
+        // integration tests in tests/vfs_path_boundary_test.rs.
+        #[cfg(unix)]
+        {
+            // POSIX: a backslash is an ordinary filename character in both the
+            // relative path and the root.
+            assert_eq!(
+                rooted_with_separator(Path::new("subdir"), "a\\b.rb", '/'),
+                "subdir/a\\b.rb"
+            );
+            assert_eq!(
+                rooted_with_separator(Path::new("a\\b"), "c.rb", '/'),
+                "a\\b/c.rb"
+            );
+            assert_eq!(
+                rooted_with_separator(Path::new("subdir"), "", '/'),
+                "subdir/"
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                rooted_with_separator(Path::new("subdir"), "a\\b.rb", '\\'),
+                "subdir/a/b.rb"
+            );
+            assert_eq!(
+                rooted_with_separator(Path::new("a\\b"), "c.rb", '\\'),
+                "a/b/c.rb"
+            );
+            assert_eq!(
+                rooted_with_separator(Path::new("subdir"), "", '\\'),
+                "subdir/"
+            );
+        }
+    }
+}
