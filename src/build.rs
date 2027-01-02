@@ -1,20 +1,21 @@
 //! `rb build`: validate a build target and emit an artifact this build can
 //! actually execute.
 //!
-//! There are exactly two outputs, and both are runnable:
+//! Four output families are runnable:
 //!
 //! - `bytecode` emits the ordinary `.rbc` encoding, run with `rb vm`.
 //! - the current host triple emits a self-contained native executable: a copy
 //!   of this `rb` binary with the program's bytecode appended in a trailer, so
 //!   `./program.rba` runs the program directly, with no `rb` on `PATH`.
+//! - `wasm32-unknown-unknown` and `wasm32-wasip1` emit a standalone core
+//!   WebAssembly module directly from the compiled bytecode, using
+//!   [`crate::bytecode::wasm_emit`]. `wasm32-wasip2` names the Component Model
+//!   preview-2 target and is refused until that component emitter exists.
 //!
-//! A target this build cannot produce — a foreign triple, or `wasm32-wasi` —
-//! is refused before the source is read, naming the target and what is
-//! supported instead. Refusing is the honest answer: an artifact no machine can
-//! execute is not a build, and a command that writes one while printing
-//! `Target: <triple>` is claiming work it did not do. The missing code
-//! generation backends are recorded in `phases/phase-197/FINDINGS.md` and in
-//! `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` (F-197-01).
+//! Aliases such as `wasm32` or `wasm32-wasi` are refused before the source is
+//! read, naming the canonical target to use instead. A foreign host triple is
+//! refused for the same reason: this build has no native code-generation
+//! backend for another machine.
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -25,6 +26,7 @@ use crate::bytecode;
 use crate::bytecode::jit::{
     AotRelocation, AotRelocationKind, AotSymbol, JitError, NativeOutput, NativeProgram,
 };
+use crate::bytecode::wasm_emit::{self, WasmTarget};
 
 /// The magic that marks a native executable carrying an appended program.
 const EMBEDDED_MAGIC: &[u8; 8] = b"RBLDEXE1";
@@ -66,6 +68,8 @@ const KNOWN_HOST_TRIPLES: [&str; 10] = [
 pub enum BuildTarget {
     /// Portable Redblue bytecode (`.rbc`).
     Bytecode,
+    /// A standalone WebAssembly module (`.wasm`).
+    Wasm(WasmTarget),
     /// A native executable for the current host triple (`.rba`).
     Host(String),
 }
@@ -75,6 +79,7 @@ impl BuildTarget {
     pub fn canonical(&self) -> &str {
         match self {
             BuildTarget::Bytecode => "bytecode",
+            BuildTarget::Wasm(target) => target.triple(),
             BuildTarget::Host(triple) => triple,
         }
     }
@@ -82,6 +87,7 @@ impl BuildTarget {
     fn extension(&self) -> &'static str {
         match self {
             BuildTarget::Bytecode => "rbc",
+            BuildTarget::Wasm(_) => "wasm",
             BuildTarget::Host(_) => "rba",
         }
     }
@@ -89,6 +95,7 @@ impl BuildTarget {
     fn format_label(&self) -> &'static str {
         match self {
             BuildTarget::Bytecode => "redblue-bytecode",
+            BuildTarget::Wasm(_) => "webassembly-module",
             BuildTarget::Host(_) => "native-executable",
         }
     }
@@ -146,19 +153,25 @@ pub fn host_triples() -> Vec<String> {
 fn valid_targets_message() -> String {
     let host = host_triple();
     format!(
-        "bytecode and the host triple {host} (host aliases: host, native, linux-x64, linux-arm64, windows-x64, windows-arm64, macos-x64, macos-arm64)"
+        "bytecode, wasm32-unknown-unknown, wasm32-wasip1 and the host triple {host} (host aliases: host, native, linux-x64, linux-arm64, windows-x64, windows-arm64, macos-x64, macos-arm64)"
     )
 }
 
 fn not_producible_message(canonical: &str, host: &str) -> String {
     format!(
-        "rb build cannot produce '{canonical}' on this {host} host: this build has no code-generation backend for a foreign target, and writing an artifact no machine can execute would be worse than refusing. Supported targets: bytecode (.rbc, run with `rb vm`) and {host} (.rba, a native executable)"
+        "rb build cannot produce '{canonical}' on this {host} host: this build has no code-generation backend for a foreign host target, and writing an artifact no machine can execute would be worse than refusing. Supported targets: bytecode (.rbc, run with `rb vm`), wasm32-unknown-unknown, wasm32-wasip1 and {host} (.rba, a native executable)"
     )
 }
 
 fn wasm_refusal_message(requested: &str, host: &str) -> String {
     format!(
-        "rb build cannot produce '{requested}': this build has no WebAssembly code-generation backend. Supported targets: bytecode (.rbc, run with `rb vm`) and {host} (.rba, a native executable)"
+        "rb build cannot produce '{requested}': name the canonical WebAssembly target wasm32-unknown-unknown or wasm32-wasip1 (WASI preview 1). Supported targets: bytecode (.rbc, run with `rb vm`), wasm32-unknown-unknown, wasm32-wasip1 and {host} (.rba, a native executable)"
+    )
+}
+
+fn wasip2_refusal_message(host: &str) -> String {
+    format!(
+        "rb build cannot produce 'wasm32-wasip2': this emitter writes core WebAssembly modules for WASI preview 1 (wasm32-wasip1), not WASI preview 2 Component Model components. Use --target wasm32-wasip1; supported targets: bytecode (.rbc), wasm32-unknown-unknown, wasm32-wasip1 and {host} (.rba)"
     )
 }
 
@@ -215,7 +228,12 @@ fn resolve_target_for(requested: &str, host: &str) -> Result<BuildTarget, String
     let lowered = requested.to_ascii_lowercase();
     match lowered.as_str() {
         "bytecode" => return Ok(BuildTarget::Bytecode),
-        "wasm32" | "wasm32-wasi" | "wasm32-wasip1" | "wasm32-unknown-unknown" => {
+        "wasm32-unknown-unknown" => {
+            return Ok(BuildTarget::Wasm(WasmTarget::UnknownUnknown));
+        }
+        "wasm32-wasip1" => return Ok(BuildTarget::Wasm(WasmTarget::Wasip1)),
+        "wasm32-wasip2" => return Err(wasip2_refusal_message(host)),
+        "wasm32" | "wasm32-wasi" => {
             return Err(wasm_refusal_message(requested, host));
         }
         _ => {}
@@ -242,7 +260,7 @@ fn resolve_target_for(requested: &str, host: &str) -> Result<BuildTarget, String
 
 /// Resolves a user-written target spelling to a target this build can produce.
 ///
-/// `wasm32`, `wasm32-wasi` and `wasm32-wasip1` are recognised and refused with
+/// `wasm32`, `wasm32-wasi` and `wasm32-wasip2` are recognised and refused with
 /// an explanation; `host`, `native` and the short platform names map onto their
 /// canonical host triples, and only the current host triple is producible.
 pub fn resolve_target(requested: &str) -> Result<BuildTarget, String> {
@@ -1065,6 +1083,8 @@ pub fn build_command(rest: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| default_output_path(&source, &target));
     let artifact = match &target {
         BuildTarget::Bytecode => payload.clone(),
+        BuildTarget::Wasm(wasm_target) => wasm_emit::emit(&chunk, *wasm_target)
+            .map_err(|error| format!("Cannot emit WebAssembly for '{source}': {error}"))?,
         BuildTarget::Host(_) => {
             // Deliberate invariant: every Host artifact (including plain
             // `--target host`) embeds the full escaped source so VM and AOT
@@ -1112,6 +1132,9 @@ pub fn build_command(rest: &[String]) -> Result<(), String> {
     println!("Digest: fnv1a64:{digest:016x}");
     match &target {
         BuildTarget::Bytecode => println!("Run it: rb vm {output}"),
+        BuildTarget::Wasm(_) => {
+            println!("Run it: load {output} in a WebAssembly runtime for the target")
+        }
         BuildTarget::Host(_) => {
             if Path::new(&output).is_absolute() {
                 println!("Run it: {output}");
@@ -1235,13 +1258,25 @@ mod tests {
 
     #[test]
     fn edge_resolve_target_refuses_wasm_and_names_the_missing_backend() {
-        for spelling in ["wasm32", "wasm32-wasi", "WASM32-WASI", "wasm32-wasip1"] {
+        for spelling in ["wasm32", "wasm32-wasi", "WASM32-WASI", "wasm32-wasip2"] {
             let error =
-                resolve_target_for(spelling, LINUX_X64).expect_err("no WebAssembly backend exists");
-            assert!(error.contains("WebAssembly"), "{spelling}: {error}");
+                resolve_target_for(spelling, LINUX_X64).expect_err("unsupported wasm target");
+            assert!(error.contains("wasm32-wasip1"), "{spelling}: {error}");
             assert!(error.contains("bytecode"), "{spelling}: {error}");
             assert!(error.contains(LINUX_X64), "{spelling}: {error}");
         }
+    }
+
+    #[test]
+    fn edge_resolve_target_accepts_canonical_wasm_targets() {
+        assert_eq!(
+            resolve_target_for("wasm32-unknown-unknown", LINUX_X64),
+            Ok(BuildTarget::Wasm(WasmTarget::UnknownUnknown))
+        );
+        assert_eq!(
+            resolve_target_for("wasm32-wasip1", LINUX_X64),
+            Ok(BuildTarget::Wasm(WasmTarget::Wasip1))
+        );
     }
 
     #[test]
