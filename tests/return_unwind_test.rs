@@ -563,6 +563,193 @@ fn edge_a_failing_finally_discards_a_suspended_loop_signal_on_both_engines() {
     );
 }
 
+/// A failing `finally` on the way out of a `break` replaces that signal. When
+/// the handler that catches the failure is written inside the loop, the break
+/// must stay discarded: the loop is still running, and the failure's handler
+/// decides where execution goes next. The helper call moves the failure across
+/// a function boundary while the `break` is unwinding.
+#[test]
+fn edge_a_failing_finally_on_a_break_is_caught_inside_the_loop_and_the_loop_continues_on_both_engines(
+) {
+    both_print(
+        "set log to \"\"\n\
+         to boom()\n\
+         \x20   set bad to 1 / 0\n\
+         end\n\
+         to work()\n\
+         \x20   for each i in [1, 2, 3]\n\
+         \x20       try\n\
+         \x20           try\n\
+         \x20               set log to log + \"b\"\n\
+         \x20               break\n\
+         \x20           finally\n\
+         \x20               boom()\n\
+         \x20           end\n\
+         \x20       catch e\n\
+         \x20           set log to log + \"x\"\n\
+         \x20       end\n\
+         \x20       set log to log + \".\"\n\
+         \x20   end\n\
+         \x20   give back log\n\
+         end\n\
+         say work()\n",
+        &["bx.bx.bx."],
+    );
+}
+
+/// A failing `finally` on the way out of a `skip` replaces that signal the same
+/// way, and a handler inside the loop catches the failure while the loop keeps
+/// turning over.
+#[test]
+fn edge_a_failing_finally_on_a_skip_is_caught_inside_the_loop_and_the_loop_continues_on_both_engines(
+) {
+    both_print(
+        "set log to \"\"\n\
+         for each i in [1, 2, 3]\n\
+         \x20   try\n\
+         \x20       try\n\
+         \x20           set log to log + \"b\"\n\
+         \x20           skip\n\
+         \x20       finally\n\
+         \x20           set bad to 1 / 0\n\
+         \x20       end\n\
+         \x20   catch e\n\
+         \x20       set log to log + \"x\"\n\
+         \x20   end\n\
+         \x20   set log to log + \".\"\n\
+         end\n\
+         say log\n",
+        &["bx.bx.bx."],
+    );
+}
+
+/// Without a handler the failure from the cleanup is still the program's error,
+/// and neither the discarded `break` nor the statements after the loop run.
+#[test]
+fn edge_an_uncaught_failing_finally_on_a_break_is_reported_on_both_engines() {
+    let source = "for each i in [1, 2, 3]\n\
+         \x20   try\n\
+         \x20       break\n\
+         \x20   finally\n\
+         \x20       set bad to 1 / 0\n\
+         \x20   end\n\
+         end\n\
+         say \"after\"\n";
+    let tree = tree_walk(source);
+    let byte = bytecode(source);
+    assert!(
+        tree.value.is_err(),
+        "the tree-walking engine must report the cleanup failure"
+    );
+    assert!(
+        byte.value.is_err(),
+        "the bytecode engine must report the cleanup failure"
+    );
+    assert!(
+        tree.output.is_empty() && byte.output.is_empty(),
+        "neither engine may run the statement after the loop: tree {:?}, bytecode {:?}",
+        tree.output,
+        byte.output
+    );
+    for (engine, outcome) in [("tree-walking", &tree), ("bytecode", &byte)] {
+        let error = outcome
+            .value
+            .as_ref()
+            .expect_err("the outcome was checked to be a failure");
+        assert!(
+            error.contains("Division by zero"),
+            "{engine} should name the cleanup failure: {error}"
+        );
+    }
+}
+
+/// A `might fail` written around a call must still recover when the call's
+/// `finally` cleanup is what fails: the cleanup failure leaves the nested
+/// cleanup driver as an error, returns to the enclosing driver with the guard
+/// floor restored, and is then discarded by the guard as `nothing`.
+#[test]
+fn edge_a_might_fail_enclosing_a_try_finally_takes_the_cleanup_failure_on_both_engines() {
+    both_print(
+        "to boom()\n\
+         \x20   set bad to 1 / 0\n\
+         end\n\
+         to work()\n\
+         \x20   try\n\
+         \x20       say \"body\"\n\
+         \x20   finally\n\
+         \x20       boom()\n\
+         \x20   end\n\
+         \x20   give back \"after\"\n\
+         end\n\
+         set got to might fail work()\n\
+         say got\n\
+         say \"alive\"\n",
+        &["body", "nothing", "alive"],
+    );
+}
+
+/// A `might fail` written inside a `finally` body sits above the cleanup's
+/// guard floor, so it still catches its own failure while the enclosing
+/// region's exits are held across the cleanup.
+#[test]
+fn edge_a_might_fail_inside_a_failing_cleanup_takes_its_own_failure_on_both_engines() {
+    both_print(
+        "to boom()\n\
+         \x20   set bad to 1 / 0\n\
+         end\n\
+         to work()\n\
+         \x20   try\n\
+         \x20       give back \"body\"\n\
+         \x20   finally\n\
+         \x20       set got to might fail boom()\n\
+         \x20       say got\n\
+         \x20   end\n\
+         end\n\
+         say work()\n",
+        &["nothing", "body"],
+    );
+}
+
+/// A pending `give back` whose cleanup fails is abandoned so a `catch` written
+/// in the same frame takes the cleanup failure; the statements after that
+/// handler decide the function's answer, not the abandoned return value.
+#[test]
+fn edge_a_failing_finally_on_a_pending_give_back_is_caught_by_a_same_frame_handler_on_both_engines()
+{
+    both_print(
+        "to f()\n\
+         \x20   try\n\
+         \x20       try\n\
+         \x20           give back \"body\"\n\
+         \x20       finally\n\
+         \x20           set bad to 1 / 0\n\
+         \x20       end\n\
+         \x20   catch e\n\
+         \x20       say \"caught\"\n\
+         \x20   end\n\
+         \x20   give back \"after\"\n\
+         end\n\
+         say f()\n",
+        &["caught", "after"],
+    );
+    both_print(
+        "to g()\n\
+         \x20   try\n\
+         \x20       try\n\
+         \x20           return \"body\"\n\
+         \x20       finally\n\
+         \x20           set bad to 1 / 0\n\
+         \x20       end\n\
+         \x20   catch e\n\
+         \x20       say \"caught-g\"\n\
+         \x20   end\n\
+         \x20   return \"after-g\"\n\
+         end\n\
+         say g()\n",
+        &["caught-g", "after-g"],
+    );
+}
+
 #[test]
 fn edge_a_break_in_finally_discards_a_suspended_return_on_both_engines() {
     // A `break` in the cleanup replaces the return the region was unwinding:

@@ -9679,7 +9679,20 @@ impl BytecodeVm {
         self.active_cleanups.push(cleanup_frame);
         self.aborted_cleanups
             .retain(|index| *index != cleanup_frame);
+        // A failure raised by the cleanup belongs to whatever encloses the
+        // region this `finally` is owed for, not to a handler written around
+        // the region itself: that outer handler must not take the failure while
+        // an abrupt exit (`break`/`skip`) is still deciding whether to jump.
+        // Handlers and guards inside the cleanup body push above these floors
+        // and still handle their own failures; everything else leaves as `Err`
+        // so the caller can abandon the exit first.
+        let enclosing_handler_floor = self.handler_floor;
+        let enclosing_guard_floor = self.guard_floor;
+        self.handler_floor = self.handlers.len();
+        self.guard_floor = self.guards.len();
         let outcome = self.drive(cleanup_frame);
+        self.handler_floor = enclosing_handler_floor;
+        self.guard_floor = enclosing_guard_floor;
         self.active_cleanups.retain(|index| *index != cleanup_frame);
         let aborted = match self
             .aborted_cleanups
