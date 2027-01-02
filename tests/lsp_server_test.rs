@@ -1834,3 +1834,87 @@ fn edge_lsp_server_rejects_out_of_line_character_and_requires_full_resync() {
         "the full-text resync must restore the expected document content"
     );
 }
+
+#[test]
+fn edge_lsp_server_honours_code_action_only_filter_and_formatting_indentation() {
+    let uri = "file:///virtual-redblue-lsp-workspace/options.rbl";
+    let source = "to work()\n    set unused to 1\n    say 1\nend\n";
+    let run = run_lsp(&[
+        initialize(1),
+        notification("initialized", json!({})),
+        open(uri, source),
+        request(
+            2,
+            "textDocument/codeAction",
+            json!({
+                "textDocument": {"uri": uri},
+                "range": {
+                    "start": {"line": 1, "character": 0},
+                    "end": {"line": 1, "character": 19}
+                },
+                "context": {"diagnostics": [], "only": ["refactor"]}
+            }),
+        ),
+        request(
+            3,
+            "textDocument/codeAction",
+            json!({
+                "textDocument": {"uri": uri},
+                "range": {
+                    "start": {"line": 1, "character": 0},
+                    "end": {"line": 1, "character": 19}
+                },
+                "context": {"diagnostics": [], "only": ["quickfix"]}
+            }),
+        ),
+        request(
+            4,
+            "textDocument/formatting",
+            json!({
+                "textDocument": {"uri": uri},
+                "options": {"tabSize": 2, "insertSpaces": true}
+            }),
+        ),
+        request(
+            5,
+            "textDocument/formatting",
+            json!({
+                "textDocument": {"uri": uri},
+                "options": {"tabSize": 4, "insertSpaces": false}
+            }),
+        ),
+        request(6, "shutdown", json!({})),
+        notification("exit", json!({})),
+    ]);
+    assert_eq!(run.code, Some(0), "stderr:\n{}", run.stderr);
+
+    let filtered = response(&run.messages, 2)["result"]
+        .as_array()
+        .expect("filtered actions");
+    assert!(
+        filtered.is_empty(),
+        "only refactor must exclude quickfix actions: {filtered:?}"
+    );
+    let quickfixes = response(&run.messages, 3)["result"]
+        .as_array()
+        .expect("quickfix actions");
+    assert!(
+        quickfixes.iter().any(|action| action["kind"] == "quickfix"),
+        "only quickfix must keep quickfix actions: {quickfixes:?}"
+    );
+
+    let two_spaces = response(&run.messages, 4)["result"][0]["newText"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        two_spaces.contains("\n  set unused to 1\n"),
+        "tabSize 2 with insertSpaces uses two spaces: {two_spaces:?}"
+    );
+    let tabs = response(&run.messages, 5)["result"][0]["newText"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        tabs.contains("\n\tset unused to 1\n"),
+        "insertSpaces false uses tab indentation: {tabs:?}"
+    );
+}

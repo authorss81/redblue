@@ -263,6 +263,10 @@ impl FormatStyle {
 
 pub struct Formatter {
     indent: usize,
+    /// Columns written per indentation level (`options.tabSize` in the LSP).
+    indent_width: usize,
+    /// Whether indentation uses spaces (`true`) or tabs (`false`).
+    insert_spaces: bool,
     output: String,
     comments: Vec<Comment>,
     next_comment: usize,
@@ -294,6 +298,8 @@ impl Formatter {
     pub fn with_style(style: FormatStyle) -> Self {
         Self {
             indent: 0,
+            indent_width: 4,
+            insert_spaces: true,
             output: String::new(),
             comments: Vec::new(),
             next_comment: 0,
@@ -325,6 +331,16 @@ impl Formatter {
     /// Changes the style used by later [`Formatter::format`] calls.
     pub fn set_style(&mut self, style: FormatStyle) {
         self.style = style;
+    }
+
+    /// Changes the indentation used by later [`Formatter::format`] calls.
+    ///
+    /// `tab_size` is the number of columns per indentation level; it is clamped
+    /// to at least one so a malformed client option cannot stall formatting.
+    /// When `insert_spaces` is `false`, each level is written as a single tab.
+    pub fn set_indentation(&mut self, insert_spaces: bool, tab_size: usize) {
+        self.insert_spaces = insert_spaces;
+        self.indent_width = tab_size.max(1);
     }
 
     /// Formats `source`, replacing whatever a previous call left behind: a
@@ -1370,11 +1386,11 @@ impl Formatter {
     }
 
     fn indent(&mut self) {
-        self.indent += 4;
+        self.indent += self.indent_width;
     }
 
     fn dedent(&mut self) {
-        self.indent = self.indent.saturating_sub(4);
+        self.indent = self.indent.saturating_sub(self.indent_width);
     }
 
     /// Writes the next comment, if it was written on `line` itself, at the end of
@@ -1427,8 +1443,15 @@ impl Formatter {
     }
 
     fn write_indent(&mut self) {
-        for _ in 0..self.indent {
-            self.output.push(' ');
+        if self.insert_spaces {
+            for _ in 0..self.indent {
+                self.output.push(' ');
+            }
+        } else {
+            let levels = self.indent / self.indent_width;
+            for _ in 0..levels {
+                self.output.push('\t');
+            }
         }
     }
 

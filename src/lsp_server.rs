@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::{json, Value};
 
@@ -697,18 +697,22 @@ impl Server {
             .and_then(Value::as_str)
             .map(str::to_string)
         else {
+            let line = "rejected didClose: textDocument.uri must be a string".to_string();
+            eprintln!("{line}");
+            push_log_message(notifications, 2, line);
             return;
         };
         let key = document_key(&uri);
-        let closed_uri = self
-            .docs
-            .remove(&key)
-            .map(|document| document.uri)
-            .unwrap_or(uri);
+        let Some(document) = self.docs.remove(&key) else {
+            let line = format!("didClose for a document that is not open: {uri}");
+            eprintln!("{line}");
+            push_log_message(notifications, 2, line);
+            return;
+        };
         notifications.push(json!({
             "jsonrpc": "2.0",
             "method": "textDocument/publishDiagnostics",
-            "params": {"uri": closed_uri, "diagnostics": []}
+            "params": {"uri": document.uri, "diagnostics": []}
         }));
     }
 
@@ -1189,12 +1193,23 @@ impl Server {
     fn on_code_action(&self, params: Value) -> Result<Option<Value>, RpcError> {
         let document = self.document_for_params(&params, "textDocument/codeAction")?;
         let source = &document.text;
+        let map = ByteMap::new(source);
         let (requested_start, requested_end) = requested_range(source, &params)?;
-        let context_diagnostics = params
-            .get("context")
+        let context = params.get("context");
+        let context_diagnostics = context
             .and_then(|ctx| ctx.get("diagnostics"))
             .and_then(Value::as_array)
             .cloned();
+        let requested_kinds: Option<Vec<String>> = context
+            .and_then(|ctx| ctx.get("only"))
+            .and_then(Value::as_array)
+            .map(|kinds| {
+                kinds
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            });
         let diagnostics: Vec<(String, Option<(usize, usize)>)> = match context_diagnostics {
             Some(list) if !list.is_empty() => list
                 .iter()
@@ -1212,8 +1227,8 @@ impl Server {
                         let el = end.get("line")?.as_u64()? as usize;
                         let ec = end.get("character")?.as_u64()? as usize;
                         Some((
-                            utf16_col_to_byte(source, sl, sc)?,
-                            utf16_col_to_byte(source, el, ec)?,
+                            map.utf16_col_byte(source, sl, sc)?,
+                            map.utf16_col_byte(source, el, ec)?,
                         ))
                     });
                     (message, span)
@@ -1229,7 +1244,7 @@ impl Server {
                         .to_string();
                     let span = diag
                         .get("range")
-                        .and_then(|range| range_to_byte_range(source, range).ok());
+                        .and_then(|range| range_to_byte_range_with_map(source, &map, range).ok());
                     (message, span)
                 })
                 .collect(),
@@ -1245,7 +1260,7 @@ impl Server {
                         "title": format!("Prefix unused variable '{name}' with '_'"),
                         "kind": "quickfix",
                         "diagnostics": [{
-                            "range": range_json_bytes(source, start, start),
+                            "range": range_json_with_map(source, &map, start, start),
                             "message": message,
                             "severity": 2,
                             "source": "redblue"
@@ -1253,7 +1268,7 @@ impl Server {
                         "edit": {
                             "changes": {
                                 document.uri.clone(): [{
-                                    "range": range_json_bytes(source, start, start),
+                                    "range": range_json_with_map(source, &map, start, start),
                                     "newText": "_"
                                 }]
                             }
@@ -1270,7 +1285,7 @@ impl Server {
                             "title": format!("Remove unused import '{name}'"),
                             "kind": "quickfix",
                             "diagnostics": [{
-                                "range": range_json_bytes(source, start, end),
+                                "range": range_json_with_map(source, &map, start, end),
                                 "message": message,
                                 "severity": 2,
                                 "source": "redblue"
@@ -1278,7 +1293,7 @@ impl Server {
                             "edit": {
                                 "changes": {
                                     document.uri.clone(): [{
-                                        "range": range_json_bytes(source, start, end),
+                                        "range": range_json_with_map(source, &map, start, end),
                                         "newText": ""
                                     }]
                                 }
@@ -1296,7 +1311,7 @@ impl Server {
                         "title": format!("Replace '{wrong}' with '{suggested}'"),
                         "kind": "quickfix",
                         "diagnostics": [{
-                            "range": range_json_bytes(source, start, end),
+                            "range": range_json_with_map(source, &map, start, end),
                             "message": message,
                             "severity": 1,
                             "source": "redblue"
@@ -1304,7 +1319,7 @@ impl Server {
                         "edit": {
                             "changes": {
                                 document.uri.clone(): [{
-                                    "range": range_json_bytes(source, start, end),
+                                    "range": range_json_with_map(source, &map, start, end),
                                     "newText": suggested
                                 }]
                             }
@@ -1313,12 +1328,31 @@ impl Server {
                 }
             }
         }
+        if let Some(only) = requested_kinds.as_deref() {
+            actions.retain(|action| {
+                let kind = action.get("kind").and_then(Value::as_str).unwrap_or("");
+                only.iter()
+                    .any(|requested| code_action_kind_matches(requested, kind))
+            });
+        }
         Ok(Some(Value::Array(actions)))
     }
 
     fn on_formatting(&self, params: Value) -> Result<Option<Value>, RpcError> {
         let document = self.document_for_params(&params, "textDocument/formatting")?;
-        let formatted = match formatter::format(&document.text) {
+        let options = params.get("options");
+        let insert_spaces = options
+            .and_then(|opts| opts.get("insertSpaces"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let tab_size = options
+            .and_then(|opts| opts.get("tabSize"))
+            .and_then(Value::as_u64)
+            .map(|size| size.clamp(1, 64) as usize)
+            .unwrap_or(4);
+        let mut engine = formatter::Formatter::new();
+        engine.set_indentation(insert_spaces, tab_size);
+        let formatted = match engine.format(&document.text) {
             Ok(formatted) => formatted,
             Err(_) => return Ok(Some(json!([]))),
         };
@@ -1643,6 +1677,25 @@ impl ByteMap {
         let character: usize = text[line_start..byte].chars().map(char::len_utf16).sum();
         (line as u32, character as u32)
     }
+
+    fn utf16_col_byte(&self, text: &str, line0: usize, utf16_col: usize) -> Option<usize> {
+        let (start, end) = self.bounds(line0)?;
+        let mut units = 0usize;
+        for (offset, ch) in text[start..end].char_indices() {
+            if units == utf16_col {
+                return Some(start + offset);
+            }
+            units += ch.len_utf16();
+            if units > utf16_col {
+                return Some(start + offset);
+            }
+        }
+        if units == utf16_col {
+            Some(end)
+        } else {
+            None
+        }
+    }
 }
 
 fn line_bounds(text: &str, line0: usize) -> Option<(usize, usize)> {
@@ -1662,26 +1715,19 @@ fn char_col_to_byte_after(text: &str, line1: usize, end_col_inclusive: usize) ->
 }
 
 fn utf16_col_to_byte(text: &str, line0: usize, utf16_col: usize) -> Option<usize> {
-    let map = ByteMap::new(text);
-    let (start, end) = map.bounds(line0)?;
-    let mut units = 0usize;
-    for (offset, ch) in text[start..end].char_indices() {
-        if units == utf16_col {
-            return Some(start + offset);
-        }
-        units += ch.len_utf16();
-        if units > utf16_col {
-            return Some(start + offset);
-        }
-    }
-    if units == utf16_col {
-        Some(end)
-    } else {
-        None
-    }
+    ByteMap::new(text).utf16_col_byte(text, line0, utf16_col)
 }
 
 fn range_to_byte_range(text: &str, range: &Value) -> Result<(usize, usize), String> {
+    let map = ByteMap::new(text);
+    range_to_byte_range_with_map(text, &map, range)
+}
+
+fn range_to_byte_range_with_map(
+    text: &str,
+    map: &ByteMap,
+    range: &Value,
+) -> Result<(usize, usize), String> {
     let start = range
         .get("start")
         .ok_or_else(|| "range is missing start".to_string())?;
@@ -1705,10 +1751,13 @@ fn range_to_byte_range(text: &str, range: &Value) -> Result<(usize, usize), Stri
         .get("character")
         .and_then(Value::as_u64)
         .ok_or_else(|| "range end is missing character".to_string())? as usize;
-    let start_byte = utf16_col_to_byte(text, start_line, start_char).ok_or_else(|| {
-        format!("range start position {start_line}:{start_char} is out of bounds")
-    })?;
-    let end_byte = utf16_col_to_byte(text, end_line, end_char)
+    let start_byte = map
+        .utf16_col_byte(text, start_line, start_char)
+        .ok_or_else(|| {
+            format!("range start position {start_line}:{start_char} is out of bounds")
+        })?;
+    let end_byte = map
+        .utf16_col_byte(text, end_line, end_char)
         .ok_or_else(|| format!("range end position {end_line}:{end_char} is out of bounds"))?;
     if start_byte > end_byte {
         return Err("range start is after range end".to_string());
@@ -2567,17 +2616,21 @@ fn document_diagnostics(document: &Document) -> Vec<Value> {
     } else {
         lsp::diagnostics(&document.text)
     };
+    // Build the line-index map once for the whole publish. Serializing each
+    // diagnostic against a fresh map (or rescanning the document prefix per
+    // endpoint) turns diagnostics on a large document into quadratic work.
+    let map = ByteMap::new(&document.text);
     diagnostics.extend(
         semantic
             .iter()
-            .map(|diagnostic| diagnostic_json(&document.text, diagnostic)),
+            .map(|diagnostic| diagnostic_json(&document.text, &map, diagnostic)),
     );
     diagnostics
 }
 
-fn diagnostic_json(text: &str, diagnostic: &Diagnostic) -> Value {
+fn diagnostic_json(text: &str, map: &ByteMap, diagnostic: &Diagnostic) -> Value {
     let line0 = diagnostic.line.saturating_sub(1);
-    let Some((line_start, line_end)) = line_bounds(text, line0) else {
+    let Some((line_start, line_end)) = map.bounds(line0) else {
         return json!({
             "range": {
                 "start": {"line": line0, "character": 0},
@@ -2588,8 +2641,9 @@ fn diagnostic_json(text: &str, diagnostic: &Diagnostic) -> Value {
             "message": diagnostic.message
         });
     };
-    let mut start =
-        char_col_to_byte(text, diagnostic.line, diagnostic.column.max(1)).max(line_start);
+    let mut start = map
+        .char_col_byte(text, diagnostic.line, diagnostic.column.max(1))
+        .max(line_start);
     if start > line_end {
         start = line_start;
     }
@@ -2615,10 +2669,21 @@ fn diagnostic_json(text: &str, diagnostic: &Diagnostic) -> Value {
         }
     }
     json!({
-        "range": range_json_bytes(text, start, end),
+        "range": range_json_with_map(text, map, start, end),
         "severity": severity_number(diagnostic.severity),
         "source": "redblue",
         "message": diagnostic.message
+    })
+}
+
+fn range_json_with_map(text: &str, map: &ByteMap, start: usize, end: usize) -> Value {
+    let start = start.min(text.len());
+    let end = end.max(start).min(text.len());
+    let (sl, sc) = map.lsp_position(text, start);
+    let (el, ec) = map.lsp_position(text, end);
+    json!({
+        "start": {"line": sl, "character": sc},
+        "end": {"line": el, "character": ec}
     })
 }
 
@@ -3410,8 +3475,86 @@ fn path_to_uri(path: &Path) -> String {
     }
 }
 
+/// Whether a requested LSP `CodeActionKind` accepts `kind`.
+///
+/// Code action kinds are hierarchical with `.` separators: requesting
+/// `"quickfix"` matches `"quickfix"` and `"quickfix.foo"`, but not
+/// `"refactor"`.
+fn code_action_kind_matches(requested: &str, kind: &str) -> bool {
+    kind == requested
+        || (kind.starts_with(requested) && kind.as_bytes().get(requested.len()) == Some(&b'.'))
+}
+
+/// Resolves `path` to a stable document key even before the file exists.
+///
+/// `fs::canonicalize` fails for a not-yet-saved document, so canonicalize the
+/// nearest existing ancestor and append the missing components lexically
+/// (collapsing `.` and `..`). Once the file appears, canonicalizing the whole
+/// path yields the same key, so an open document is not lost.
 fn path_key(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    let components: Vec<Component<'_>> = path.components().collect();
+    let mut root_end = 0;
+    while root_end < components.len()
+        && matches!(
+            components[root_end],
+            Component::Prefix(_) | Component::RootDir
+        )
+    {
+        root_end += 1;
+    }
+    let root: PathBuf = components[..root_end].iter().collect();
+    let rest = &components[root_end..];
+    for depth in (0..=rest.len()).rev() {
+        let mut probe = if root.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            root.clone()
+        };
+        for component in &rest[..depth] {
+            probe.push(component.as_os_str());
+        }
+        let Ok(resolved) = fs::canonicalize(&probe) else {
+            continue;
+        };
+        return append_missing_components(resolved, &rest[depth..]);
+    }
+    path.to_path_buf()
+}
+
+/// Appends lexically-resolved missing path components to a canonical base.
+///
+/// `RootDir` resets `resolved` to the root of its existing drive/volume while
+/// preserving any Windows `Prefix` (e.g. `\\?\C:\`), and `Prefix` selects that
+/// drive/volume without discarding the components that follow it.
+fn append_missing_components(mut resolved: PathBuf, suffix: &[Component<'_>]) -> PathBuf {
+    for component in suffix {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::RootDir => {
+                let mut rooted = PathBuf::new();
+                for leading in resolved.components() {
+                    if let Component::Prefix(part) = leading {
+                        rooted.push(part.as_os_str());
+                    } else {
+                        break;
+                    }
+                }
+                rooted.push(std::path::MAIN_SEPARATOR_STR);
+                resolved = rooted;
+            }
+            Component::Prefix(part) => {
+                resolved = PathBuf::from(part.as_os_str());
+            }
+            Component::Normal(name) => resolved.push(name),
+        }
+    }
+    resolved
 }
 
 fn document_key(uri: &str) -> String {
@@ -4966,6 +5109,189 @@ mod tests {
                 "no partial workspace result may be returned for {method}: {response}"
             );
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edge_path_key_is_stable_before_and_after_file_creation() {
+        let root = temp_workspace("path_key_stable");
+        let nested = root.join("nested");
+        fs::create_dir_all(&nested).expect("nested directory");
+        let future = nested.join("deeper").join("doc.rbl");
+        let via_parent = nested
+            .join("..")
+            .join("nested")
+            .join("deeper")
+            .join("doc.rbl");
+        assert!(
+            fs::canonicalize(&future).is_err(),
+            "the not-yet-created file must not canonicalize yet"
+        );
+        let before = path_key(&future);
+        let before_via_parent = path_key(&via_parent);
+        assert_eq!(
+            before, before_via_parent,
+            "lexical .. segments must resolve to the same key"
+        );
+        fs::create_dir_all(future.parent().expect("parent")).expect("future parent");
+        fs::write(&future, "say 1\n").expect("write file");
+        assert_eq!(
+            before,
+            path_key(&future),
+            "the key must not change once the file exists"
+        );
+        assert_eq!(
+            before,
+            path_key(&via_parent),
+            "the key with .. segments must stay stable after creation"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edge_path_key_root_component_in_missing_suffix_keeps_volume_root() {
+        use std::ffi::OsStr;
+
+        let base = temp_workspace("path_key_root_suffix");
+        let canonical_base = fs::canonicalize(&base).expect("canonical workspace");
+        let mut expected_root = PathBuf::new();
+        for component in canonical_base.components() {
+            match component {
+                Component::Prefix(part) => expected_root.push(part.as_os_str()),
+                Component::RootDir => {
+                    expected_root.push(std::path::MAIN_SEPARATOR_STR);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let suffix = [
+            Component::RootDir,
+            Component::Normal(OsStr::new("rbl-newdir")),
+            Component::Normal(OsStr::new("new.rbl")),
+        ];
+        let key = append_missing_components(canonical_base.clone(), &suffix);
+        let expected = expected_root.join("rbl-newdir").join("new.rbl");
+        assert_eq!(
+            key, expected,
+            "RootDir in the missing suffix must keep the canonical volume root"
+        );
+        assert!(
+            key.starts_with(&expected_root),
+            "the suffix walk must not drop the canonical prefix: {key:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let missing = Path::new("/rbl-path-key-missing-root-probe")
+                .join(format!("pid-{}", std::process::id()))
+                .join("newdir")
+                .join("new.rbl");
+            if !Path::new("/rbl-path-key-missing-root-probe").exists() {
+                assert_eq!(
+                    path_key(&missing),
+                    missing,
+                    "missing path under filesystem root must keep the root prefix"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_path_key_resolves_symlinked_ancestor_for_missing_file() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_workspace("path_key_symlink");
+        let real = root.join("real");
+        fs::create_dir_all(&real).expect("real directory");
+        let link = root.join("link");
+        symlink(&real, &link).expect("symlink");
+        let missing = link.join("new-dir").join("doc.rbl");
+        let before = path_key(&missing);
+        let canonical_real = fs::canonicalize(&real).expect("canonical real dir");
+        assert!(
+            before.starts_with(&canonical_real),
+            "symlinked ancestor must be canonicalized: {before:?}"
+        );
+        fs::create_dir_all(link.join("new-dir")).expect("new dir");
+        fs::write(link.join("new-dir").join("doc.rbl"), "say 1\n").expect("write file");
+        let after = path_key(&link.join("new-dir").join("doc.rbl"));
+        assert_eq!(before, after, "key must stay stable across file creation");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edge_did_close_logs_malformed_and_unopened_without_publish() {
+        let root = temp_workspace("did_close_edges");
+        let mut server = server_with_root(root.clone(), WorkspaceLimits::DEFAULT);
+        let mut malformed = Vec::new();
+        server.on_did_close(json!({"textDocument": {"uri": 7}}), &mut malformed);
+        assert!(
+            malformed.iter().any(|message| {
+                message.get("method").and_then(Value::as_str) == Some("window/logMessage")
+                    && message["params"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("rejected didClose: textDocument.uri must be a string")
+            }),
+            "malformed didClose must be logged: {malformed:?}"
+        );
+        assert!(
+            malformed.iter().all(|message| {
+                message.get("method").and_then(Value::as_str)
+                    != Some("textDocument/publishDiagnostics")
+            }),
+            "malformed didClose must not publish diagnostics: {malformed:?}"
+        );
+
+        let unopened_uri = "file:///virtual-did-close/unopened.rbl";
+        let mut unopened = Vec::new();
+        server.on_did_close(
+            json!({"textDocument": {"uri": unopened_uri}}),
+            &mut unopened,
+        );
+        assert!(
+            unopened.iter().any(|message| {
+                message.get("method").and_then(Value::as_str) == Some("window/logMessage")
+                    && message["params"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains(&format!(
+                            "didClose for a document that is not open: {unopened_uri}"
+                        ))
+            }),
+            "didClose for an unopened document must be logged: {unopened:?}"
+        );
+        assert!(
+            unopened.iter().all(|message| {
+                message.get("method").and_then(Value::as_str)
+                    != Some("textDocument/publishDiagnostics")
+            }),
+            "didClose for an unopened document must not publish diagnostics: {unopened:?}"
+        );
+
+        let open_uri = "file:///virtual-did-close/open.rbl";
+        server.on_did_open(
+            json!({
+                "textDocument": {
+                    "uri": open_uri,
+                    "version": 1,
+                    "text": "set unused to 1\n"
+                }
+            }),
+            &mut Vec::new(),
+        );
+        let mut closed = Vec::new();
+        server.on_did_close(json!({"textDocument": {"uri": open_uri}}), &mut closed);
+        assert_eq!(closed.len(), 1, "closing an open document publishes once");
+        assert_eq!(closed[0]["params"]["uri"], open_uri);
+        assert_eq!(closed[0]["params"]["diagnostics"], json!([]));
+        assert!(
+            server.document_by_uri(open_uri).is_none(),
+            "closed document must be removed"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }
