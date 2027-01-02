@@ -445,10 +445,16 @@ mod module_binding_order_tests {
 
 /// `object.property`, and the failure for a receiver that is not a record.
 pub fn property(span: Span, object: Value, name: &str) -> Result<Value> {
+    if crate::matrix::is_matrix_value(&object) {
+        if let Some(value) = crate::matrix::property(span, &object, name)? {
+            return Ok(value);
+        }
+    }
     object.with_kind(|kind| match kind {
         ValueKind::Record(fields) => Ok(fields.get(name).cloned().unwrap_or(Value::Nothing())),
         ValueKind::Object(object)
-            if crate::path::object_text(&object.name, &object.fields).is_some() =>
+            if crate::path::object_text(&object.name, &object.fields).is_some()
+                || crate::matrix::is_matrix(&object.name, &object.fields) =>
         {
             Ok(object.fields.get(name).cloned().unwrap_or(Value::Nothing()))
         }
