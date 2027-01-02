@@ -656,9 +656,13 @@ empty matrix has none. `matrix.solve`, `matrix.inv`, `matrix.lu`, `matrix.qr`,
 solving `a * x = b`, inversion, LU/QR/Cholesky/SVD factorizations and sorted
 real eigenvalues. `matrix.inv` and `matrix.solve` refuse singular inputs,
 `matrix.cholesky` refuses non-positive-definite inputs, and `matrix.lu`/`matrix.qr`
-still factor singular or rank-deficient matrices. Non-square,
-complex-eigenvalue, unconverged and over-the-work-limit inputs are catchable
-runtime errors naming the operation.
+still factor singular or rank-deficient matrices, and `matrix.qr`/`matrix.svd`
+accept rectangular matrices. Square-only operations (`matrix.trace`,
+`matrix.det`, `matrix.inv`, `matrix.solve`, `matrix.lu`, `matrix.cholesky` and
+`matrix.eigvals`) refuse non-square inputs, `matrix.eigvals` refuses
+complex-eigenvalue and unconverged inputs, and every decomposition refuses
+inputs past the work limit; each is a catchable runtime error naming the
+operation.
 
 ### TUI
 ```

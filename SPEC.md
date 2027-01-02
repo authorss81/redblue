@@ -2856,8 +2856,8 @@ not overflow. `matrix.rank` counts independent rows by Gaussian elimination,
 `matrix.trace` sums the diagonal of a square matrix, and `matrix.det` answers
 the determinant of a square matrix by multiplying its elimination pivots and
 answering `0` only for an exact zero pivot. `matrix.trace`, `matrix.det`,
-`matrix.inv`, `matrix.solve` and `matrix.eigvals` require a square matrix and
-refuse other shapes; `matrix.inv` and `matrix.solve` refuse singularity rather than infinity or `NaN`.
+`matrix.inv`, `matrix.solve`, `matrix.lu` and `matrix.eigvals` require a square
+matrix and refuse other shapes; `matrix.inv` and `matrix.solve` refuse singularity rather than infinity or `NaN`.
 
 `matrix.inv(a)` answers the inverse of a non-singular square matrix.
 `matrix.solve(a, b)` solves `a * x = b`: when `b` is a list of `n` numbers the

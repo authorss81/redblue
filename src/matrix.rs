@@ -289,8 +289,13 @@ fn check_iterative_cubic_work(span: Span, function: &str, size: usize, factor: u
 }
 
 fn check_svd_work(span: Span, function: &str, rows: usize, cols: usize) -> Result<()> {
-    let gram = rows as u128 * cols as u128 * cols as u128;
-    let jacobi = cols as u128 * cols as u128 * cols as u128 * JACOBI_MAX_SWEEPS as u128;
+    // One-sided Jacobi runs on the taller-than-wide orientation. Each sweep
+    // touches `short` columns pairwise across `long` rows, so its work is
+    // `long * short * short` rather than a function of the columns alone.
+    let long = rows.max(cols) as u128;
+    let short = rows.min(cols) as u128;
+    let gram = long.saturating_mul(short).saturating_mul(short);
+    let jacobi = gram.saturating_mul(JACOBI_MAX_SWEEPS as u128);
     check_work(
         span,
         function,
@@ -479,6 +484,12 @@ fn split_power_of_two(value: f64) -> (f64, i32) {
         (value, 0)
     };
     let mut exponent = scaled.abs().log2().floor() as i32;
+    // `log2(f64::MAX)` rounds up to 1024, and `2f64.powi(1024)` overflows to
+    // infinity, which would turn the largest finite values into a zero
+    // mantissa. Clamp to the largest finite binary exponent first.
+    if exponent > 1023 {
+        exponent = 1023;
+    }
     let mut mantissa = scaled / 2f64.powi(exponent);
     if mantissa.abs() >= 2.0 {
         mantissa *= 0.5;
@@ -2785,6 +2796,31 @@ mod tests {
         assert!(
             eigvals_of(Span::unknown(), "matrix.eigvals", &sparse_nan).is_err(),
             "an off-diagonal NaN must not be mistaken for a symmetric zero matrix"
+        );
+    }
+
+    #[test]
+    fn edge_svd_work_budget_counts_the_long_dimension_in_the_jacobi_term() {
+        let tall = check_svd_work(Span::unknown(), "matrix.svd", 100_000, 10)
+            .expect_err("a 100000 by 10 Jacobi SVD exceeds the multiply-add budget");
+        let Error::Runtime(message, _) = tall else {
+            panic!("the refusal must be a catchable runtime error, got {tall:?}");
+        };
+        assert!(
+            message.contains("500000000"),
+            "the refusal must name the multiply-add limit, got {message}"
+        );
+        assert!(
+            check_svd_work(Span::unknown(), "matrix.svd", 2, 257).is_ok(),
+            "a 2 by 257 SVD transposes to a 257 by 2 working matrix and fits"
+        );
+        assert!(
+            check_svd_work(Span::unknown(), "matrix.svd", 257, 2).is_ok(),
+            "a 257 by 2 SVD only has two short-side columns"
+        );
+        assert!(
+            check_svd_work(Span::unknown(), "matrix.svd", 257, 257).is_err(),
+            "a 257 by 257 SVD needs more than the multiply-add budget"
         );
     }
 
