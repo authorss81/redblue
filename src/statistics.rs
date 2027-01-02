@@ -8,7 +8,7 @@
 //! rank, and mode answers every tied value in ascending order.
 
 use crate::error::{Error, Result, Span};
-use crate::value::{finite_number, Value, ValueKind, ValueKindOption};
+use crate::value::{finite_number, Fields, Value, ValueKind, ValueKindOption};
 
 /// Answers the statistics builtins, or `None` when `name` is not one of them.
 pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> {
@@ -16,8 +16,8 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         "mean" => {
             let numbers = one_list(span, name, args)?;
             non_empty(span, name, &numbers)?;
-            let mean = mean_of(&numbers);
-            Value::number(mean, span)?
+            let accumulator = Welford::from_slice(&numbers);
+            Value::number(accumulator.mean(), span)?
         }
         "median" => {
             let mut numbers = one_list(span, name, args)?;
@@ -66,9 +66,229 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
             let (left, right) = two_lists(span, name, args)?;
             Value::number(correlation_of(span, &left, &right)?, span)?
         }
+        "covariance" => {
+            let (left, right) = two_lists(span, name, args)?;
+            Value::number(covariance_of(span, &left, &right)?, span)?
+        }
+        "spearman" => {
+            let (left, right) = two_lists(span, name, args)?;
+            Value::number(spearman_of(span, &left, &right)?, span)?
+        }
+        "z_scores" => {
+            let numbers = one_list(span, name, args)?;
+            let scores = z_scores_of(span, name, &numbers)?;
+            Value::list(
+                scores
+                    .into_iter()
+                    .map(|score| Value::number(score, span))
+                    .collect::<Result<Vec<_>>>()?,
+            )
+        }
+        "linear_regression" => {
+            let (x, y) = two_lists(span, name, args)?;
+            regression_value(span, &x, &y)?
+        }
         _ => return Ok(None),
     };
     Ok(Some(answer))
+}
+
+/// A numerically stable online mean and sum of squared deviations.
+///
+/// This is Welford's recurrence. The mean update uses `mean + delta / n`
+/// whenever that stays finite, which keeps subnormals and repeated large
+/// values exact. When the difference of two finite values overflows (for
+/// example `MAX - (-MAX)`), the scaled ratio form
+/// `mean * (n - 1) / n + value / n` updates the mean without creating an
+/// infinity. The sum of squared deviations can still overflow when the true
+/// variance itself is larger than `f64::MAX`; the list helpers scale the input
+/// by a power of two first when values are extreme, so finite variances remain
+/// finite and non-finite answers are refused rather than stored.
+#[derive(Debug, Clone)]
+pub struct Welford {
+    count: usize,
+    mean: f64,
+    m2: f64,
+}
+
+impl Welford {
+    /// An empty accumulator with mean zero.
+    pub fn new() -> Self {
+        Self {
+            count: 0,
+            mean: 0.0,
+            m2: 0.0,
+        }
+    }
+
+    /// Accumulates every value in order.
+    pub fn from_slice(values: &[f64]) -> Self {
+        let mut accumulator = Self::new();
+        for &value in values {
+            accumulator.push(value);
+        }
+        accumulator
+    }
+
+    /// Adds one observation to the stream.
+    pub fn push(&mut self, value: f64) {
+        self.count += 1;
+        if self.count == 1 {
+            self.mean = value;
+            self.m2 = 0.0;
+            return;
+        }
+        let n = self.count as f64;
+        let previous_mean = self.mean;
+        let delta = value - previous_mean;
+        let candidate = previous_mean + delta / n;
+        self.mean = if delta.is_finite() && candidate.is_finite() {
+            candidate
+        } else {
+            // Ratio form: each term is at most the original finite magnitude,
+            // so it cannot overflow merely because the two values are far apart.
+            (previous_mean / n) * (n - 1.0) + value / n
+        };
+        let second_delta = value - self.mean;
+        let increment = delta * second_delta;
+        if self.m2.is_finite() && increment.is_finite() {
+            let updated = self.m2 + increment;
+            self.m2 = if updated.is_finite() {
+                updated
+            } else {
+                f64::INFINITY
+            };
+        } else {
+            self.m2 = f64::INFINITY;
+        }
+    }
+
+    /// The number of observations pushed so far.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// The running arithmetic mean.
+    pub fn mean(&self) -> f64 {
+        self.mean
+    }
+
+    /// The sum of squared deviations from the running mean.
+    pub fn m2(&self) -> f64 {
+        self.m2
+    }
+
+    /// The population variance of the observed stream.
+    pub fn variance(&self) -> f64 {
+        if self.count == 0 {
+            f64::NAN
+        } else {
+            self.m2 / self.count as f64
+        }
+    }
+}
+
+impl Default for Welford {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Online means, sums of squares and cross-products for two paired streams.
+#[derive(Debug, Clone)]
+struct OnlineBivariate {
+    count: usize,
+    mean_x: f64,
+    mean_y: f64,
+    m2_x: f64,
+    m2_y: f64,
+    co_moment: f64,
+}
+
+impl OnlineBivariate {
+    fn new() -> Self {
+        Self {
+            count: 0,
+            mean_x: 0.0,
+            mean_y: 0.0,
+            m2_x: 0.0,
+            m2_y: 0.0,
+            co_moment: 0.0,
+        }
+    }
+
+    fn push(&mut self, x: f64, y: f64) {
+        self.count += 1;
+        if self.count == 1 {
+            self.mean_x = x;
+            self.mean_y = y;
+            self.m2_x = 0.0;
+            self.m2_y = 0.0;
+            self.co_moment = 0.0;
+            return;
+        }
+        let n = self.count as f64;
+        let old_mean_x = self.mean_x;
+        let old_mean_y = self.mean_y;
+        let delta_x = x - old_mean_x;
+        let delta_y = y - old_mean_y;
+        let candidate_x = old_mean_x + delta_x / n;
+        let candidate_y = old_mean_y + delta_y / n;
+        self.mean_x = if delta_x.is_finite() && candidate_x.is_finite() {
+            candidate_x
+        } else {
+            (old_mean_x / n) * (n - 1.0) + x / n
+        };
+        self.mean_y = if delta_y.is_finite() && candidate_y.is_finite() {
+            candidate_y
+        } else {
+            (old_mean_y / n) * (n - 1.0) + y / n
+        };
+        let second_delta_x = x - self.mean_x;
+        let second_delta_y = y - self.mean_y;
+        let increment_x = delta_x * second_delta_x;
+        let increment_y = delta_y * second_delta_y;
+        let increment_co = delta_x * second_delta_y;
+        if self.m2_x.is_finite() && increment_x.is_finite() {
+            self.m2_x += increment_x;
+        } else {
+            self.m2_x = f64::INFINITY;
+        }
+        if self.m2_y.is_finite() && increment_y.is_finite() {
+            self.m2_y += increment_y;
+        } else {
+            self.m2_y = f64::INFINITY;
+        }
+        if self.co_moment.is_finite() && increment_co.is_finite() {
+            self.co_moment += increment_co;
+        } else {
+            self.co_moment = f64::INFINITY;
+        }
+    }
+
+    fn covariance(&self) -> f64 {
+        if self.count == 0 {
+            f64::NAN
+        } else {
+            self.co_moment / self.count as f64
+        }
+    }
+
+    fn variance_x(&self) -> f64 {
+        if self.count == 0 {
+            f64::NAN
+        } else {
+            self.m2_x / self.count as f64
+        }
+    }
+
+    fn variance_y(&self) -> f64 {
+        if self.count == 0 {
+            f64::NAN
+        } else {
+            self.m2_y / self.count as f64
+        }
+    }
 }
 
 fn one_list(span: Span, name: &str, args: &[Value]) -> Result<Vec<f64>> {
@@ -259,19 +479,229 @@ fn modes_of(span: Span, name: &str, numbers: &[f64]) -> Result<Vec<f64>> {
     Ok(modes)
 }
 
+/// A power of two that brings extremely large magnitudes back below one.
+///
+/// Dividing by a power of two is exact in binary floating point, so this adds
+/// no rounding error while keeping Welford's products inside the finite range.
+/// Ordinary magnitudes are left alone, preserving the direct recurrence.
+fn overflow_safe_scale(max_abs: f64) -> f64 {
+    if !max_abs.is_finite() || max_abs <= 1e150 {
+        return 1.0;
+    }
+    let exponent = (max_abs.log2().ceil() as i32).min(1023);
+    2f64.powi(exponent)
+}
+
+fn max_abs_of(numbers: &[f64]) -> f64 {
+    numbers
+        .iter()
+        .fold(0.0f64, |scale, value| scale.max(value.abs()))
+}
+
 fn variance_of(span: Span, name: &str, numbers: &[f64]) -> Result<f64> {
     non_empty(span, name, numbers)?;
-    let mean = mean_of(numbers);
-    // Average the squared deviations instead of summing them and dividing.
-    // Their total can overflow to infinity even when their mean is a finite
-    // number: [1e154, -1e154] has variance 1e308, but 1e308 + 1e308 is not
-    // representable. `mean_of` scales only when the plain sum overflows, so
-    // ordinary lists keep the direct path.
-    let squares: Vec<f64> = numbers
+    let scale = overflow_safe_scale(max_abs_of(numbers));
+    let scaled: Vec<f64> = numbers.iter().map(|number| number / scale).collect();
+    let accumulator = Welford::from_slice(&scaled);
+    let variance = accumulator.variance();
+    if scale == 1.0 {
+        Ok(variance)
+    } else if variance.is_finite() {
+        // Multiply in two steps so a finite variance near the top of the range
+        // never goes through an infinite `scale * scale` intermediate.
+        Ok((variance * scale) * scale)
+    } else {
+        Ok(variance)
+    }
+}
+
+fn covariance_of(span: Span, left: &[f64], right: &[f64]) -> Result<f64> {
+    if left.len() != right.len() {
+        return Err(Error::Runtime(
+            format!(
+                "covariance requires two lists of the same length, but they hold {} and {} numbers",
+                left.len(),
+                right.len()
+            ),
+            span,
+        ));
+    }
+    if left.len() < 2 {
+        return Err(Error::Runtime(
+            "covariance requires at least two pairs of numbers".to_string(),
+            span,
+        ));
+    }
+    let scale_x = overflow_safe_scale(max_abs_of(left));
+    let scale_y = overflow_safe_scale(max_abs_of(right));
+    let mut accumulator = OnlineBivariate::new();
+    for (x, y) in left.iter().zip(right) {
+        accumulator.push(x / scale_x, y / scale_y);
+    }
+    let scaled = accumulator.covariance();
+    Ok((scaled * scale_x) * scale_y)
+}
+
+/// Ranks from smallest to largest, giving tied values their average rank.
+fn ranks_of(values: &[f64]) -> Vec<f64> {
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]).then(a.cmp(&b)));
+    let mut ranks = vec![0.0; values.len()];
+    let mut start = 0;
+    while start < order.len() {
+        let mut end = start + 1;
+        while end < order.len() && values[order[end]] == values[order[start]] {
+            end += 1;
+        }
+        // One-based ranks `start + 1` through `end`.
+        let average = ((start + 1) as f64 + end as f64) / 2.0;
+        for &index in &order[start..end] {
+            ranks[index] = average;
+        }
+        start = end;
+    }
+    ranks
+}
+
+fn spearman_of(span: Span, left: &[f64], right: &[f64]) -> Result<f64> {
+    if left.len() != right.len() {
+        return Err(Error::Runtime(
+            format!(
+                "spearman requires two lists of the same length, but they hold {} and {} numbers",
+                left.len(),
+                right.len()
+            ),
+            span,
+        ));
+    }
+    if left.len() < 2 {
+        return Err(Error::Runtime(
+            "spearman requires at least two pairs of numbers".to_string(),
+            span,
+        ));
+    }
+    let left_ranks = ranks_of(left);
+    let right_ranks = ranks_of(right);
+    let left_flat = left_ranks.iter().all(|rank| *rank == left_ranks[0]);
+    let right_flat = right_ranks.iter().all(|rank| *rank == right_ranks[0]);
+    if left_flat || right_flat {
+        return Err(Error::Runtime(
+            "spearman has no answer when either list never varies".to_string(),
+            span,
+        ));
+    }
+    correlation_of(span, &left_ranks, &right_ranks)
+}
+
+fn z_scores_of(span: Span, name: &str, numbers: &[f64]) -> Result<Vec<f64>> {
+    non_empty(span, name, numbers)?;
+    // Scale every value by one power of two before computing the mean and the
+    // deviation, so a stream near the top of the range neither overflows its
+    // deviations nor squares a huge mean difference. The scale cancels in the
+    // z-score ratio, so the answers are unchanged.
+    let scale = overflow_safe_scale(max_abs_of(numbers));
+    let scaled: Vec<f64> = numbers.iter().map(|number| number / scale).collect();
+    let accumulator = Welford::from_slice(&scaled);
+    let variance = accumulator.variance();
+    if !variance.is_finite() {
+        return Err(Error::Runtime(
+            format!("{name} variance is too large to hold as a finite number"),
+            span,
+        ));
+    }
+    if variance == 0.0 {
+        return Err(Error::Runtime(
+            format!("{name} has no answer when the list never varies"),
+            span,
+        ));
+    }
+    let deviation = variance.sqrt();
+    let mean = accumulator.mean();
+    scaled
         .iter()
-        .map(|number| (number - mean) * (number - mean))
-        .collect();
-    Ok(mean_of(&squares))
+        .map(|number| {
+            let score = (number - mean) / deviation;
+            if score.is_finite() {
+                Ok(score)
+            } else {
+                Err(Error::Runtime(
+                    format!("{name} produced a score that is not a finite number"),
+                    span,
+                ))
+            }
+        })
+        .collect()
+}
+
+fn regression_value(span: Span, x: &[f64], y: &[f64]) -> Result<Value> {
+    if x.len() != y.len() {
+        return Err(Error::Runtime(
+            format!(
+                "linear_regression requires two lists of the same length, but they hold {} and {} numbers",
+                x.len(),
+                y.len()
+            ),
+            span,
+        ));
+    }
+    if x.len() < 2 {
+        return Err(Error::Runtime(
+            "linear_regression requires at least two pairs of numbers".to_string(),
+            span,
+        ));
+    }
+    let scale_x = overflow_safe_scale(max_abs_of(x));
+    let scale_y = overflow_safe_scale(max_abs_of(y));
+    let mut accumulator = OnlineBivariate::new();
+    for (left, right) in x.iter().zip(y) {
+        accumulator.push(left / scale_x, right / scale_y);
+    }
+    let variance_x = accumulator.variance_x();
+    let variance_y = accumulator.variance_y();
+    let covariance = accumulator.covariance();
+    if !variance_x.is_finite() || variance_x == 0.0 {
+        return Err(Error::Runtime(
+            "linear_regression has no answer when x never varies".to_string(),
+            span,
+        ));
+    }
+    if !variance_y.is_finite() || variance_y == 0.0 {
+        return Err(Error::Runtime(
+            "linear_regression has no answer when y never varies".to_string(),
+            span,
+        ));
+    }
+    if !covariance.is_finite() {
+        return Err(Error::Runtime(
+            "linear_regression covariance is too large to hold as a finite number".to_string(),
+            span,
+        ));
+    }
+    let slope = (covariance / variance_x) * (scale_y / scale_x);
+    let mean_x = accumulator.mean_x * scale_x;
+    let mean_y = accumulator.mean_y * scale_y;
+    let intercept = mean_y - slope * mean_x;
+    let denominator = (variance_x * variance_y).sqrt();
+    let correlation = if denominator == 0.0 || !denominator.is_finite() {
+        return Err(Error::Runtime(
+            "linear_regression correlation is not a finite number".to_string(),
+            span,
+        ));
+    } else {
+        (covariance / denominator).clamp(-1.0, 1.0)
+    };
+    let r_squared = (correlation * correlation).clamp(0.0, 1.0);
+    let slope = Value::number(slope, span)?;
+    let intercept = Value::number(intercept, span)?;
+    let r_squared = Value::number(r_squared, span)?;
+    let correlation = Value::number(correlation, span)?;
+    let mut fields = Fields::new();
+    fields.insert("slope".to_string(), slope);
+    fields.insert("intercept".to_string(), intercept);
+    fields.insert("r_squared".to_string(), r_squared.clone());
+    fields.insert("r2".to_string(), r_squared);
+    fields.insert("correlation".to_string(), correlation);
+    Ok(Value::record(fields))
 }
 
 fn percentile_of(span: Span, numbers: &[f64], rank: f64) -> Result<f64> {

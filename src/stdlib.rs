@@ -294,6 +294,10 @@ pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
             "standard_deviation",
             "percentile",
             "correlation",
+            "covariance",
+            "spearman",
+            "z_scores",
+            "linear_regression",
         ],
     ),
     (
@@ -343,6 +347,18 @@ pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
             "at",
             "row",
             "column",
+            "dot",
+            "norm",
+            "rank",
+            "trace",
+            "det",
+            "inv",
+            "solve",
+            "lu",
+            "qr",
+            "cholesky",
+            "svd",
+            "eigvals",
         ],
     ),
     ("network", &["get", "post"]),
@@ -810,6 +826,10 @@ fn builtins_full() -> HashMap<String, Value> {
         "standard_deviation",
         "percentile",
         "correlation",
+        "covariance",
+        "spearman",
+        "z_scores",
+        "linear_regression",
     ] {
         globals.insert(name.to_string(), Value::Builtin(name.to_string()));
     }
@@ -1091,6 +1111,18 @@ fn builtins_full() -> HashMap<String, Value> {
         "matrix_at",
         "matrix_row",
         "matrix_column",
+        "matrix_dot",
+        "matrix_norm",
+        "matrix_rank",
+        "matrix_trace",
+        "matrix_det",
+        "matrix_inv",
+        "matrix_solve",
+        "matrix_lu",
+        "matrix_qr",
+        "matrix_cholesky",
+        "matrix_svd",
+        "matrix_eigvals",
     ] {
         globals.insert(name.to_string(), Value::Builtin(name.to_string()));
     }
@@ -3010,6 +3042,10 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "standard_deviation",
     "percentile",
     "correlation",
+    "covariance",
+    "spearman",
+    "z_scores",
+    "linear_regression",
     "uppercase",
     "lowercase",
     "trim",
@@ -3178,6 +3214,18 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "matrix_at",
     "matrix_row",
     "matrix_column",
+    "matrix_dot",
+    "matrix_norm",
+    "matrix_rank",
+    "matrix_trace",
+    "matrix_det",
+    "matrix_inv",
+    "matrix_solve",
+    "matrix_lu",
+    "matrix_qr",
+    "matrix_cholesky",
+    "matrix_svd",
+    "matrix_eigvals",
     "network_get",
     "network_post",
     "regex_match",
@@ -3284,6 +3332,22 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
     (
         "correlation",
         "correlation(list of number, list of number) -> number from -1 to 1",
+    ),
+    (
+        "covariance",
+        "covariance(list of number, list of number) -> number; the population covariance of paired values",
+    ),
+    (
+        "spearman",
+        "spearman(list of number, list of number) -> number from -1 to 1; the Pearson correlation of average ranks",
+    ),
+    (
+        "z_scores",
+        "z_scores(list of number) -> list of number; (value - mean) / standard deviation, refused when the list never varies",
+    ),
+    (
+        "linear_regression",
+        "linear_regression(list of number, list of number) -> {slope, intercept, r_squared, r2, correlation}; least-squares fit y = slope * x + intercept",
     ),
     (
         "uppercase",
@@ -3936,6 +4000,54 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
     (
         "matrix_column",
         "matrix.column(matrix, column) -> that column as a list",
+    ),
+    (
+        "matrix_dot",
+        "matrix.dot(vector, vector) -> number; dot product of equal-length vectors\nmatrix.dot(matrix, matrix) -> number; sum of elementwise products, shapes must match",
+    ),
+    (
+        "matrix_norm",
+        "matrix.norm(vector or matrix) -> number; Euclidean vector norm or Frobenius matrix norm",
+    ),
+    (
+        "matrix_rank",
+        "matrix.rank(matrix) -> number; rank by Gaussian elimination",
+    ),
+    (
+        "matrix_trace",
+        "matrix.trace(matrix) -> number; sum of the diagonal of a square matrix",
+    ),
+    (
+        "matrix_det",
+        "matrix.det(matrix) -> number; determinant of a square matrix",
+    ),
+    (
+        "matrix_inv",
+        "matrix.inv(matrix) -> matrix; inverse of a non-singular square matrix",
+    ),
+    (
+        "matrix_solve",
+        "matrix.solve(matrix, matrix or list) -> matrix or list; solves A * x = b",
+    ),
+    (
+        "matrix_lu",
+        "matrix.lu(matrix) -> {P, L, U} with P * A = L * U",
+    ),
+    (
+        "matrix_qr",
+        "matrix.qr(matrix) -> {Q, R} with A = Q * R and orthogonal Q",
+    ),
+    (
+        "matrix_cholesky",
+        "matrix.cholesky(matrix) -> lower-triangular L with L * L^T = A; also carries fields L and U",
+    ),
+    (
+        "matrix_svd",
+        "matrix.svd(matrix) -> {U, S, V, Vt} with A = U * S * V^T and descending singular values",
+    ),
+    (
+        "matrix_eigvals",
+        "matrix.eigvals(matrix) -> list of number; sorted real eigenvalues of a square matrix",
     ),
     (
         "network_get",

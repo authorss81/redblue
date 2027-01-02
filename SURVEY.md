@@ -11,8 +11,8 @@ phase-105; rank 1 gained `filter` and `reduce` and rank 4 gained `sort` and
 `reverse` in phase-077. The entries are kept so the ranking and its history stay
 readable.
 
-- **Builtins in the registry**: 231 — `stdlib::BUILTIN_NAMES` at `src/stdlib.rs:2991`,
-  which closes with `"input"` at `src/stdlib.rs:3222`. The twelve module-only
+- **Builtins in the registry**: 247 — `stdlib::BUILTIN_NAMES` at `src/stdlib.rs:3026`,
+  which closes with `"input"` at `src/stdlib.rs:3273`. The twelve module-only
   `text.wrap`, `text.diff`, `text.dedent`, `text.template`, `text.pad`,
   `text.align`, `text.slice`, `text.index_of`, `text.last_index_of`,
   `text.count`, `text.graphemes` and `text.grapheme_count` utilities are
@@ -20,12 +20,12 @@ readable.
   `sys.parse`, nor the nine `logging` calls, nor the nine `window` calls, whose
   only spellings are `sys.parse`, `logging.<member>` and `window.<member>`.
 - **Modules a dotted call may name**: 30 — `stdlib::MODULES` at `src/stdlib.rs:20`.
-- **Dotted members those modules accept**: 243 — `stdlib::MODULE_MEMBERS` at
+- **Dotted members those modules accept**: 259 — `stdlib::MODULE_MEMBERS` at
   `src/stdlib.rs:146`.
 
 The two tables are not a summary of what Redblue *could* do; they are the whole
 of what a dotted call is allowed to reach, because a name not in them is refused
-before a call happens (`src/stdlib.rs:477`, `module_has_member`). So the ceiling
+before a call happens (`src/stdlib.rs:493`, `module_has_member`). So the ceiling
 of the language is knowable by reading one file, and that is what this survey
 reads.
 
@@ -99,36 +99,36 @@ survey measures against, and it is short.
 
 | Module | Members | Line |
 |---|---|---|
-| `base64` | `encode`, `decode` | `src/stdlib.rs:145` |
-| `bigint` | `from_text`, `from_number`, `to_text`, `to_number`, `abs` | `src/stdlib.rs:147` |
-| `bytes` | `from_text`, `text`, `write`, `create`, `read_u8`, `read_u16_le`, `read_u16_be`, `read_u32_le`, `read_u32_be`, `read_u64_le`, `read_u64_be`, `write_u8`, `write_u16_le`, `write_u16_be`, `write_u32_le`, `write_u32_be`, `write_u64_le`, `write_u64_be` | `src/stdlib.rs:151` |
-| `collections` | `counter`, `count`, `most_common`, `defaultdict`, `get`, `put`, `deque`, `push_left`, `push_right`, `pop_left`, `pop_right`, `namedtuple`, `field` | `src/stdlib.rs:174` |
-| `console` | `log`, `error`, `clear` | `src/stdlib.rs:191` |
-| `logging` | `debug`, `info`, `warn`, `error`, `set_level`, `level`, `set_timestamps`, `set_destination`, `reset` | `src/stdlib.rs:193` |
-| `csv` | `parse`, `stringify`, `open_stream`, `next_row`, `close` | `src/stdlib.rs:208` |
-| `decimal` | `from_text`, `from_number`, `to_text`, `to_number`, `sum`, `sub`, `mul`, `div`, `rem`, `abs`, `neg`, `cmp`, `min`, `max`, `round`, `floor`, `ceil`, `quantize`, `div_with_mode` | `src/stdlib.rs:287` |
-| `ffi` | `open`, `symbol`, `call`, `close` | `src/stdlib.rs:211` |
-| `files` | `read`, `write`, `append`, `exists`, `lines`, `open_lines`, `next_line`, `close`, `delete`, `copy`, `rename`, `create_exclusive`, `try_lock` | `src/stdlib.rs:213` |
-| `hash` | `sha256`, `sha512` | `src/stdlib.rs:230` |
-| `hex` | `encode`, `decode` | `src/stdlib.rs:231` |
-| `json` | `parse`, `stringify`, `parse_lines`, `stringify_lines`, `open_lines`, `next_item`, `close` | `src/stdlib.rs:242` |
-| `list` | `map`, `length`, `filter`, `reduce`, `sort`, `reverse`, `zip`, `enumerate` | `src/stdlib.rs:251` |
-| `math` | `abs`, `floor`, `ceil`, `round`, `sqrt`, `pow`, `sin`, `cos`, `tan`, `log`, `exp`, `mean`, `median`, `mode`, `variance`, `standard_deviation`, `percentile`, `correlation` | `src/stdlib.rs:264` |
-| `matrix` | `zeros`, `ones`, `identity`, `from_lists`, `to_lists`, `shape`, `add`, `subtract`, `multiply`, `divide`, `scale`, `matmul`, `transpose`, `sum`, `mean`, `min`, `max`, `at`, `row`, `column` | `src/stdlib.rs:311` |
-| `network` | `get`, `post` | `src/stdlib.rs:335` |
-| `path` | `join`, `parent`, `filename`, `stem`, `extension`, `is_absolute`, `resolve`, `normalize`, `list`, `realpath`, `readlink`, `same_file`, `lstat` | `src/stdlib.rs:337` |
-| `regex` | `match`, `is_match`, `capture`, `replace`, `split` | `src/stdlib.rs:355` |
-| `sys` | `argv`, `parse`, `exit` | `src/stdlib.rs:358` |
-| `tar` | `read`, `write` | `src/stdlib.rs:419` |
-| `text` | `uppercase`, `lowercase`, `trim`, `split`, `join`, `contains`, `starts_with`, `ends_with`, `replace`, `length`, `wrap`, `diff`, `dedent`, `template`, `pad`, `align`, `slice`, `index_of`, `last_index_of`, `count`, `graphemes`, `grapheme_count` | `src/stdlib.rs:360` |
-| `time` | `now`, `sleep`, `format`, `parse`, `unix`, `from_unix`, `date`, `datetime`, `duration`, `add_years`, `add_months`, `add_days`, `add_hours`, `add_minutes`, `add_seconds`, `monotonic_ns`, `elapsed_ms`, `in_zone`, `to_zone`, `offset_seconds`, `is_dst`, `zones` | `src/stdlib.rs:421` |
-| `toml` | `parse`, `stringify` | `src/stdlib.rs:405` |
-| `tui` | `frame`, `hsplit`, `vsplit`, `gauge`, `list`, `select`, `poll_key` | `src/stdlib.rs:395` |
-| `uuid` | `generate`, `parse` | `src/stdlib.rs:400` |
-| `window` | `open`, `close`, `size`, `present`, `pixels`, `fill`, `poll_event`, `push_event`, `backend` | `src/stdlib.rs:407` |
-| `xml` | `parse`, `stringify` | `src/stdlib.rs:419` |
-| `yaml` | `parse`, `stringify` | `src/stdlib.rs:420` |
-| `zip` | `read`, `write` | `src/stdlib.rs:421` |
+| `base64` | `encode`, `decode` | `src/stdlib.rs:147` |
+| `bigint` | `from_text`, `from_number`, `to_text`, `to_number`, `abs` | `src/stdlib.rs:149` |
+| `bytes` | `from_text`, `text`, `write`, `create`, `read_u8`, `read_u16_le`, `read_u16_be`, `read_u32_le`, `read_u32_be`, `read_u64_le`, `read_u64_be`, `write_u8`, `write_u16_le`, `write_u16_be`, `write_u32_le`, `write_u32_be`, `write_u64_le`, `write_u64_be` | `src/stdlib.rs:153` |
+| `collections` | `counter`, `count`, `most_common`, `defaultdict`, `get`, `put`, `deque`, `push_left`, `push_right`, `pop_left`, `pop_right`, `namedtuple`, `field` | `src/stdlib.rs:176` |
+| `console` | `log`, `error`, `clear` | `src/stdlib.rs:193` |
+| `logging` | `debug`, `info`, `warn`, `error`, `set_level`, `level`, `set_timestamps`, `set_destination`, `reset` | `src/stdlib.rs:195` |
+| `csv` | `parse`, `stringify`, `open_stream`, `next_row`, `close` | `src/stdlib.rs:209` |
+| `decimal` | `from_text`, `from_number`, `to_text`, `to_number`, `sum`, `sub`, `mul`, `div`, `rem`, `abs`, `neg`, `cmp`, `min`, `max`, `round`, `floor`, `ceil`, `quantize`, `div_with_mode` | `src/stdlib.rs:304` |
+| `ffi` | `open`, `symbol`, `call`, `close` | `src/stdlib.rs:216` |
+| `files` | `read`, `write`, `append`, `exists`, `lines`, `open_lines`, `next_line`, `close`, `delete`, `copy`, `rename`, `create_exclusive`, `try_lock` | `src/stdlib.rs:218` |
+| `hash` | `sha256`, `sha512` | `src/stdlib.rs:235` |
+| `hex` | `encode`, `decode` | `src/stdlib.rs:236` |
+| `json` | `parse`, `stringify`, `parse_lines`, `stringify_lines`, `open_lines`, `next_item`, `close` | `src/stdlib.rs:238` |
+| `list` | `map`, `length`, `filter`, `reduce`, `sort`, `reverse`, `zip`, `enumerate` | `src/stdlib.rs:264` |
+| `math` | `abs`, `floor`, `ceil`, `round`, `sqrt`, `pow`, `sin`, `cos`, `tan`, `log`, `exp`, `mean`, `median`, `mode`, `variance`, `standard_deviation`, `percentile`, `correlation`, `covariance`, `spearman`, `z_scores`, `linear_regression` | `src/stdlib.rs:277` |
+| `matrix` | `zeros`, `ones`, `identity`, `from_lists`, `to_lists`, `shape`, `add`, `subtract`, `multiply`, `divide`, `scale`, `matmul`, `transpose`, `sum`, `mean`, `min`, `max`, `at`, `row`, `column`, `dot`, `norm`, `rank`, `trace`, `det`, `inv`, `solve`, `lu`, `qr`, `cholesky`, `svd`, `eigvals` | `src/stdlib.rs:328` |
+| `network` | `get`, `post` | `src/stdlib.rs:364` |
+| `path` | `join`, `parent`, `filename`, `stem`, `extension`, `is_absolute`, `resolve`, `normalize`, `list`, `realpath`, `readlink`, `same_file`, `lstat` | `src/stdlib.rs:366` |
+| `regex` | `match`, `is_match`, `capture`, `replace`, `split` | `src/stdlib.rs:384` |
+| `sys` | `argv`, `parse`, `exit` | `src/stdlib.rs:387` |
+| `tar` | `read`, `write` | `src/stdlib.rs:450` |
+| `text` | `uppercase`, `lowercase`, `trim`, `split`, `join`, `contains`, `starts_with`, `ends_with`, `replace`, `length`, `wrap`, `diff`, `dedent`, `template`, `pad`, `align`, `slice`, `index_of`, `last_index_of`, `count`, `graphemes`, `grapheme_count` | `src/stdlib.rs:389` |
+| `time` | `now`, `sleep`, `format`, `parse`, `unix`, `from_unix`, `date`, `datetime`, `duration`, `add_years`, `add_months`, `add_days`, `add_hours`, `add_minutes`, `add_seconds`, `monotonic_ns`, `elapsed_ms`, `in_zone`, `to_zone`, `offset_seconds`, `is_dst`, `zones` | `src/stdlib.rs:452` |
+| `toml` | `parse`, `stringify` | `src/stdlib.rs:422` |
+| `tui` | `frame`, `hsplit`, `vsplit`, `gauge`, `list`, `select`, `poll_key` | `src/stdlib.rs:424` |
+| `uuid` | `generate`, `parse` | `src/stdlib.rs:429` |
+| `window` | `open`, `close`, `size`, `present`, `pixels`, `fill`, `poll_event`, `push_event`, `backend` | `src/stdlib.rs:434` |
+| `xml` | `parse`, `stringify` | `src/stdlib.rs:447` |
+| `yaml` | `parse`, `stringify` | `src/stdlib.rs:448` |
+| `zip` | `read`, `write` | `src/stdlib.rs:449` |
 Two observations from that table that the rest of this document depends on:
 
 - **`text` cannot take every piece of a text.** `split` and `join` can get
@@ -183,7 +183,7 @@ Answers `[2, 3]` since phase-077.
 - **Blocked programs**: 4 — 1, 6, 7, 21 (at survey time; 0 since phase-095)
 - **Implementable**: binding-required
 - **Rust crate**: `regex`
-- **Evidence**: `src/stdlib.rs:2564` — `regex_builtin` binds the crate the ranking
+- **Evidence**: `src/stdlib.rs:2596` — `regex_builtin` binds the crate the ranking
   named. The crate is **already a dependency**, `Cargo.toml:31` (`regex = "1.10"`,
   and again at `Cargo.toml:38` as a dev-dependency), and it had been reachable
   **only** from the test harness: `src/testing/assertions.rs:130` builds a
@@ -415,7 +415,7 @@ entries first.
 |---|---|---|
 | No `sys` surface beyond `argv`, `parse`, `exit` and CLI flags: no environment variables, cwd, platform | `src/stdlib.rs:245` | 31, 32 |
 | No set algebra: `unique`, `flatten`, `reverse`, intersection | `src/stdlib.rs:173` | 3 |
-| No integer maths or `min`/`max` over a list: `gcd`, `log2` and inverse trig are still absent, and the descriptive statistics (`mean`, `median`, `mode`, `variance`, `standard_deviation`, `percentile`, `correlation`) are now in `math` | `src/stdlib.rs:184` | 8 |
+| No integer maths or `min`/`max` over a list: `gcd`, `log2` and inverse trig are still absent, and the descriptive statistics (`mean`, `median`, `mode`, `variance`, `standard_deviation`, `percentile`, `correlation`, `covariance`, `spearman`, `z_scores`, `linear_regression`) are now in `math` | `src/stdlib.rs:277` | 8 |
 | No token generation beyond `uuid.generate`; `random_choice`/`random_shuffle` exist but no token-shaped call | `src/stdlib.rs:828` | 28 |
 | No concurrency, no timeout or retry control on `network.get` | `src/stdlib.rs:226` | 29 |
 | No `inspect`-style pretty printer; no assertion library beyond `expect`/`assert` | `src/stdlib.rs:748` | — |

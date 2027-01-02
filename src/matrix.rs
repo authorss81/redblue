@@ -15,6 +15,10 @@ const MAX_ELEMENTS: usize = 1_000_000;
 /// multiply-adds. The guard runs before the kernel, so a program cannot turn a
 /// small amount of source into an unbounded native loop.
 const MAX_MULTIPLY_ADDS: u128 = 500_000_000;
+/// The most Jacobi sweeps a symmetric eigendecomposition or SVD runs.
+const JACOBI_MAX_SWEEPS: usize = 100;
+/// The most shifted-QR iterations allowed per matrix row.
+const QR_ITERATIONS_PER_ROW: usize = 200;
 
 pub fn is_matrix(name: &str, fields: &Fields) -> bool {
     name == OBJECT_NAME
@@ -171,6 +175,14 @@ pub fn array_of(span: Span, value: &Value) -> Result<Array2<f64>> {
 }
 
 pub fn value_of(span: Span, array: &Array2<f64>) -> Result<Value> {
+    value_of_with_extras(span, array, &[])
+}
+
+fn value_of_with_extras(
+    span: Span,
+    array: &Array2<f64>,
+    extras: &[(&str, Value)],
+) -> Result<Value> {
     let (rows, cols) = array.dim();
     let mut data = Vec::with_capacity(rows * cols);
     for number in array.iter() {
@@ -186,7 +198,893 @@ pub fn value_of(span: Span, array: &Array2<f64>) -> Result<Value> {
     fields.insert(ROWS_FIELD.to_string(), Value::Number(rows as f64));
     fields.insert(COLS_FIELD.to_string(), Value::Number(cols as f64));
     fields.insert(DATA_FIELD.to_string(), Value::list(data));
+    for (name, value) in extras {
+        fields.insert((*name).to_string(), value.clone());
+    }
     Ok(Value::object(OBJECT_NAME.to_string(), fields))
+}
+
+fn record(fields: Vec<(&str, Value)>) -> Value {
+    let mut map = Fields::new();
+    for (name, value) in fields {
+        map.insert(name.to_string(), value);
+    }
+    Value::record(map)
+}
+
+fn max_abs_of(array: &Array2<f64>) -> f64 {
+    array
+        .iter()
+        .fold(0.0f64, |scale, value| scale.max(value.abs()))
+}
+
+fn require_square(span: Span, function: &str, array: &Array2<f64>) -> Result<usize> {
+    let (rows, cols) = array.dim();
+    if rows != cols {
+        return Err(failure(
+            span,
+            format!(
+                "{function} requires a square matrix, but got shape {}",
+                shape_text(rows, cols)
+            ),
+        ));
+    }
+    Ok(rows)
+}
+
+fn check_work(span: Span, function: &str, shape: String, work: u128) -> Result<()> {
+    if work > MAX_MULTIPLY_ADDS {
+        return Err(failure(
+            span,
+            format!(
+                "{function} on a {shape} matrix needs up to {work} multiply-adds, above the limit of {MAX_MULTIPLY_ADDS}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn check_cubic_work(span: Span, function: &str, size: usize) -> Result<()> {
+    let work = size as u128 * size as u128 * size as u128;
+    check_work(span, function, format!("{size} by {size}"), work)
+}
+
+fn check_iterative_cubic_work(span: Span, function: &str, size: usize, factor: u128) -> Result<()> {
+    let cubic = size as u128 * size as u128 * size as u128;
+    check_work(
+        span,
+        function,
+        format!("{size} by {size}"),
+        cubic.saturating_mul(factor),
+    )
+}
+
+fn check_svd_work(span: Span, function: &str, rows: usize, cols: usize) -> Result<()> {
+    let gram = rows as u128 * cols as u128 * cols as u128;
+    let jacobi = cols as u128 * cols as u128 * cols as u128 * JACOBI_MAX_SWEEPS as u128;
+    check_work(
+        span,
+        function,
+        format!("{rows} by {cols}"),
+        gram.saturating_add(jacobi),
+    )
+}
+
+fn overflow_safe_scale(max_abs: f64) -> f64 {
+    if !max_abs.is_finite() || max_abs <= 1e150 {
+        return 1.0;
+    }
+    let exponent = (max_abs.log2().ceil() as i32).min(1023);
+    2f64.powi(exponent)
+}
+
+fn vector_norm(values: &[f64]) -> f64 {
+    let scale = values
+        .iter()
+        .fold(0.0f64, |scale, value| scale.max(value.abs()));
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let sum: f64 = values
+        .iter()
+        .map(|value| {
+            let ratio = value / scale;
+            ratio * ratio
+        })
+        .sum();
+    scale * sum.sqrt()
+}
+
+fn array_norm(array: &Array2<f64>) -> f64 {
+    let scale = max_abs_of(array);
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let sum: f64 = array
+        .iter()
+        .map(|value| {
+            let ratio = value / scale;
+            ratio * ratio
+        })
+        .sum();
+    scale * sum.sqrt()
+}
+
+/// Solves `a * x = b` by Gaussian elimination with partial pivoting.
+fn solve_system(
+    span: Span,
+    function: &str,
+    a: &Array2<f64>,
+    b: &Array2<f64>,
+) -> Result<Array2<f64>> {
+    let n = a.nrows();
+    let right_columns = b.ncols();
+    if n == 0 {
+        return Ok(b.clone());
+    }
+    let scale = max_abs_of(a);
+    if scale == 0.0 {
+        return Err(failure(
+            span,
+            format!("{function} requires a non-singular matrix, but the matrix is singular"),
+        ));
+    }
+    let tolerance = scale * f64::EPSILON * n as f64 * 16.0;
+    let mut a = a.clone();
+    let mut b = b.clone();
+    for column in 0..n {
+        let mut pivot_row = column;
+        let mut pivot_size = a[[column, column]].abs();
+        for row in (column + 1)..n {
+            let candidate = a[[row, column]].abs();
+            if candidate > pivot_size {
+                pivot_size = candidate;
+                pivot_row = row;
+            }
+        }
+        if pivot_size <= tolerance {
+            return Err(failure(
+                span,
+                format!("{function} requires a non-singular matrix, but the matrix is singular"),
+            ));
+        }
+        if pivot_row != column {
+            for j in 0..n {
+                let temporary = a[[column, j]];
+                a[[column, j]] = a[[pivot_row, j]];
+                a[[pivot_row, j]] = temporary;
+            }
+            for j in 0..right_columns {
+                let temporary = b[[column, j]];
+                b[[column, j]] = b[[pivot_row, j]];
+                b[[pivot_row, j]] = temporary;
+            }
+        }
+        let pivot = a[[column, column]];
+        for row in (column + 1)..n {
+            let factor = a[[row, column]] / pivot;
+            if factor == 0.0 {
+                continue;
+            }
+            a[[row, column]] = 0.0;
+            for j in (column + 1)..n {
+                a[[row, j]] -= factor * a[[column, j]];
+            }
+            for j in 0..right_columns {
+                b[[row, j]] -= factor * b[[column, j]];
+            }
+        }
+    }
+    for row in (0..n).rev() {
+        let pivot = a[[row, row]];
+        for column in 0..right_columns {
+            let mut value = b[[row, column]];
+            for j in (row + 1)..n {
+                value -= a[[row, j]] * b[[j, column]];
+            }
+            b[[row, column]] = value / pivot;
+        }
+    }
+    Ok(b)
+}
+
+fn determinant_of(span: Span, function: &str, a: &Array2<f64>) -> Result<f64> {
+    let n = a.nrows();
+    if n == 0 {
+        return Ok(1.0);
+    }
+    let scale = max_abs_of(a);
+    if scale == 0.0 {
+        return Ok(0.0);
+    }
+    let mut work = a.clone();
+    let mut determinant = 1.0;
+    for column in 0..n {
+        let mut pivot_row = column;
+        let mut pivot_size = work[[column, column]].abs();
+        for row in (column + 1)..n {
+            let candidate = work[[row, column]].abs();
+            if candidate > pivot_size {
+                pivot_size = candidate;
+                pivot_row = row;
+            }
+        }
+        if pivot_size == 0.0 {
+            let _ = (span, function);
+            return Ok(0.0);
+        }
+        if pivot_row != column {
+            for j in 0..n {
+                let temporary = work[[column, j]];
+                work[[column, j]] = work[[pivot_row, j]];
+                work[[pivot_row, j]] = temporary;
+            }
+            determinant = -determinant;
+        }
+        let pivot = work[[column, column]];
+        determinant *= pivot;
+        for row in (column + 1)..n {
+            let factor = work[[row, column]] / pivot;
+            work[[row, column]] = 0.0;
+            for j in (column + 1)..n {
+                work[[row, j]] -= factor * work[[column, j]];
+            }
+        }
+    }
+    Ok(determinant)
+}
+
+fn rank_of(a: &Array2<f64>) -> f64 {
+    let (rows, cols) = a.dim();
+    if rows == 0 || cols == 0 {
+        return 0.0;
+    }
+    let scale = max_abs_of(a);
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let dimension = rows.max(cols) as f64;
+    let tolerance = scale * f64::EPSILON * dimension * 16.0;
+    let mut work = a.clone();
+    let mut rank = 0;
+    for column in 0..cols {
+        if rank >= rows {
+            break;
+        }
+        let mut pivot_row = rank;
+        let mut pivot_size = work[[rank, column]].abs();
+        for row in (rank + 1)..rows {
+            let candidate = work[[row, column]].abs();
+            if candidate > pivot_size {
+                pivot_size = candidate;
+                pivot_row = row;
+            }
+        }
+        if pivot_size <= tolerance {
+            continue;
+        }
+        if pivot_row != rank {
+            for j in 0..cols {
+                let temporary = work[[rank, j]];
+                work[[rank, j]] = work[[pivot_row, j]];
+                work[[pivot_row, j]] = temporary;
+            }
+        }
+        let pivot = work[[rank, column]];
+        for row in (rank + 1)..rows {
+            let factor = work[[row, column]] / pivot;
+            if factor == 0.0 {
+                continue;
+            }
+            work[[row, column]] = 0.0;
+            for j in (column + 1)..cols {
+                work[[row, j]] -= factor * work[[rank, j]];
+            }
+        }
+        rank += 1;
+    }
+    rank as f64
+}
+
+fn lu_decomposition(a: &Array2<f64>) -> (Array2<f64>, Array2<f64>, Array2<f64>) {
+    let n = a.nrows();
+    let mut upper = a.clone();
+    let mut lower = Array2::<f64>::zeros((n, n));
+    let mut permutation = Array2::<f64>::eye(n);
+    for column in 0..n {
+        let mut pivot_row = column;
+        let mut pivot_size = upper[[column, column]].abs();
+        for row in (column + 1)..n {
+            let candidate = upper[[row, column]].abs();
+            if candidate > pivot_size {
+                pivot_size = candidate;
+                pivot_row = row;
+            }
+        }
+        if pivot_row != column {
+            for j in 0..n {
+                let temporary = upper[[column, j]];
+                upper[[column, j]] = upper[[pivot_row, j]];
+                upper[[pivot_row, j]] = temporary;
+
+                let temporary = lower[[column, j]];
+                lower[[column, j]] = lower[[pivot_row, j]];
+                lower[[pivot_row, j]] = temporary;
+
+                let temporary = permutation[[column, j]];
+                permutation[[column, j]] = permutation[[pivot_row, j]];
+                permutation[[pivot_row, j]] = temporary;
+            }
+        }
+        lower[[column, column]] = 1.0;
+        let pivot = upper[[column, column]];
+        if pivot == 0.0 {
+            continue;
+        }
+        for row in (column + 1)..n {
+            let factor = upper[[row, column]] / pivot;
+            lower[[row, column]] = factor;
+            upper[[row, column]] = 0.0;
+            for j in (column + 1)..n {
+                upper[[row, j]] -= factor * upper[[column, j]];
+            }
+        }
+    }
+    (permutation, lower, upper)
+}
+
+fn qr_decomposition(span: Span, a: &Array2<f64>) -> Result<(Array2<f64>, Array2<f64>)> {
+    let (rows, cols) = a.dim();
+    let mut r = a.clone();
+    let mut q = Array2::<f64>::eye(rows);
+    let steps = rows.min(cols);
+    for step in 0..steps {
+        let length = rows - step;
+        let mut x = Vec::with_capacity(length);
+        for i in 0..length {
+            x.push(r[[step + i, step]]);
+        }
+        let norm = vector_norm(&x);
+        if norm == 0.0 || !norm.is_finite() {
+            if !norm.is_finite() {
+                return Err(failure(
+                    span,
+                    "matrix.qr produced a number that is not finite",
+                ));
+            }
+            continue;
+        }
+        let first = x[0];
+        let alpha = if first >= 0.0 { -norm } else { norm };
+        let mut v = x;
+        v[0] -= alpha;
+        let v_scale = v.iter().fold(0.0f64, |scale, value| scale.max(value.abs()));
+        if v_scale == 0.0 {
+            continue;
+        }
+        for value in &mut v {
+            *value /= v_scale;
+        }
+        let v_squared: f64 = v.iter().map(|value| value * value).sum();
+        if v_squared == 0.0 {
+            continue;
+        }
+        for col in step..cols {
+            let dot: f64 = (0..length).map(|i| v[i] * r[[step + i, col]]).sum();
+            let factor = 2.0 * dot / v_squared;
+            for i in 0..length {
+                r[[step + i, col]] -= factor * v[i];
+            }
+        }
+        for row in 0..rows {
+            let dot: f64 = (0..length).map(|i| q[[row, step + i]] * v[i]).sum();
+            let factor = 2.0 * dot / v_squared;
+            for i in 0..length {
+                q[[row, step + i]] -= factor * v[i];
+            }
+        }
+        r[[step, step]] = alpha;
+        for i in (step + 1)..rows {
+            r[[i, step]] = 0.0;
+        }
+    }
+    Ok((q, r))
+}
+
+fn cholesky_decomposition(span: Span, function: &str, a: &Array2<f64>) -> Result<Array2<f64>> {
+    let n = a.nrows();
+    let scale = max_abs_of(a);
+    let symmetry_tolerance = f64::EPSILON * n.max(1) as f64 * 64.0 * scale.max(f64::MIN_POSITIVE);
+    for row in 0..n {
+        for col in (row + 1)..n {
+            if (a[[row, col]] - a[[col, row]]).abs() > symmetry_tolerance {
+                return Err(failure(
+                    span,
+                    format!("{function} requires a symmetric matrix"),
+                ));
+            }
+        }
+    }
+    let mut lower = Array2::<f64>::zeros((n, n));
+    for row in 0..n {
+        for col in 0..=row {
+            let mut sum = a[[row, col]];
+            for k in 0..col {
+                sum -= lower[[row, k]] * lower[[col, k]];
+            }
+            if row == col {
+                if !sum.is_finite() || sum <= 0.0 {
+                    return Err(failure(
+                        span,
+                        format!("{function} requires a positive definite matrix"),
+                    ));
+                }
+                lower[[row, col]] = sum.sqrt();
+            } else {
+                let diagonal = lower[[col, col]];
+                if diagonal == 0.0 {
+                    return Err(failure(
+                        span,
+                        format!("{function} requires a positive definite matrix"),
+                    ));
+                }
+                lower[[row, col]] = sum / diagonal;
+            }
+        }
+    }
+    Ok(lower)
+}
+
+fn off_diagonal_max(work: &Array2<f64>) -> f64 {
+    let n = work.nrows();
+    let mut off_max = 0.0f64;
+    for p in 0..n {
+        for q in (p + 1)..n {
+            off_max = off_max.max(work[[p, q]].abs());
+        }
+    }
+    off_max
+}
+
+fn jacobi_eigen(span: Span, function: &str, a: &Array2<f64>) -> Result<(Vec<f64>, Array2<f64>)> {
+    jacobi_eigen_with_sweeps(span, function, a, JACOBI_MAX_SWEEPS)
+}
+
+fn jacobi_eigen_with_sweeps(
+    span: Span,
+    function: &str,
+    a: &Array2<f64>,
+    max_sweeps: usize,
+) -> Result<(Vec<f64>, Array2<f64>)> {
+    let n = a.nrows();
+    if n == 0 {
+        return Ok((Vec::new(), Array2::<f64>::zeros((0, 0))));
+    }
+    check_iterative_cubic_work(span, function, n, JACOBI_MAX_SWEEPS as u128)?;
+    let scale = overflow_safe_scale(max_abs_of(a));
+    let mut work = a.mapv(|value| value / scale);
+    let mut vectors = Array2::<f64>::eye(n);
+    let norm = max_abs_of(&work).max(f64::MIN_POSITIVE);
+    let tolerance = f64::EPSILON * n as f64 * 8.0 * norm;
+    let mut converged = false;
+    for _ in 0..max_sweeps {
+        if off_diagonal_max(&work) <= tolerance {
+            converged = true;
+            break;
+        }
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = work[[p, q]];
+                if apq == 0.0 {
+                    continue;
+                }
+                let app = work[[p, p]];
+                let aqq = work[[q, q]];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+                for k in 0..n {
+                    if k == p || k == q {
+                        continue;
+                    }
+                    let akp = work[[k, p]];
+                    let akq = work[[k, q]];
+                    let new_kp = c * akp - s * akq;
+                    let new_kq = s * akp + c * akq;
+                    work[[k, p]] = new_kp;
+                    work[[p, k]] = new_kp;
+                    work[[k, q]] = new_kq;
+                    work[[q, k]] = new_kq;
+                }
+                work[[p, p]] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
+                work[[q, q]] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
+                work[[p, q]] = 0.0;
+                work[[q, p]] = 0.0;
+                for k in 0..n {
+                    let vkp = vectors[[k, p]];
+                    let vkq = vectors[[k, q]];
+                    vectors[[k, p]] = c * vkp - s * vkq;
+                    vectors[[k, q]] = s * vkp + c * vkq;
+                }
+            }
+        }
+    }
+    if !converged && off_diagonal_max(&work) <= tolerance {
+        converged = true;
+    }
+    if !converged {
+        return Err(failure(
+            span,
+            format!("{function} did not converge after {max_sweeps} sweeps"),
+        ));
+    }
+    let mut eigenvalues = Vec::with_capacity(n);
+    for i in 0..n {
+        eigenvalues.push(work[[i, i]] * scale);
+    }
+    Ok((eigenvalues, vectors))
+}
+
+fn qr_shift_step(work: &mut Array2<f64>, size: usize, shift: f64) {
+    let mut r = Array2::<f64>::zeros((size, size));
+    for row in 0..size {
+        for col in 0..size {
+            r[[row, col]] = work[[row, col]];
+        }
+        r[[row, row]] -= shift;
+    }
+    let mut rotations = Vec::with_capacity(size.saturating_sub(1));
+    for i in 0..size.saturating_sub(1) {
+        let a = r[[i, i]];
+        let b = r[[i + 1, i]];
+        if b == 0.0 {
+            rotations.push((1.0, 0.0));
+            continue;
+        }
+        let norm = a.hypot(b);
+        let c = a / norm;
+        let s = b / norm;
+        for j in 0..size {
+            let upper = r[[i, j]];
+            let lower = r[[i + 1, j]];
+            r[[i, j]] = c * upper + s * lower;
+            r[[i + 1, j]] = -s * upper + c * lower;
+        }
+        rotations.push((c, s));
+    }
+    for (i, &(c, s)) in rotations.iter().enumerate().take(size.saturating_sub(1)) {
+        for row in 0..size {
+            let left = r[[row, i]];
+            let right = r[[row, i + 1]];
+            r[[row, i]] = c * left + s * right;
+            r[[row, i + 1]] = -s * left + c * right;
+        }
+    }
+    for row in 0..size {
+        for col in 0..size {
+            work[[row, col]] = r[[row, col]];
+        }
+        work[[row, row]] += shift;
+    }
+}
+
+fn hessenberg_reduce(matrix: &Array2<f64>) -> Array2<f64> {
+    let n = matrix.nrows();
+    let mut h = matrix.clone();
+    for k in 0..n.saturating_sub(2) {
+        let length = n - k - 1;
+        let mut x = Vec::with_capacity(length);
+        for i in 0..length {
+            x.push(h[[k + 1 + i, k]]);
+        }
+        let norm = vector_norm(&x);
+        if norm == 0.0 || !norm.is_finite() {
+            continue;
+        }
+        let first = x[0];
+        let alpha = if first >= 0.0 { -norm } else { norm };
+        let mut v = x;
+        v[0] -= alpha;
+        let v_scale = v.iter().fold(0.0f64, |scale, value| scale.max(value.abs()));
+        if v_scale == 0.0 {
+            continue;
+        }
+        for value in &mut v {
+            *value /= v_scale;
+        }
+        let v_squared: f64 = v.iter().map(|value| value * value).sum();
+        if v_squared == 0.0 {
+            continue;
+        }
+        for col in 0..n {
+            let dot: f64 = (0..length).map(|i| v[i] * h[[k + 1 + i, col]]).sum();
+            let factor = 2.0 * dot / v_squared;
+            for i in 0..length {
+                h[[k + 1 + i, col]] -= factor * v[i];
+            }
+        }
+        for row in 0..n {
+            let dot: f64 = (0..length).map(|i| h[[row, k + 1 + i]] * v[i]).sum();
+            let factor = 2.0 * dot / v_squared;
+            for i in 0..length {
+                h[[row, k + 1 + i]] -= factor * v[i];
+            }
+        }
+        h[[k + 1, k]] = alpha;
+        for i in (k + 2)..n {
+            h[[i, k]] = 0.0;
+        }
+    }
+    h
+}
+
+fn eigvals_of(span: Span, function: &str, a: &Array2<f64>) -> Result<Vec<f64>> {
+    let n = require_square(span, function, a)?;
+    eigvals_of_with_iteration_limit(span, function, a, QR_ITERATIONS_PER_ROW * n.max(1))
+}
+
+fn eigvals_of_with_iteration_limit(
+    span: Span,
+    function: &str,
+    a: &Array2<f64>,
+    iteration_limit: usize,
+) -> Result<Vec<f64>> {
+    let n = require_square(span, function, a)?;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let scale = max_abs_of(a);
+    let symmetry_tolerance = f64::EPSILON * n as f64 * 64.0 * scale.max(f64::MIN_POSITIVE);
+    let mut symmetric = true;
+    for row in 0..n {
+        for col in (row + 1)..n {
+            if (a[[row, col]] - a[[col, row]]).abs() > symmetry_tolerance {
+                symmetric = false;
+                break;
+            }
+        }
+        if !symmetric {
+            break;
+        }
+    }
+    if symmetric {
+        let (mut values, _) = jacobi_eigen(span, function, a)?;
+        values.sort_by(f64::total_cmp);
+        return Ok(values);
+    }
+    if n == 2 {
+        let a00 = a[[0, 0]];
+        let a01 = a[[0, 1]];
+        let a10 = a[[1, 0]];
+        let a11 = a[[1, 1]];
+        let discriminant = (a00 - a11) * (a00 - a11) + 4.0 * a01 * a10;
+        if discriminant < 0.0 {
+            return Err(failure(
+                span,
+                format!(
+                    "{function} found complex eigenvalues; only real eigenvalues are supported"
+                ),
+            ));
+        }
+        let root = discriminant.sqrt();
+        let mut values = vec![(a00 + a11 + root) / 2.0, (a00 + a11 - root) / 2.0];
+        values.sort_by(f64::total_cmp);
+        return Ok(values);
+    }
+    let mut h = hessenberg_reduce(a);
+    let mut active = n;
+    let mut eigenvalues = Vec::with_capacity(n);
+    let mut iterations = 0usize;
+    while active > 0 {
+        if active == 1 {
+            eigenvalues.push(h[[0, 0]]);
+            break;
+        }
+        let subdiagonal = h[[active - 1, active - 2]].abs();
+        let diagonal_scale = h[[active - 2, active - 2]].abs() + h[[active - 1, active - 1]].abs();
+        let tolerance = f64::EPSILON * n as f64 * 32.0 * diagonal_scale.max(f64::MIN_POSITIVE);
+        if subdiagonal <= tolerance {
+            eigenvalues.push(h[[active - 1, active - 1]]);
+            active -= 1;
+            continue;
+        }
+        if active == 2 {
+            let a00 = h[[0, 0]];
+            let a01 = h[[0, 1]];
+            let a10 = h[[1, 0]];
+            let a11 = h[[1, 1]];
+            let discriminant = (a00 - a11) * (a00 - a11) + 4.0 * a01 * a10;
+            if discriminant < 0.0 {
+                return Err(failure(
+                    span,
+                    format!(
+                        "{function} found complex eigenvalues; only real eigenvalues are supported"
+                    ),
+                ));
+            }
+            let root = discriminant.sqrt();
+            eigenvalues.push((a00 + a11 + root) / 2.0);
+            eigenvalues.push((a00 + a11 - root) / 2.0);
+            break;
+        }
+        if iterations >= iteration_limit {
+            return Err(failure(
+                span,
+                format!("{function} did not converge; the matrix may have complex eigenvalues"),
+            ));
+        }
+        let a = h[[active - 2, active - 2]];
+        let b = h[[active - 2, active - 1]];
+        let c = h[[active - 1, active - 2]];
+        let d = h[[active - 1, active - 1]];
+        let discriminant = (a - d) * (a - d) + 4.0 * b * c;
+        let shift = if discriminant >= 0.0 {
+            let root = discriminant.sqrt();
+            let first = ((a + d) + root) / 2.0;
+            let second = ((a + d) - root) / 2.0;
+            if (first - d).abs() < (second - d).abs() {
+                first
+            } else {
+                second
+            }
+        } else {
+            d
+        };
+        let mut block = Array2::<f64>::zeros((active, active));
+        for row in 0..active {
+            for col in 0..active {
+                block[[row, col]] = h[[row, col]];
+            }
+        }
+        qr_shift_step(&mut block, active, shift);
+        for row in 0..active {
+            for col in 0..active {
+                h[[row, col]] = block[[row, col]];
+            }
+        }
+        iterations += 1;
+    }
+    eigenvalues.sort_by(f64::total_cmp);
+    Ok(eigenvalues)
+}
+
+fn svd_value(span: Span, a: &Array2<f64>) -> Result<Value> {
+    let (rows, cols) = a.dim();
+    let k = rows.min(cols);
+    let scale = overflow_safe_scale(max_abs_of(a));
+    if max_abs_of(a) == 0.0 {
+        // Thin SVD shapes: U is rows x k, S is k x k, V is cols x k and
+        // Vt is k x cols, so U * S * Vt is rows x cols and both U and V
+        // carry orthonormal columns even when no singular value is non-zero.
+        let mut u = Array2::<f64>::zeros((rows, k));
+        for i in 0..k {
+            u[[i, i]] = 1.0;
+        }
+        let mut v = Array2::<f64>::zeros((cols, k));
+        for i in 0..k {
+            v[[i, i]] = 1.0;
+        }
+        let u = value_of(span, &u)?;
+        let s = value_of(span, &Array2::<f64>::zeros((k, k)))?;
+        let vt = value_of(span, &v.t().to_owned())?;
+        let v = value_of(span, &v)?;
+        return Ok(record(vec![("U", u), ("S", s), ("V", v), ("Vt", vt)]));
+    }
+    let scaled = a.mapv(|value| value / scale);
+    let mut ata = Array2::<f64>::zeros((cols, cols));
+    for i in 0..cols {
+        for j in 0..cols {
+            let mut sum = 0.0;
+            for r in 0..rows {
+                sum += scaled[[r, i]] * scaled[[r, j]];
+            }
+            ata[[i, j]] = sum;
+        }
+    }
+    let (values, eigenvectors) = jacobi_eigen(span, "matrix.svd", &ata)?;
+    let mut order: Vec<usize> = (0..cols).collect();
+    order.sort_by(|&left, &right| {
+        values[right]
+            .partial_cmp(&values[left])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(left.cmp(&right))
+    });
+    let mut singular = vec![0.0; k];
+    for i in 0..k {
+        let value = values[order[i]].max(0.0);
+        singular[i] = value.sqrt();
+    }
+    let largest = singular.first().copied().unwrap_or(0.0);
+    let tolerance = if largest == 0.0 {
+        0.0
+    } else {
+        largest * f64::EPSILON * rows.max(cols) as f64 * 64.0
+    };
+    let mut v = Array2::<f64>::zeros((cols, k));
+    for column in 0..k {
+        let source = order[column];
+        for row in 0..cols {
+            v[[row, column]] = eigenvectors[[row, source]];
+        }
+    }
+    let mut u = Array2::<f64>::zeros((rows, k));
+    for column in 0..k {
+        if singular[column] > tolerance {
+            let mut candidate = vec![0.0; rows];
+            for row in 0..rows {
+                let mut sum = 0.0;
+                for j in 0..cols {
+                    sum += scaled[[row, j]] * v[[j, column]];
+                }
+                candidate[row] = sum / singular[column];
+            }
+            // Modified Gram-Schmidt removes tiny rounding components against
+            // earlier singular vectors and supplies a clean basis column when
+            // the singular value is zero.
+            for previous in 0..column {
+                let mut dot = 0.0;
+                for row in 0..rows {
+                    dot += candidate[row] * u[[row, previous]];
+                }
+                for row in 0..rows {
+                    candidate[row] -= dot * u[[row, previous]];
+                }
+            }
+            let norm = vector_norm(&candidate);
+            if norm > 0.0 {
+                for row in 0..rows {
+                    u[[row, column]] = candidate[row] / norm;
+                }
+            }
+        }
+    }
+    for column in 0..k {
+        let has_norm =
+            vector_norm(&(0..rows).map(|row| u[[row, column]]).collect::<Vec<_>>()) > 0.0;
+        if has_norm {
+            continue;
+        }
+        for basis in 0..rows {
+            let mut candidate = vec![0.0; rows];
+            candidate[basis] = 1.0;
+            for previous in 0..column {
+                let mut dot = 0.0;
+                for row in 0..rows {
+                    dot += candidate[row] * u[[row, previous]];
+                }
+                for row in 0..rows {
+                    candidate[row] -= dot * u[[row, previous]];
+                }
+            }
+            let norm = vector_norm(&candidate);
+            if norm > 0.0 {
+                for row in 0..rows {
+                    u[[row, column]] = candidate[row] / norm;
+                }
+                break;
+            }
+        }
+    }
+    let mut s = Array2::<f64>::zeros((k, k));
+    for i in 0..k {
+        s[[i, i]] = singular[i] * scale;
+    }
+    let vt = v.t().to_owned();
+    let u_value = value_of(span, &u)?;
+    let s_value = value_of(span, &s)?;
+    let v_value = value_of(span, &v)?;
+    let vt_value = value_of(span, &vt)?;
+    Ok(record(vec![
+        ("U", u_value),
+        ("S", s_value),
+        ("V", v_value),
+        ("Vt", vt_value),
+    ]))
 }
 
 pub fn text(name: &str, fields: &Fields) -> Option<String> {
@@ -832,6 +1730,231 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                 Value::list(values)
             }
         }
+        "matrix_dot" => {
+            let [left, right] = args else {
+                return Err(failure(
+                    span,
+                    format!("{name} requires two vectors or two matrices"),
+                ));
+            };
+            match ((left).kind(), (right).kind()) {
+                (ValueKind::List(left_items), ValueKind::List(right_items)) => {
+                    if left_items.len() != right_items.len() {
+                        return Err(failure(
+                            span,
+                            format!(
+                                "matrix.dot requires vectors of the same length, but they hold {} and {} numbers",
+                                left_items.len(),
+                                right_items.len()
+                            ),
+                        ));
+                    }
+                    let mut total = 0.0;
+                    for (left_item, right_item) in left_items.iter().zip(right_items.iter()) {
+                        total += finite_number(span, left_item)? * finite_number(span, right_item)?;
+                    }
+                    Value::number(total, span)?
+                }
+                (ValueKind::Object(_), ValueKind::Object(_)) => {
+                    let left_array = array_of(span, left)?;
+                    let right_array = array_of(span, right)?;
+                    if left_array.dim() != right_array.dim() {
+                        let (left_rows, left_cols) = left_array.dim();
+                        let (right_rows, right_cols) = right_array.dim();
+                        return Err(failure(
+                            span,
+                            format!(
+                                "matrix.dot requires matrices with matching shapes, but got {} and {}",
+                                shape_text(left_rows, left_cols),
+                                shape_text(right_rows, right_cols)
+                            ),
+                        ));
+                    }
+                    let mut total = 0.0;
+                    for (left_item, right_item) in left_array.iter().zip(right_array.iter()) {
+                        total += left_item * right_item;
+                    }
+                    Value::number(total, span)?
+                }
+                _ => {
+                    return Err(failure(
+                        span,
+                        "matrix.dot requires two vectors or two matrices of the same kind",
+                    ))
+                }
+            }
+        }
+        "matrix_norm" => {
+            let [value] = args else {
+                return Err(failure(span, format!("{name} requires a vector or matrix")));
+            };
+            if let ValueKind::List(items) = (value).kind() {
+                let values: Result<Vec<f64>> =
+                    items.iter().map(|item| finite_number(span, item)).collect();
+                Value::number(vector_norm(&values?), span)?
+            } else {
+                let array = array_of(span, value)?;
+                Value::number(array_norm(&array), span)?
+            }
+        }
+        "matrix_rank" => {
+            let [value] = args else {
+                return Err(failure(span, format!("{name} requires a matrix")));
+            };
+            let array = array_of(span, value)?;
+            check_cubic_work(span, name, array.nrows().max(array.ncols()))?;
+            Value::number(rank_of(&array), span)?
+        }
+        "matrix_trace" => {
+            let [value] = args else {
+                return Err(failure(span, format!("{name} requires a square matrix")));
+            };
+            let array = array_of(span, value)?;
+            let n = require_square(span, name, &array)?;
+            let mut trace = 0.0;
+            for index in 0..n {
+                trace += array[[index, index]];
+            }
+            Value::number(trace, span)?
+        }
+        "matrix_det" => {
+            let [value] = args else {
+                return Err(failure(span, format!("{name} requires a square matrix")));
+            };
+            let array = array_of(span, value)?;
+            let n = require_square(span, name, &array)?;
+            check_cubic_work(span, name, n)?;
+            Value::number(determinant_of(span, name, &array)?, span)?
+        }
+        "matrix_inv" => {
+            let [value] = args else {
+                return Err(failure(span, format!("{name} requires a square matrix")));
+            };
+            let array = array_of(span, value)?;
+            let n = require_square(span, name, &array)?;
+            check_cubic_work(span, name, n)?;
+            let identity = Array2::<f64>::eye(n);
+            let inverse = solve_system(span, name, &array, &identity)?;
+            value_of(span, &inverse)?
+        }
+        "matrix_solve" => {
+            let [left, right] = args else {
+                return Err(failure(
+                    span,
+                    format!("{name} requires a square matrix and a right-hand side"),
+                ));
+            };
+            let array = array_of(span, left)?;
+            let n = require_square(span, name, &array)?;
+            check_cubic_work(span, name, n)?;
+            match (right).kind() {
+                ValueKind::List(items) => {
+                    if items.len() != n {
+                        return Err(failure(
+                            span,
+                            format!(
+                                "{name} requires a right-hand side with {n} rows, but the list holds {} numbers",
+                                items.len()
+                            ),
+                        ));
+                    }
+                    let values: Result<Vec<f64>> =
+                        items.iter().map(|item| finite_number(span, item)).collect();
+                    let rhs = Array2::from_shape_vec((n, 1), values?).map_err(|_| {
+                        failure(span, "The right-hand side does not match its shape")
+                    })?;
+                    let solved = solve_system(span, name, &array, &rhs)?;
+                    let mut answers = Vec::with_capacity(n);
+                    for row in 0..n {
+                        answers.push(Value::number(solved[[row, 0]], span)?);
+                    }
+                    Value::list(answers)
+                }
+                ValueKind::Object(_) => {
+                    let rhs = array_of(span, right)?;
+                    if rhs.nrows() != n {
+                        let (rhs_rows, rhs_cols) = rhs.dim();
+                        return Err(failure(
+                            span,
+                            format!(
+                                "{name} requires a right-hand side with {n} rows, but got shape {}",
+                                shape_text(rhs_rows, rhs_cols)
+                            ),
+                        ));
+                    }
+                    let solved = solve_system(span, name, &array, &rhs)?;
+                    value_of(span, &solved)?
+                }
+                other => {
+                    return Err(failure(
+                        span,
+                        format!(
+                            "{name} requires a right-hand side that is a matrix or list, got {}",
+                            other.type_name()
+                        ),
+                    ))
+                }
+            }
+        }
+        "matrix_lu" => {
+            let [value] = args else {
+                return Err(failure(span, format!("{name} requires a square matrix")));
+            };
+            let array = array_of(span, value)?;
+            let n = require_square(span, name, &array)?;
+            check_cubic_work(span, name, n)?;
+            let (permutation, lower, upper) = lu_decomposition(&array);
+            let p_value = value_of(span, &permutation)?;
+            let l_value = value_of(span, &lower)?;
+            let u_value = value_of(span, &upper)?;
+            record(vec![("P", p_value), ("L", l_value), ("U", u_value)])
+        }
+        "matrix_qr" => {
+            let [value] = args else {
+                return Err(failure(span, format!("{name} requires a matrix")));
+            };
+            let array = array_of(span, value)?;
+            check_cubic_work(span, name, array.nrows().max(array.ncols()))?;
+            let (q, r) = qr_decomposition(span, &array)?;
+            let q_value = value_of(span, &q)?;
+            let r_value = value_of(span, &r)?;
+            record(vec![("Q", q_value), ("R", r_value)])
+        }
+        "matrix_cholesky" => {
+            let [value] = args else {
+                return Err(failure(span, format!("{name} requires a square matrix")));
+            };
+            let array = array_of(span, value)?;
+            let n = require_square(span, name, &array)?;
+            check_cubic_work(span, name, n)?;
+            let lower = cholesky_decomposition(span, name, &array)?;
+            let upper = lower.t().to_owned();
+            let l_value = value_of(span, &lower)?;
+            let u_value = value_of(span, &upper)?;
+            value_of_with_extras(span, &lower, &[("L", l_value), ("U", u_value)])?
+        }
+        "matrix_svd" => {
+            let [value] = args else {
+                return Err(failure(span, format!("{name} requires a matrix")));
+            };
+            let array = array_of(span, value)?;
+            check_svd_work(span, name, array.nrows(), array.ncols())?;
+            svd_value(span, &array)?
+        }
+        "matrix_eigvals" => {
+            let [value] = args else {
+                return Err(failure(span, format!("{name} requires a square matrix")));
+            };
+            let array = array_of(span, value)?;
+            let factor = (JACOBI_MAX_SWEEPS.max(QR_ITERATIONS_PER_ROW) + 1) as u128;
+            check_iterative_cubic_work(span, name, array.nrows(), factor)?;
+            let values = eigvals_of(span, name, &array)?;
+            let answers: Result<Vec<Value>> = values
+                .into_iter()
+                .map(|value| Value::number(value, span))
+                .collect();
+            Value::list(answers?)
+        }
         _ => return Ok(None),
     };
     Ok(Some(result))
@@ -1139,6 +2262,36 @@ mod tests {
         assert!(
             message.contains("multiply-adds") && message.contains("limit of 500000000"),
             "the refusal must name the work and the limit, got {message}"
+        );
+    }
+
+    #[test]
+    fn edge_jacobi_refuses_when_sweeps_are_exhausted() {
+        let a =
+            Array2::from_shape_vec((2, 2), vec![1.0, 1.0, 1.0, 1.0]).expect("2x2 shape matches");
+        let error = jacobi_eigen_with_sweeps(Span::unknown(), "matrix.eigvals", &a, 0)
+            .expect_err("an unconverged Jacobi eigendecomposition must be refused");
+        let Error::Runtime(message, _) = error else {
+            panic!("the refusal must be a catchable runtime error, got {error:?}");
+        };
+        assert!(
+            message.contains("did not converge"),
+            "the refusal must say it did not converge, got {message}"
+        );
+    }
+
+    #[test]
+    fn edge_qr_eigvals_refuse_when_iterations_are_exhausted() {
+        let a = Array2::from_shape_vec((3, 3), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0])
+            .expect("3x3 shape matches");
+        let error = eigvals_of_with_iteration_limit(Span::unknown(), "matrix.eigvals", &a, 0)
+            .expect_err("an unconverged QR eigvals run must be refused");
+        let Error::Runtime(message, _) = error else {
+            panic!("the refusal must be a catchable runtime error, got {error:?}");
+        };
+        assert!(
+            message.contains("did not converge"),
+            "the refusal must say it did not converge, got {message}"
         );
     }
 }
