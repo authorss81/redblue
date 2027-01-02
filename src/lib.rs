@@ -25,6 +25,7 @@ pub mod lexer;
 pub mod linter;
 pub mod logging;
 pub mod lsp;
+pub mod lsp_server;
 pub mod manifest;
 mod matrix;
 pub mod package;
@@ -1367,6 +1368,12 @@ pub fn run_cli() {
                     process::exit(1);
                 }
                 "grammar" => print!("{}", textmate_grammar()),
+                "lsp" => {
+                    if let Err(message) = lsp_server::run_stdio() {
+                        eprintln!("Error: {}", message);
+                        process::exit(1);
+                    }
+                }
                 "keywords" => {
                     for keyword in Lexer::keywords() {
                         println!("{}", keyword);
@@ -2202,6 +2209,7 @@ fn print_help() {
     println!("  rb bootstrap [out-dir] --compiler <file>  Build a compiler other than bootstrap/compiler.rbl");
     println!("  rb bootstrap [out-dir] --rollback  Cut the release from the Rust frontend instead");
     println!("  rb diagnostics <file>  Report errors as JSON for editors");
+    println!("  rb lsp  Run the Language Server Protocol server on stdin/stdout");
     println!("  rb grammar  Print the TextMate grammar for .rbl/.rb files");
     println!("  rb keywords  Print the keyword list");
     println!("  rb features  Print the Wave 1 ecosystem features this build supports");
