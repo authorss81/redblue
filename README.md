@@ -424,6 +424,8 @@ math.log(x), math.exp(x)
 math.mean(xs), math.median(xs), math.mode(xs)
 math.variance(xs), math.standard_deviation(xs)
 math.percentile(xs, p), math.correlation(xs, ys)
+math.covariance(xs, ys), math.spearman(xs, ys)
+math.z_scores(xs), math.linear_regression(xs, ys)
 // every one of them is also spelled flat: abs(x), sqrt(x), mean(xs), ...
 // math.random is not implemented, and there is no math.random
 ```
@@ -628,6 +630,18 @@ matrix.max(a)                         // the largest element
 matrix.at(a, 1, 0)                    // one element
 matrix.row(a, 0)                      // one row as a list
 matrix.column(a, 0)                   // one column as a list
+matrix.dot(u, v)                      // vector dot product; matrix.dot(a, b) is the Frobenius product
+matrix.norm(v)                        // Euclidean norm; matrix.norm(a) is the Frobenius norm
+matrix.rank(a)                        // number of independent rows
+matrix.trace(a)                       // sum of the diagonal
+matrix.det(a)                         // determinant
+matrix.inv(a)                         // inverse of a non-singular square matrix
+matrix.solve(a, b)                    // solve a * x = b; b and the answer are a list or a matrix
+matrix.lu(a)                          // {P, L, U} with P * a = L * U
+matrix.qr(a)                          // {Q, R} with a = Q * R
+matrix.cholesky(a)                    // lower L with L * L^T = a; also carries .L and .U
+matrix.svd(a)                         // {U, S, V, Vt} with a = U * S * V^T
+matrix.eigvals(a)                     // sorted real eigenvalues of a square matrix
 ```
 
 `matrix` is a binding to the `ndarray` crate, not an implementation in Redblue.
@@ -637,7 +651,11 @@ stored as `NaN` or infinity. Elementwise operations require exactly equal shapes
 and never broadcast. `matrix.at`, `matrix.row` and `matrix.column` refuse a
 fractional, negative or out-of-range index. A `0x0` matrix is defined: its sum is
 `0`, its rows are `[]`, and its mean, minimum and maximum are refused because an
-empty matrix has none.
+empty matrix has none. `matrix.solve`, `matrix.inv`, `matrix.lu`, `matrix.qr`,
+`matrix.cholesky`, `matrix.svd` and `matrix.eigvals` provide linear algebra:
+solving `a * x = b`, inversion, LU/QR/Cholesky/SVD factorizations and sorted
+real eigenvalues. Singular, non-square, complex-eigenvalue, unconverged and
+over-the-work-limit inputs are catchable runtime errors naming the operation.
 
 ### TUI
 ```

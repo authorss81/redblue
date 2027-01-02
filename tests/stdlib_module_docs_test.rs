@@ -677,6 +677,26 @@ fn answerable_builtins(address: &str) -> Vec<(String, String, String)> {
             "yes\n".into(),
         ),
         (
+            "covariance",
+            "say covariance([1, 2, 3], [1, 1, 1])".into(),
+            "0\n".into(),
+        ),
+        (
+            "spearman",
+            "say spearman([1, 2, 3], [1, 2, 3])".into(),
+            "1\n".into(),
+        ),
+        (
+            "z_scores",
+            "say z_scores([0, 2])".into(),
+            "[-1, 1]\n".into(),
+        ),
+        (
+            "linear_regression",
+            "say linear_regression([1, 2, 3], [3, 5, 7]).slope".into(),
+            "2\n".into(),
+        ),
+        (
             "decimal_from_text",
             "say decimal.from_text(\"19.99\")".into(),
             "19.99\n".into(),
@@ -895,6 +915,73 @@ fn answerable_builtins(address: &str) -> Vec<(String, String, String)> {
             "matrix_column",
             "say matrix.column(matrix.from_lists([[1, 2], [3, 4]]), 1)".into(),
             "[2, 4]\n".into(),
+        ),
+        (
+            "matrix_dot",
+            "say matrix.dot([1, 2, 3], [4, 5, 6])".into(),
+            "32\n".into(),
+        ),
+        (
+            "matrix_norm",
+            "say matrix.norm([3, 4])".into(),
+            "5\n".into(),
+        ),
+        (
+            "matrix_rank",
+            "say matrix.rank(matrix.from_lists([[1, 2], [2, 4]]))".into(),
+            "1\n".into(),
+        ),
+        (
+            "matrix_trace",
+            "say matrix.trace(matrix.from_lists([[1, 2], [3, 4]]))".into(),
+            "5\n".into(),
+        ),
+        (
+            "matrix_det",
+            "say matrix.det(matrix.from_lists([[1, 2], [3, 4]]))".into(),
+            "-2\n".into(),
+        ),
+        (
+            "matrix_inv",
+            "say matrix.sum(matrix.inv(matrix.identity(2)))".into(),
+            "2\n".into(),
+        ),
+        (
+            "matrix_solve",
+            "say matrix.solve(matrix.from_lists([[2, 0], [0, 4]]), [2, 8])".into(),
+            "[1, 2]\n".into(),
+        ),
+        (
+            "matrix_lu",
+            "set factors to matrix.lu(matrix.from_lists([[2, 1], [1, 2]]))\n\
+             say matrix.sum(matrix.matmul(factors.L, factors.U))"
+                .into(),
+            "6\n".into(),
+        ),
+        (
+            "matrix_qr",
+            "set factors to matrix.qr(matrix.from_lists([[1, 2], [3, 4]]))\n\
+             say round(matrix.sum(matrix.matmul(factors.Q, factors.R)))"
+                .into(),
+            "10\n".into(),
+        ),
+        (
+            "matrix_cholesky",
+            "say matrix.to_lists(matrix.cholesky(matrix.from_lists([[4, 0], [0, 9]])))"
+                .into(),
+            "[[2, 0], [0, 3]]\n".into(),
+        ),
+        (
+            "matrix_svd",
+            "set factors to matrix.svd(matrix.identity(2))\n\
+             say matrix.sum(matrix.matmul(factors.U, matrix.matmul(factors.S, factors.Vt)))"
+                .into(),
+            "2\n".into(),
+        ),
+        (
+            "matrix_eigvals",
+            "say matrix.eigvals(matrix.from_lists([[2, 0], [0, 3]]))".into(),
+            "[2, 3]\n".into(),
         ),
         ("uppercase", r#"say uppercase("hi")"#.into(), "HI\n".into()),
         ("lowercase", r#"say lowercase("HI")"#.into(), "hi\n".into()),

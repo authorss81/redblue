@@ -1694,6 +1694,10 @@ set v to math.variance(xs)  // 1.25
 set sd to math.standard_deviation(xs)
 set q1 to math.percentile(xs, 25)  // 1.75
 set r to math.correlation(xs, ys)  // 1
+set cov to math.covariance(xs, ys)  // 2.5
+set rho to math.spearman(xs, ys)  // 1
+set zs to math.z_scores(xs)  // population z-scores
+set fit to math.linear_regression(xs, ys)  // y = 2x + 0
 ```
 
 #### Descriptive statistics
@@ -1731,6 +1735,33 @@ Every one of these refuses an empty list where a value is required, and refuses
 a list holding anything other than numbers, naming the index and kind of the
 first item that is not a number. A failure is a catchable `Runtime` error, not a
 silent `0`.
+
+#### Online statistics, correlation and regression
+
+`mean` and `variance` accumulate through Welford's recurrence, with an exact
+power-of-two scale applied first when values are extreme, so
+`mean([1e308, 1e308, 1e308])` is `1e308` and `variance` of a shifted stream such
+as `[1000000001, 1000000002, 1000000003]` is the same `0.666...` a small stream
+of the same shape gives. `variance([1e154, -1e154])` is `1e308`; a variance whose
+true value leaves the finite `number` range is a catchable `Runtime` error.
+
+`covariance(xs, ys)` is the **population** covariance, dividing the paired
+centered products by `n`; the two lists must have the same length and hold at
+least two numbers. `spearman(xs, ys)` is Pearson's correlation of the average
+ranks of the two lists: tied values share the mean of the ranks they occupy, and
+a list that never varies has no rank correlation and is refused. `z_scores(xs)`
+answers `(value - mean) / standard_deviation` for each value using the
+population standard deviation; an empty list or one that never varies is
+refused, and the calculation is scaled so extreme finite values do not overflow.
+
+`linear_regression(xs, ys)` fits the least-squares line `y = slope * x +
+intercept` and answers a record with fields `slope`, `intercept`, `r_squared`
+(also spelled `r2`) and `correlation`. The two lists must have the same length
+and at least two numbers, and neither may be constant; a fit with an infinite
+slope or intercept is a catchable `Runtime` error rather than a stored infinity.
+The new functions keep both spellings: `covariance(xs, ys)` and
+`math.covariance(xs, ys)`, `spearman` and `math.spearman`, `z_scores` and
+`math.z_scores`, `linear_regression` and `math.linear_regression`.
 
 `PI` and `E` are globals, not module members: a module has functions, so
 `math.PI` is not a name in the language.
@@ -2743,6 +2774,18 @@ set largest to matrix.max(a)                         // 4
 set cell to matrix.at(a, 1, 0)                       // 3
 set first_row to matrix.row(a, 0)                    // [1, 2]
 set first_column to matrix.column(a, 0)              // [1, 3]
+set inner to matrix.dot([1, 2, 3], [4, 5, 6])        // 32; dot of two matrices is their Frobenius product
+set length to matrix.norm([3, 4])                    // 5; matrix.norm(a) is the Frobenius norm
+set rank to matrix.rank(a)                           // 2
+set diagonal to matrix.trace(a)                      // 5
+set determinant to matrix.det(a)                     // -2
+set inverse to matrix.inv(a)                         // a matrix inv(a) with a * inv(a) = identity
+set solution to matrix.solve(a, [5, 11])             // [1, 2]; solves a * x = b
+set factors to matrix.lu(a)                          // {P, L, U} with P * a = L * U
+set factors to matrix.qr(a)                          // {Q, R} with a = Q * R
+set factors to matrix.cholesky(matrix.from_lists([[4, 0], [0, 9]])) // L with L * L^T = a
+set factors to matrix.svd(a)                         // {U, S, V, Vt} with a = U * S * V^T
+set values to matrix.eigvals(matrix.from_lists([[2, 0], [0, 3]])) // [2, 3]
 ```
 
 The `matrix` module is a **binding to the `ndarray` crate**, in the sense
@@ -2794,6 +2837,41 @@ catchable `Runtime` failure naming both shapes and the limit, so a program
 cannot turn a small amount of source into an unbounded native loop. A product of
 two `1,000 by 1,000` matrices is past that limit (it needs a billion
 multiply-adds); a `700 by 700` product is under it.
+
+**Linear algebra.** `matrix.dot` takes two equal-length vectors and answers
+their dot product, or two matrices of the same shape and answers the sum of
+elementwise products. `matrix.norm` is the Euclidean length of a vector or the
+Frobenius norm of a matrix, computed with scaling so extreme finite entries do
+not overflow. `matrix.rank` counts independent rows by Gaussian elimination,
+`matrix.trace` sums the diagonal of a square matrix, and `matrix.det` answers
+the determinant of a square matrix by multiplying its elimination pivots and
+answering `0` only for an exact zero pivot. `matrix.trace`, `matrix.det`,
+`matrix.inv`, `matrix.solve` and `matrix.eigvals` require a square matrix and
+refuse other shapes; `matrix.inv` and `matrix.solve` refuse singularity rather than infinity or `NaN`.
+
+`matrix.inv(a)` answers the inverse of a non-singular square matrix.
+`matrix.solve(a, b)` solves `a * x = b`: when `b` is a list of `n` numbers the
+answer is a list of `n` numbers, and when `b` is an `n`-by-`m` matrix the answer
+is an `n`-by-`m` matrix. A right-hand side whose row count does not match the
+left side, or that is neither a matrix nor a list, is refused by name.
+
+`matrix.lu(a)` answers the record `{P, L, U}` of a partial-pivoted
+factorization with `P * a = L * U`, `L` unit lower-triangular and `U`
+upper-triangular. `matrix.qr(a)` answers `{Q, R}` with `a = Q * R` and `Q`
+having orthonormal columns; `R` is upper-triangular (or upper-trapezoidal for a
+wide matrix). `matrix.cholesky(a)` requires a symmetric positive-definite square
+matrix and answers the lower-triangular factor `L` with `L * L^T = a`; the
+matrix value also carries the fields `.L` and `.U` (`U = L^T`), and a
+non-symmetric or non-positive-definite matrix is refused by name.
+`matrix.svd(a)` answers `{U, S, V, Vt}` in thin form, with `U` holding
+orthonormal columns and `S` diagonal singular values sorted descending,
+`Vt = V^T`, and `a = U * S * V^T`. `matrix.eigvals(a)` answers the real
+eigenvalues of a square matrix in ascending order, using Jacobi rotations for a
+symmetric matrix and a shifted QR iteration on the Hessenberg form otherwise; a
+matrix with complex eigenvalues or an unconverged run is refused with a
+catchable `Runtime` error naming the operation. Each decomposition checks its
+estimated work, including sweep/iteration bounds, against the same 500,000,000
+multiply-add limit as `matrix.matmul`; a non-finite result is refused, not stored.
 
 ### tui
 
