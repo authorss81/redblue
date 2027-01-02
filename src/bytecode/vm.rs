@@ -71,6 +71,49 @@ use crate::value::{
     ValueKind, WeakCapturedScope,
 };
 
+thread_local! {
+    static PROF_DATA: std::cell::RefCell<Vec<(&'static str, u64, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+fn prof_now() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe { std::arch::x86_64::_rdtsc() }
+    #[cfg(not(target_arch = "x86_64"))]
+    { 0 }
+}
+fn prof_record(name: &'static str, cycles: u64) {
+    PROF_DATA.with(|data| {
+        let mut data = data.borrow_mut();
+        if let Some(entry) = data.iter_mut().find(|entry| entry.0 == name) {
+            entry.1 += cycles;
+            entry.2 += 1;
+        } else {
+            data.push((name, cycles, 1));
+        }
+    });
+}
+fn prof_dump() {
+    if std::env::var_os("RB_PROF346").is_none() {
+        return;
+    }
+    PROF_DATA.with(|data| {
+        let mut data = data.borrow_mut();
+        data.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+        for (name, cycles, count) in data.iter() {
+            eprintln!("PROF {name:<24} cycles={cycles:>12} count={count:>10} avg={:.1}", *cycles as f64 / (*count as f64));
+        }
+        data.clear();
+    });
+}
+macro_rules! prof {
+    ($name:expr, $e:expr) => {{
+        let __start = prof_now();
+        let __result = $e;
+        prof_record($name, prof_now().wrapping_sub(__start));
+        __result
+    }};
+}
+
 /// The block at `path` of `chunk`, or `None` when a name a file wrote points past
 /// the end of a block's own list.
 ///
@@ -2077,7 +2120,10 @@ impl BytecodeVm {
         self.frames.push(frame);
         // `Exit` is not read here: a `break` in the program's outermost block is
         // refused, so no loop is left for this body to have been written inside.
+        let __run_start = prof_now();
         let result = self.drive(0).map(|_| ());
+        prof_record("run.drive", prof_now().wrapping_sub(__run_start));
+        prof_dump();
         if self.echo {
             for line in &self.output {
                 crate::wasm::emit(&format!("{}\n", line));
@@ -3147,7 +3193,7 @@ impl BytecodeVm {
             // self-extending declaration faults here rather than at its
             // `DEF_OBJECT`. Both go through the handlers, or a `catch` around
             // such a declaration would not catch it.
-            if self.frames.len() > base && self.top_finished() {
+            if self.frames.len() > base && prof!("step.top_finished", self.top_finished()) {
                 match self.unwind_frame() {
                     Ok(()) => continue,
                     Err(error) => {
@@ -3442,7 +3488,7 @@ impl BytecodeVm {
             }
         }
         let ip = self.frames[frame].ip;
-        let Some(instruction) = self.instruction_at(frame, ip)? else {
+        let Some(instruction) = prof!("step.fetch", self.instruction_at(frame, ip))? else {
             self.frames[frame].ip = usize::MAX;
             return Ok(());
         };
@@ -3450,7 +3496,7 @@ impl BytecodeVm {
             &mut self.current_span,
             instruction_span(instruction.line, instruction.column),
         );
-        let outcome = self.execute(instruction, frame);
+        let outcome = prof!("execute.total", self.execute(instruction, frame));
         self.current_span = previous_span;
         // A loop can build and drop a cycle on every turn, so waiting for the
         // run to return would keep each dropped cycle alive for the whole run.
@@ -3936,26 +3982,26 @@ impl BytecodeVm {
                 }
                 Ok(())
             }
-            Opcode::PushConst => {
+            Opcode::PushConst => prof!("execute.PushConst", {
                 let value = self.constant_value(instruction.arg)?;
                 self.push(value);
                 self.advance(frame);
                 Ok(())
-            }
+            }),
             Opcode::Pop => {
                 self.pop()?;
                 self.advance(frame);
                 Ok(())
             }
-            Opcode::Load => self.with_constant_text(frame, instruction.arg, |vm, name| {
+            Opcode::Load => prof!("execute.Load", self.with_constant_text(frame, instruction.arg, |vm, name| {
                 vm.load_variable(name, frame, instruction.aux)
-            }),
-            Opcode::Store => self.store(instruction, frame),
-            Opcode::Drop => self.with_constant_text(frame, instruction.arg, |vm, name| {
+            })),
+            Opcode::Store => prof!("execute.Store", self.store(instruction, frame)),
+            Opcode::Drop => prof!("execute.Drop", self.with_constant_text(frame, instruction.arg, |vm, name| {
                 vm.drop_binding(name);
                 vm.advance(frame);
                 Ok(())
-            }),
+            })),
             Opcode::DeclareConst => {
                 let name = self.constant_text(instruction.arg)?;
                 let value = self.pop()?;
@@ -3963,14 +4009,14 @@ impl BytecodeVm {
                 self.advance(frame);
                 Ok(())
             }
-            Opcode::Say => {
+            Opcode::Say => prof!("execute.Say", {
                 let value = self.pop()?;
                 let line = value.to_string();
                 self.charge_output(&line)?;
                 self.output.push(line);
                 self.advance(frame);
                 Ok(())
-            }
+            }),
             Opcode::Print => {
                 let value = self.pop()?;
                 crate::wasm::emit(&value.to_string());
@@ -4043,7 +4089,7 @@ impl BytecodeVm {
                 self.advance(frame);
                 Ok(())
             }
-            Opcode::Add => self.add(frame),
+            Opcode::Add => prof!("execute.Add", self.add(frame)),
             Opcode::AddInt => self.add_specialized(frame, NumericKind::Int),
             Opcode::AddNum => self.add_specialized(frame, NumericKind::Float),
             Opcode::Sub
@@ -4058,14 +4104,14 @@ impl BytecodeVm {
             | Opcode::GreaterEqual
             | Opcode::And
             | Opcode::Or
-            | Opcode::In => {
+            | Opcode::In => prof!("execute.Binary", {
                 let right = self.pop()?;
                 let left = self.pop()?;
                 let value = runtime::binary_op(self.span(), binary_operator(opcode), left, right)?;
                 self.push(value);
                 self.advance(frame);
                 Ok(())
-            }
+            }),
             Opcode::Neg | Opcode::Not => {
                 let value = self.pop()?;
                 let value = runtime::unary_op(self.span(), unary_operator(opcode), value)?;
@@ -4073,7 +4119,7 @@ impl BytecodeVm {
                 self.advance(frame);
                 Ok(())
             }
-            Opcode::Call => self.call(instruction, frame),
+            Opcode::Call => prof!("execute.Call", self.call(instruction, frame)),
             Opcode::CallMethod => self.call_method(instruction, frame),
             Opcode::Return => self.return_value(frame),
             Opcode::Break => {
@@ -4084,8 +4130,8 @@ impl BytecodeVm {
                 self.skip_instructions += 1;
                 self.skip_loop(frame)
             }
-            Opcode::Jump => self.jump(instruction, frame),
-            Opcode::JumpIfFalse => {
+            Opcode::Jump => prof!("execute.Jump", self.jump(instruction, frame)),
+            Opcode::JumpIfFalse => prof!("execute.JumpIfFalse", {
                 let target = instruction.arg as usize;
                 let backwards = target <= self.frames[frame].ip;
                 let value = self.pop()?;
@@ -4140,8 +4186,8 @@ impl BytecodeVm {
                     self.set_ip(frame, target);
                 }
                 Ok(())
-            }
-            Opcode::GetIter => self.start_loop(None, frame),
+            }),
+            Opcode::GetIter => prof!("execute.GetIter", self.start_loop(None, frame)),
             Opcode::GetRange => self.start_range(instruction, frame),
             Opcode::DefFunction => self.def_function(instruction, frame),
             Opcode::DefMethod => self.def_method(instruction, frame),
@@ -5249,7 +5295,7 @@ impl BytecodeVm {
             .find(|site| site.iterator && site.top == ip)
             .copied()
         else {
-            let result = self.store_plain(name, frame);
+            let result = prof!("store.plain", self.store_plain(name, frame));
             if result.is_err() {
                 self.rollback_pending_stores();
             }
@@ -6133,9 +6179,9 @@ impl BytecodeVm {
 
     /// `CALL`: a builtin, or a function the program declared.
     fn call(&mut self, instruction: Instruction, frame: usize) -> Result<()> {
-        let name = self.constant_text(instruction.arg)?;
-        let args = self.pop_n(instruction.aux)?;
-        self.call_owned(&name, args, frame, false)
+        let name = prof!("call.constant_text", self.constant_text(instruction.arg))?;
+        let args = prof!("call.pop_n", self.pop_n(instruction.aux))?;
+        prof!("call.owned", self.call_owned(&name, args, frame, false))
     }
 
     /// Dispatches the three `fiber.*` primitives on the bytecode side.
@@ -7735,10 +7781,24 @@ impl BytecodeVm {
     fn call_owned(
         &mut self,
         name: &str,
+        args: Vec<Value>,
+        frame: usize,
+        from_module: bool,
+    ) -> Result<()> {
+        let __t = prof_now();
+        let __r = self.call_owned_inner(name, args, frame, from_module);
+        prof_record("call_owned.total", prof_now().wrapping_sub(__t));
+        __r
+    }
+
+    fn call_owned_inner(
+        &mut self,
+        name: &str,
         mut args: Vec<Value>,
         frame: usize,
         from_module: bool,
     ) -> Result<()> {
+        let __p = prof_now();
         // A function the program declared in a live scope is the meaning of
         // this name, as it is for a read of it — see
         // [`BytecodeVm::local_function`].
@@ -8122,7 +8182,8 @@ impl BytecodeVm {
         // argument as the list's only handle, so `into_pushed` grows its buffer
         // in place instead of copying every element on every iteration; the
         // following `STORE` puts the grown handle straight back.
-        if self.try_fast_push_store(frame, name, &mut args)? {
+        prof_record("call_owned.preamble", prof_now().wrapping_sub(__p));
+        if prof!("fast_push.total", self.try_fast_push_store(frame, name, &mut args))? {
             return Ok(());
         }
         // The same single resolver the tree-walker uses, so the two engines
@@ -8202,12 +8263,13 @@ impl BytecodeVm {
             return Ok(false);
         }
         let next_ip = self.frames[frame].ip.saturating_add(1);
-        let chunk = self.frames[frame].chunk.clone();
-        let path = self.frames[frame].path.clone();
-        let Some(next) = block_at(&chunk, &path)
+        let (chunk, path) = prof!("fast_push.clone", (
+            self.frames[frame].chunk.clone(),
+            self.frames[frame].path.clone(),
+        ));
+        let Some(next) = prof!("fast_push.fetch", block_at(&chunk, &path)
             .and_then(|block| block.code.get(next_ip))
-            .copied()
-        else {
+            .copied()) else {
             return Ok(false);
         };
         if next.opcode != Opcode::Store {
@@ -8217,22 +8279,20 @@ impl BytecodeVm {
             return Ok(false);
         };
         let target = target.as_str();
-        if self.frames[frame]
+        if prof!("fast_push.sites", self.frames[frame]
             .sites
             .iter()
-            .any(|site| site.iterator && site.top == next_ip as u32)
+            .any(|site| site.iterator && site.top == next_ip as u32))
         {
             return Ok(false);
         }
-        if self.is_active_loop_variable(frame, target)
-            || self.is_iteration_loop_variable(frame, target)
+        if prof!("fast_push.loopvars", self.is_active_loop_variable(frame, target)
+            || self.is_iteration_loop_variable(frame, target))
         {
             return Ok(false);
         }
-        if let Some(after) = block_at(&chunk, &path).and_then(|block| block.code.get(next_ip + 1)) {
-            if after.opcode == Opcode::Store {
-                return Ok(false);
-            }
+        if prof!("fast_push.after", block_at(&chunk, &path).and_then(|block| block.code.get(next_ip + 1))).is_some_and(|after| after.opcode == Opcode::Store) {
+            return Ok(false);
         }
         // `push` is a flat builtin bound by every `StdlibProfile`
         // (`stdlib::builtins_for` keeps every name with no owning module for
@@ -8241,14 +8301,16 @@ impl BytecodeVm {
         // binding keeps the fast path honest if a profile ever stops binding
         // `push`: it declines to the ordinary `CALL` path, which resolves the
         // same binding through `builtin_for_owned` and reports the refusal.
-        match self
+        match prof!("fast_push.getpush", self
             .get_var(name)
             .as_ref()
-            .and_then(|bound| bound.kind_ref())
-        {
-            Some(ValueKind::Builtin(builtin)) if builtin.as_str() == "push" => {}
-            _ => return Ok(false),
+            .and_then(|bound| bound.kind_ref().map(|kind| {
+                matches!(kind, ValueKind::Builtin(builtin) if builtin.as_str() == "push")
+            })).unwrap_or(false)) {
+            true => {}
+            false => return Ok(false),
         }
+        let (store_target, matches_target) = prof!("fast_push.targetmatch", {
         let store_target = self.store_target(frame, target);
         let matches_target = match store_target {
             StoreTarget::Global => {
@@ -8275,20 +8337,27 @@ impl BytecodeVm {
                 .is_some_and(|bound| bound.ptr_eq(&args[0])),
             StoreTarget::None => false,
         };
+        (store_target, matches_target)
+        });
         if !matches_target {
             return Ok(false);
         }
-        crate::capability::guard(name, args.as_slice(), self.span())?;
+        prof!("fast_push.capguard", crate::capability::guard(name, args.as_slice(), self.span()))?;
         if matches!(store_target, StoreTarget::Global) {
             self.record_global(target);
         }
         // Drop the stack's extra handle before growing the binding so the
         // list's storage is uniquely owned and `append_through` can mutate it
         // in place instead of copying every element on every iteration.
-        args.remove(0);
-        let value = args.remove(0);
+        prof!("fast_push.argsremove", {
+            args.remove(0);
+        });
+        let value = prof!("fast_push.argsremove2", args.remove(0));
         let span = self.span();
-        crate::runtime::append_through(span, target, self.get_var_mut(target), value)?;
+        prof!("fast_push.append", {
+            let slot = self.get_var_mut(target);
+            crate::runtime::append_through(span, target, slot, value)
+        })?;
         if let Some(current) = self.frames.get_mut(frame) {
             current.ip = current.ip.saturating_add(2);
         }
