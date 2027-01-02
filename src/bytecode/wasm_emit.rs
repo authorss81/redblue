@@ -10,10 +10,12 @@
 //! Two build targets are supported:
 //!
 //! - [`WasmTarget::UnknownUnknown`] (`wasm32-unknown-unknown`) imports
-//!   `env.print(ptr, len) -> i32` (zero on success) and `env.exit(code)`.
+//!   `env.print(ptr, len) -> i32` (zero on success), `env.exit(code)`, and
+//!   `env.error(ptr, len) -> i32` for failure diagnostics.
 //! - [`WasmTarget::Wasip1`] (`wasm32-wasip1`) imports the WASI preview 1
 //!   `wasi_snapshot_preview1.fd_write` and `wasi_snapshot_preview1.proc_exit`,
-//!   and exports `_start` for a WASI command runtime.
+//!   writes failure diagnostics to fd 2, and exports `_start` for a WASI
+//!   command runtime.
 //!
 //! `wasm32-wasip2` names the Component Model WASI preview 2 target, which this
 //! MVP core-module emitter does not produce; it is refused by `rb build` and
@@ -28,6 +30,8 @@
 //! Operations whose semantics need the full dynamic runtime (lists, records,
 //! objects, modules, exceptions, patterns, method calls and standard-library
 //! builtins) are refused at compile time with a diagnostic naming the opcode.
+//! Runtime failures write a short diagnostic to stderr (`env.error` or WASI
+//! `fd_write` on fd 2) before exiting with status 1.
 //!
 //! Runtime values are 16-byte boxes in linear memory: tag `0` is `nothing`,
 //! tag `1` is a number with its `f64` bits at offset `8`, tag `2` is text with
@@ -68,6 +72,11 @@ impl WasmTarget {
             _ => None,
         }
     }
+
+    /// Number of host imports placed before the helper functions.
+    fn import_count(self) -> u32 {
+        self.imports().len() as u32
+    }
 }
 
 /// A compile-time refusal from the WebAssembly emitter.
@@ -106,10 +115,97 @@ const F64: u8 = 0x7c;
 const UNBOUND_BOX: u32 = 16;
 /// Static address of the boxed `nothing` value.
 const NOTHING_BOX: u32 = 0;
+/// Static scratch for the WASI `iovec` and `nwritten` slot, shared by the
+/// failure-diagnostic (fd 2) and print (fd 1) paths. The module is
+/// single-threaded and neither `fd_write` nor the failure exit re-enters it, so
+/// a single static scratch area keeps printing and diagnostics heap-free.
+const ERROR_IOVEC: u32 = 32;
+/// Static scratch address of the `nwritten` word in [`ERROR_IOVEC`].
+const ERROR_NWRITTEN: u32 = ERROR_IOVEC + 8;
 /// Global slot holding the active Redblue call depth.
 const CALL_DEPTH_GLOBAL: u32 = 1;
 /// Global slot holding the number of bytes printed so far.
 const OUTPUT_BYTES_GLOBAL: u32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImportKind {
+    Print,
+    Exit,
+    Error,
+    FdWrite,
+    ProcExit,
+}
+
+struct ImportSpec {
+    kind: ImportKind,
+    module: &'static str,
+    name: &'static str,
+    params: &'static [u8],
+    results: &'static [u8],
+}
+
+const UNKNOWN_UNKNOWN_IMPORTS: &[ImportSpec] = &[
+    ImportSpec {
+        kind: ImportKind::Print,
+        module: "env",
+        name: "print",
+        params: &[I32, I32],
+        results: &[I32],
+    },
+    ImportSpec {
+        kind: ImportKind::Exit,
+        module: "env",
+        name: "exit",
+        params: &[I32],
+        results: &[],
+    },
+    ImportSpec {
+        kind: ImportKind::Error,
+        module: "env",
+        name: "error",
+        params: &[I32, I32],
+        results: &[I32],
+    },
+];
+
+const WASIP1_IMPORTS: &[ImportSpec] = &[
+    ImportSpec {
+        kind: ImportKind::FdWrite,
+        module: "wasi_snapshot_preview1",
+        name: "fd_write",
+        params: &[I32, I32, I32, I32],
+        results: &[I32],
+    },
+    ImportSpec {
+        kind: ImportKind::ProcExit,
+        module: "wasi_snapshot_preview1",
+        name: "proc_exit",
+        params: &[I32],
+        results: &[],
+    },
+];
+
+impl WasmTarget {
+    fn imports(self) -> &'static [ImportSpec] {
+        match self {
+            WasmTarget::UnknownUnknown => UNKNOWN_UNKNOWN_IMPORTS,
+            WasmTarget::Wasip1 => WASIP1_IMPORTS,
+        }
+    }
+
+    fn import_index(self, kind: ImportKind) -> EmitResult<u32> {
+        self.imports()
+            .iter()
+            .position(|spec| spec.kind == kind)
+            .map(|index| index as u32)
+            .ok_or_else(|| {
+                WasmEmitError::new(format!(
+                    "internal wasm emitter error: target '{}' has no {kind:?} import",
+                    self.triple()
+                ))
+            })
+    }
+}
 
 fn align8(value: usize) -> usize {
     (value + 7) & !7
@@ -394,7 +490,6 @@ enum Helper {
 }
 
 const HELPER_COUNT: u32 = 41;
-const IMPORT_COUNT: u32 = 2;
 
 /// Maximum number of bytes the emitted module's bump allocator may hand out.
 ///
@@ -484,14 +579,8 @@ fn emit_decode_bits(c: &mut Code, bits: u32, out_m: u32, out_e: u32, tmp: u32) {
     c.end();
 }
 
-impl Helper {
-    fn wasm_index(self) -> u32 {
-        IMPORT_COUNT + self as u32
-    }
-}
-
-fn user_wasm_index(user_ordinal: usize) -> u32 {
-    IMPORT_COUNT + HELPER_COUNT + user_ordinal as u32
+fn user_wasm_index(import_count: u32, user_ordinal: usize) -> u32 {
+    import_count + HELPER_COUNT + user_ordinal as u32
 }
 
 /// Emits a WebAssembly binary module for `chunk`.
@@ -527,7 +616,7 @@ fn helper_signature(helper: Helper) -> (&'static [u8], &'static [u8]) {
         }
         PrintText => (&[I32, I32], &[]),
         SayValue | PrintValue => (&[I32], &[]),
-        Fail => (&[], &[]),
+        Fail => (&[I32, I32], &[]),
         ExpectNumber => (&[I32], &[F64]),
         InitRepeat => (&[I32], &[I64]),
         RangeHasNext => (&[F64, F64, F64], &[I32]),
@@ -592,13 +681,18 @@ fn helper_from_ordinal(ordinal: u32) -> Helper {
 
 struct Emitter {
     target: WasmTarget,
+    import_count: u32,
     chunk: Chunk,
     types: TypeTable,
-    import_types: [u32; 2],
+    import_types: Vec<u32>,
     funcs: Vec<FuncPlan>,
     /// Initial i32 values of every wasm global, in declaration order.
     globals: Vec<u32>,
     heap_global: u32,
+    /// Address one byte past the largest heap end the bump allocator allows.
+    /// This is the initial heap start plus [`MAX_HEAP_BYTES`], so the ceiling
+    /// counts bytes handed out rather than the absolute linear-memory address.
+    heap_limit: u32,
     /// Base address of the formatter's static scratch region.
     scratch_base: u32,
     var_globals: HashMap<String, u32>,
@@ -627,7 +721,32 @@ fn collect_named_strings(chunk: &Chunk) -> Vec<String> {
             push(text);
         }
     }
-    for special in ["", "\n", "nothing", "yes", "no"] {
+    for special in [
+        "",
+        "\n",
+        "nothing",
+        "yes",
+        "no",
+        "not a number",
+        "infinity",
+        "negative infinity",
+        "heap exhausted",
+        "type mismatch",
+        "division by zero",
+        "output limit exceeded",
+        "output write failed",
+        "unsupported value",
+        "number out of range",
+        "number formatting failed",
+        "number is not a finite number",
+        "sys.exit requires a number",
+        "sys.exit requires a finite number",
+        "sys.exit requires a whole number",
+        "sys.exit code out of range",
+        "uninitialized variable",
+        "call depth exceeded",
+        "iteration guard exceeded",
+    ] {
         push(special);
     }
     order
@@ -668,29 +787,17 @@ fn collect_block_vars(
 
 /// Collects a function block and its nested function declarations, returning
 /// the function's ordinal in the user-function table.
-fn collect_function(
-    block: &Block,
-    out: &mut Vec<Block>,
-    children: &mut Vec<Vec<Option<usize>>>,
-) -> EmitResult<usize> {
+fn collect_function(block: &Block, out: &mut Vec<Block>) -> EmitResult<usize> {
     let ordinal = out.len();
     out.push(block.clone());
-    children.push(Vec::new());
-    let map = collect_children(block, out, children, false)?;
-    children[ordinal] = map;
+    collect_children(block, out, false)?;
     Ok(ordinal)
 }
 
-/// Maps each child block of `block` to its user-function ordinal when it is a
-/// function block. Non-function child blocks belong to constructs that the
-/// lowering step refuses by opcode, so they are left uncollected.
-fn collect_children(
-    block: &Block,
-    out: &mut Vec<Block>,
-    children: &mut Vec<Vec<Option<usize>>>,
-    allow_functions: bool,
-) -> EmitResult<Vec<Option<usize>>> {
-    let mut map = Vec::with_capacity(block.blocks.len());
+/// Collects each child block of `block` that is a function declaration.
+/// Non-function child blocks belong to constructs that the lowering step
+/// refuses by opcode, so they are left uncollected.
+fn collect_children(block: &Block, out: &mut Vec<Block>, allow_functions: bool) -> EmitResult<()> {
     for child in &block.blocks {
         if child.kind == BlockKind::Function {
             if !allow_functions {
@@ -699,12 +806,10 @@ fn collect_children(
                     child.name
                 )));
             }
-            map.push(Some(collect_function(child, out, children)?));
-        } else {
-            map.push(None);
+            collect_function(child, out)?;
         }
     }
-    Ok(map)
+    Ok(())
 }
 
 impl Emitter {
@@ -716,7 +821,7 @@ impl Emitter {
         }
 
         let string_order = collect_named_strings(chunk);
-        let mut data = vec![0u8; 32];
+        let mut data = vec![0u8; 48];
         data[UNBOUND_BOX as usize..UNBOUND_BOX as usize + 4].copy_from_slice(&4u32.to_le_bytes());
         let mut strings = BTreeMap::new();
         for text in &string_order {
@@ -775,13 +880,14 @@ impl Emitter {
         let heap_start = scratch_base
             .checked_add(SCRATCH_BYTES)
             .ok_or_else(|| WasmEmitError::new("program data segment is too large for wasm32"))?;
+        let heap_limit = heap_start
+            .checked_add(u32::try_from(MAX_HEAP_BYTES).expect("MAX_HEAP_BYTES fits in u32"))
+            .ok_or_else(|| WasmEmitError::new("program data segment is too large for wasm32"))?;
         let memory_pages = ((heap_start as usize).div_ceil(65536)).max(1) as u32;
 
         let mut user_blocks = Vec::new();
-        let mut user_children = Vec::new();
-        let main_children =
-            collect_children(&chunk.main, &mut user_blocks, &mut user_children, true)?;
-        let _ = (&main_children, &user_children);
+        collect_children(&chunk.main, &mut user_blocks, true)?;
+        let import_count = target.import_count();
         let mut user_indices = HashMap::new();
         for (ordinal, block) in user_blocks.iter().enumerate() {
             if block.kind != BlockKind::Function {
@@ -817,15 +923,11 @@ impl Emitter {
         }
 
         let mut types = TypeTable::new();
-        let import_types = match target {
-            WasmTarget::UnknownUnknown => {
-                [types.intern(&[I32, I32], &[I32]), types.intern(&[I32], &[])]
-            }
-            WasmTarget::Wasip1 => [
-                types.intern(&[I32, I32, I32, I32], &[I32]),
-                types.intern(&[I32], &[]),
-            ],
-        };
+        let import_types: Vec<u32> = target
+            .imports()
+            .iter()
+            .map(|spec| types.intern(spec.params, spec.results))
+            .collect();
 
         let mut funcs = Vec::new();
         for ordinal in 0..HELPER_COUNT {
@@ -847,7 +949,7 @@ impl Emitter {
                 body: Vec::new(),
             });
         }
-        let main_internal_idx = user_wasm_index(user_blocks.len());
+        let main_internal_idx = user_wasm_index(import_count, user_blocks.len());
         let main_type = types.intern(&[], &[I32]);
         funcs.push(FuncPlan {
             type_idx: main_type,
@@ -883,17 +985,23 @@ impl Emitter {
                     block.name
                 )));
             }
-            exports.push((block.name.clone(), 0x00, user_wasm_index(ordinal)));
+            exports.push((
+                block.name.clone(),
+                0x00,
+                user_wasm_index(import_count, ordinal),
+            ));
         }
 
         let emitter = Emitter {
             target,
+            import_count,
             chunk: chunk.clone(),
             types,
             import_types,
             funcs,
             globals,
             heap_global,
+            heap_limit,
             scratch_base,
             var_globals,
             exports,
@@ -927,24 +1035,14 @@ impl Emitter {
         section(&mut out, 1, &self.types.encode());
 
         let mut imports = Vec::new();
-        write_uleb(&mut imports, 2);
-        let (module, print_name, exit_module, exit_name) = match self.target {
-            WasmTarget::UnknownUnknown => ("env", "print", "env", "exit"),
-            WasmTarget::Wasip1 => (
-                "wasi_snapshot_preview1",
-                "fd_write",
-                "wasi_snapshot_preview1",
-                "proc_exit",
-            ),
-        };
-        write_name(&mut imports, module);
-        write_name(&mut imports, print_name);
-        imports.push(0x00);
-        write_uleb(&mut imports, self.import_types[0] as u64);
-        write_name(&mut imports, exit_module);
-        write_name(&mut imports, exit_name);
-        imports.push(0x00);
-        write_uleb(&mut imports, self.import_types[1] as u64);
+        let import_specs = self.target.imports();
+        write_uleb(&mut imports, import_specs.len() as u64);
+        for (index, spec) in import_specs.iter().enumerate() {
+            write_name(&mut imports, spec.module);
+            write_name(&mut imports, spec.name);
+            imports.push(0x00);
+            write_uleb(&mut imports, self.import_types[index] as u64);
+        }
         section(&mut out, 2, &imports);
 
         let mut functions = Vec::new();
@@ -1011,48 +1109,64 @@ impl Emitter {
 }
 
 impl Emitter {
-    fn fail_code(&self, c: &mut Code) {
-        c.call(Helper::Fail.wasm_index());
+    fn helper_index(&self, helper: Helper) -> u32 {
+        self.import_count + helper as u32
+    }
+
+    fn import_index(&self, kind: ImportKind) -> EmitResult<u32> {
+        self.target.import_index(kind)
+    }
+
+    fn fail_code(&self, c: &mut Code, message: &str) -> EmitResult<()> {
+        let (ptr, len) = self.strings.get(message).copied().ok_or_else(|| {
+            WasmEmitError::new(format!(
+                "internal wasm emitter error: failure message {message:?} has no data offset"
+            ))
+        })?;
+        c.i32_const(ptr as i32)
+            .i32_const(len as i32)
+            .call(self.helper_index(Helper::Fail));
         c.unreachable();
+        Ok(())
     }
 
     fn emit_helpers(&mut self) -> EmitResult<()> {
         for ordinal in 0..HELPER_COUNT {
             let helper = helper_from_ordinal(ordinal);
             let (locals, body) = match helper {
-                Helper::Alloc => self.helper_alloc(),
+                Helper::Alloc => self.helper_alloc()?,
                 Helper::BoxNumber => self.helper_box_number(),
                 Helper::BoxBool => self.helper_box_bool(),
                 Helper::BoxText => self.helper_box_text(),
                 Helper::Truthy => self.helper_truthy(),
                 Helper::ToText => self.helper_to_text()?,
                 Helper::ConcatText => self.helper_concat_text(),
-                Helper::PrintText => self.helper_print_text(),
+                Helper::PrintText => self.helper_print_text()?,
                 Helper::SayValue => self.helper_say_or_print(true)?,
                 Helper::PrintValue => self.helper_say_or_print(false)?,
                 Helper::RawEqual => self.helper_raw_equal(),
                 Helper::EqValue => self.helper_eq_ne(false),
                 Helper::NeValue => self.helper_eq_ne(true),
-                Helper::AddValue => self.helper_add(),
-                Helper::SubValue => self.helper_arith(Opcode::Sub),
-                Helper::MulValue => self.helper_arith(Opcode::Mul),
-                Helper::DivValue => self.helper_arith(Opcode::Div),
-                Helper::ModValue => self.helper_arith(Opcode::Mod),
-                Helper::LtValue => self.helper_compare(Opcode::Less),
-                Helper::LeValue => self.helper_compare(Opcode::LessEqual),
-                Helper::GtValue => self.helper_compare(Opcode::Greater),
-                Helper::GeValue => self.helper_compare(Opcode::GreaterEqual),
+                Helper::AddValue => self.helper_add()?,
+                Helper::SubValue => self.helper_arith(Opcode::Sub)?,
+                Helper::MulValue => self.helper_arith(Opcode::Mul)?,
+                Helper::DivValue => self.helper_arith(Opcode::Div)?,
+                Helper::ModValue => self.helper_arith(Opcode::Mod)?,
+                Helper::LtValue => self.helper_compare(Opcode::Less)?,
+                Helper::LeValue => self.helper_compare(Opcode::LessEqual)?,
+                Helper::GtValue => self.helper_compare(Opcode::Greater)?,
+                Helper::GeValue => self.helper_compare(Opcode::GreaterEqual)?,
                 Helper::AndValue => self.helper_logic(false),
                 Helper::OrValue => self.helper_logic(true),
-                Helper::NegValue => self.helper_neg(),
+                Helper::NegValue => self.helper_neg()?,
                 Helper::NotValue => self.helper_not(),
-                Helper::Fail => self.helper_fail(),
-                Helper::ExpectNumber => self.helper_expect_number(),
-                Helper::InitRepeat => self.helper_init_repeat(),
+                Helper::Fail => self.helper_fail()?,
+                Helper::ExpectNumber => self.helper_expect_number()?,
+                Helper::InitRepeat => self.helper_init_repeat()?,
                 Helper::RangeHasNext => self.helper_range_has_next(),
-                Helper::RequireFinite => self.helper_require_finite(),
-                Helper::ExitCode => self.helper_exit_code(),
-                Helper::EnsureBound => self.helper_ensure_bound(),
+                Helper::RequireFinite => self.helper_require_finite()?,
+                Helper::ExitCode => self.helper_exit_code()?,
+                Helper::EnsureBound => self.helper_ensure_bound()?,
                 Helper::WriteU64 => self.helper_write_u64(),
                 Helper::BigZero => self.helper_big_zero(),
                 Helper::BigSetU64 => self.helper_big_set_u64(),
@@ -1068,7 +1182,7 @@ impl Emitter {
         Ok(())
     }
 
-    fn helper_alloc(&self) -> (Vec<(u32, u8)>, Vec<u8>) {
+    fn helper_alloc(&self) -> EmitResult<HelperBody> {
         let mut c = Code::new();
         // param 0 = size; locals 1 = start, 2 = new heap end, 3 = grow result.
         c.global_get(self.heap_global).local_set(1);
@@ -1083,13 +1197,13 @@ impl Emitter {
         // Reject wraparound (new end below start) and the explicit heap
         // ceiling before asking the host to grow memory.
         c.local_get(2).local_get(1).op(0x49).if_();
-        self.fail_code(&mut c);
+        self.fail_code(&mut c, "heap exhausted")?;
         c.end();
         c.local_get(2)
-            .i32_const(MAX_HEAP_BYTES as i32)
+            .i32_const(self.heap_limit as i32)
             .op(0x4b)
             .if_();
-        self.fail_code(&mut c);
+        self.fail_code(&mut c, "heap exhausted")?;
         c.end();
         c.block();
         c.loop_();
@@ -1101,14 +1215,14 @@ impl Emitter {
         c.local_get(3).i32_const(-1).op(0x46).if_();
         // The host refused to grow: fail through the exit import cleanly
         // instead of trapping with `unreachable`.
-        self.fail_code(&mut c);
+        self.fail_code(&mut c, "heap exhausted")?;
         c.end();
         c.br(0);
         c.end();
         c.end();
         c.local_get(2).global_set(self.heap_global);
         c.local_get(1);
-        (vec![(3, I32)], c.bytes)
+        Ok((vec![(3, I32)], c.bytes))
     }
 
     fn helper_big_zero(&self) -> (Vec<(u32, u8)>, Vec<u8>) {
@@ -1135,7 +1249,7 @@ impl Emitter {
     fn helper_big_set_u64(&self) -> (Vec<(u32, u8)>, Vec<u8>) {
         let mut c = Code::new();
         // params 0 = addr, 1 = i64 value.
-        c.local_get(0).call(Helper::BigZero.wasm_index());
+        c.local_get(0).call(self.helper_index(Helper::BigZero));
         c.local_get(0).local_get(1).op(0xa7).i32_store(0);
         c.local_get(0)
             .local_get(1)
@@ -1392,9 +1506,10 @@ impl Emitter {
     fn helper_box_number(&self) -> (Vec<(u32, u8)>, Vec<u8>) {
         let mut c = Code::new();
         // param 0 = f64; local 1 = box pointer.
-        c.local_get(0).call(Helper::RequireFinite.wasm_index());
+        c.local_get(0)
+            .call(self.helper_index(Helper::RequireFinite));
         c.i32_const(16)
-            .call(Helper::Alloc.wasm_index())
+            .call(self.helper_index(Helper::Alloc))
             .local_set(1);
         c.local_get(1).i32_const(1).i32_store(0);
         c.local_get(1).local_get(0).f64_store(8);
@@ -1405,7 +1520,7 @@ impl Emitter {
     fn helper_box_bool(&self) -> (Vec<(u32, u8)>, Vec<u8>) {
         let mut c = Code::new();
         c.i32_const(16)
-            .call(Helper::Alloc.wasm_index())
+            .call(self.helper_index(Helper::Alloc))
             .local_set(1);
         c.local_get(1).i32_const(3).i32_store(0);
         c.local_get(1)
@@ -1421,7 +1536,7 @@ impl Emitter {
         let mut c = Code::new();
         // params 0 = ptr, 1 = len; local 2 = box.
         c.i32_const(16)
-            .call(Helper::Alloc.wasm_index())
+            .call(self.helper_index(Helper::Alloc))
             .local_set(2);
         c.local_get(2).i32_const(2).i32_store(0);
         c.local_get(2).local_get(0).i32_store(4);
@@ -1502,45 +1617,45 @@ impl Emitter {
         let mut c = Code::new();
         c.local_get(0)
             .local_get(1)
-            .call(Helper::RawEqual.wasm_index());
+            .call(self.helper_index(Helper::RawEqual));
         if invert {
             c.op(0x45);
         }
-        c.call(Helper::BoxBool.wasm_index());
+        c.call(self.helper_index(Helper::BoxBool));
         (Vec::new(), c.bytes)
     }
 
-    fn helper_add(&self) -> (Vec<(u32, u8)>, Vec<u8>) {
+    fn helper_add(&self) -> EmitResult<HelperBody> {
         let mut c = Code::new();
         c.local_get(0).i32_load(0).i32_const(1).op(0x46);
         c.local_get(1).i32_load(0).i32_const(1).op(0x46);
         c.op(0x71).if_();
         c.local_get(0).f64_load(8);
         c.local_get(1).f64_load(8);
-        c.op(0xa0).call(Helper::BoxNumber.wasm_index()).ret();
+        c.op(0xa0).call(self.helper_index(Helper::BoxNumber)).ret();
         c.end();
         c.local_get(0).i32_load(0).i32_const(2).op(0x46);
         c.local_get(1).i32_load(0).i32_const(2).op(0x46);
         c.op(0x71).if_();
         c.local_get(0)
             .local_get(1)
-            .call(Helper::ConcatText.wasm_index())
+            .call(self.helper_index(Helper::ConcatText))
             .ret();
         c.end();
-        self.fail_code(&mut c);
-        (Vec::new(), c.bytes)
+        self.fail_code(&mut c, "type mismatch")?;
+        Ok((Vec::new(), c.bytes))
     }
 
-    fn helper_arith(&self, opcode: Opcode) -> (Vec<(u32, u8)>, Vec<u8>) {
+    fn helper_arith(&self, opcode: Opcode) -> EmitResult<HelperBody> {
         let mut c = Code::new();
         c.local_get(0).i32_load(0).i32_const(1).op(0x46);
         c.local_get(1).i32_load(0).i32_const(1).op(0x46);
         c.op(0x71).op(0x45).if_();
-        self.fail_code(&mut c);
+        self.fail_code(&mut c, "type mismatch")?;
         c.end();
         if matches!(opcode, Opcode::Div | Opcode::Mod) {
             c.local_get(1).f64_load(8).f64_const(0.0).op(0x61).if_();
-            self.fail_code(&mut c);
+            self.fail_code(&mut c, "division by zero")?;
             c.end();
         }
         match opcode {
@@ -1570,16 +1685,16 @@ impl Emitter {
                 c.op(0xa1);
             }
         }
-        c.call(Helper::BoxNumber.wasm_index());
-        (Vec::new(), c.bytes)
+        c.call(self.helper_index(Helper::BoxNumber));
+        Ok((Vec::new(), c.bytes))
     }
 
-    fn helper_compare(&self, opcode: Opcode) -> (Vec<(u32, u8)>, Vec<u8>) {
+    fn helper_compare(&self, opcode: Opcode) -> EmitResult<HelperBody> {
         let mut c = Code::new();
         c.local_get(0).i32_load(0).i32_const(1).op(0x46);
         c.local_get(1).i32_load(0).i32_const(1).op(0x46);
         c.op(0x71).op(0x45).if_();
-        self.fail_code(&mut c);
+        self.fail_code(&mut c, "type mismatch")?;
         c.end();
         c.local_get(0).f64_load(8);
         c.local_get(1).f64_load(8);
@@ -1590,20 +1705,20 @@ impl Emitter {
             _ => 0x66,
         };
         c.op(compare_opcode);
-        c.call(Helper::BoxBool.wasm_index());
-        (Vec::new(), c.bytes)
+        c.call(self.helper_index(Helper::BoxBool));
+        Ok((Vec::new(), c.bytes))
     }
 
     fn helper_logic(&self, is_or: bool) -> (Vec<(u32, u8)>, Vec<u8>) {
         let mut c = Code::new();
-        c.local_get(0).call(Helper::Truthy.wasm_index());
-        c.local_get(1).call(Helper::Truthy.wasm_index());
+        c.local_get(0).call(self.helper_index(Helper::Truthy));
+        c.local_get(1).call(self.helper_index(Helper::Truthy));
         c.op(if is_or { 0x72 } else { 0x71 });
-        c.call(Helper::BoxBool.wasm_index());
+        c.call(self.helper_index(Helper::BoxBool));
         (Vec::new(), c.bytes)
     }
 
-    fn helper_neg(&self) -> (Vec<(u32, u8)>, Vec<u8>) {
+    fn helper_neg(&self) -> EmitResult<HelperBody> {
         let mut c = Code::new();
         c.local_get(0)
             .i32_load(0)
@@ -1611,31 +1726,72 @@ impl Emitter {
             .op(0x46)
             .op(0x45)
             .if_();
-        self.fail_code(&mut c);
+        self.fail_code(&mut c, "type mismatch")?;
         c.end();
         c.local_get(0)
             .f64_load(8)
             .op(0x9a)
-            .call(Helper::BoxNumber.wasm_index());
-        (Vec::new(), c.bytes)
+            .call(self.helper_index(Helper::BoxNumber));
+        Ok((Vec::new(), c.bytes))
     }
 
     fn helper_not(&self) -> (Vec<(u32, u8)>, Vec<u8>) {
         let mut c = Code::new();
         c.local_get(0)
-            .call(Helper::Truthy.wasm_index())
+            .call(self.helper_index(Helper::Truthy))
             .op(0x45)
-            .call(Helper::BoxBool.wasm_index());
+            .call(self.helper_index(Helper::BoxBool));
         (Vec::new(), c.bytes)
     }
 
-    fn helper_fail(&self) -> (Vec<(u32, u8)>, Vec<u8>) {
+    fn helper_fail(&self) -> EmitResult<HelperBody> {
         let mut c = Code::new();
-        c.i32_const(1).call(IMPORT_COUNT - 1).unreachable();
-        (Vec::new(), c.bytes)
+        // params 0 ptr, 1 len: write the diagnostic to stderr before exiting.
+        match self.target {
+            WasmTarget::UnknownUnknown => {
+                let error = self.import_index(ImportKind::Error)?;
+                c.local_get(0).local_get(1).call(error).drop_();
+            }
+            WasmTarget::Wasip1 => {
+                let fd_write = self.import_index(ImportKind::FdWrite)?;
+                // Retry partial fd 2 writes until all diagnostic bytes are
+                // written, or until the host reports an error/zero progress;
+                // any such failure still falls through to `proc_exit(1)`.
+                // params 0 cursor, 1 remaining; locals 2 nwritten, 3 errno.
+                c.block();
+                c.loop_();
+                c.local_get(1).i32_const(0).op(0x4c).br_if(1);
+                c.i32_const(ERROR_IOVEC as i32).local_get(0).i32_store(0);
+                c.i32_const(ERROR_IOVEC as i32).local_get(1).i32_store(4);
+                c.i32_const(2)
+                    .i32_const(ERROR_IOVEC as i32)
+                    .i32_const(1)
+                    .i32_const(ERROR_NWRITTEN as i32)
+                    .call(fd_write)
+                    .local_set(3);
+                c.local_get(3).if_();
+                c.br(2);
+                c.end();
+                c.i32_const(ERROR_NWRITTEN as i32).i32_load(0).local_set(2);
+                c.local_get(2).op(0x45).if_();
+                c.br(2);
+                c.end();
+                c.local_get(0).local_get(2).op(0x6a).local_set(0);
+                c.local_get(1).local_get(2).op(0x6b).local_set(1);
+                c.br(0);
+                c.end();
+                c.end();
+            }
+        }
+        let exit = match self.target {
+            WasmTarget::UnknownUnknown => self.import_index(ImportKind::Exit)?,
+            WasmTarget::Wasip1 => self.import_index(ImportKind::ProcExit)?,
+        };
+        c.i32_const(1).call(exit).unreachable();
+        Ok((vec![(2, I32)], c.bytes))
     }
 
-    fn helper_print_text(&self) -> (Vec<(u32, u8)>, Vec<u8>) {
+    fn helper_print_text(&self) -> EmitResult<HelperBody> {
         let mut c = Code::new();
         // Bound total output to the same default budget as the native runtime.
         c.global_get(OUTPUT_BYTES_GLOBAL);
@@ -1646,18 +1802,18 @@ impl Emitter {
         c.i32_const(crate::wasm::MAX_OUTPUT_BYTES as i32);
         c.op(0x4a);
         c.if_();
-        c.call(Helper::Fail.wasm_index());
-        c.unreachable();
+        self.fail_code(&mut c, "output limit exceeded")?;
         c.end();
         match self.target {
             WasmTarget::UnknownUnknown => {
                 // The host print hook returns zero on success and non-zero on
                 // failure, so a failed write is never reported as success.
-                c.local_get(0).local_get(1).call(0).local_set(2);
+                let print = self.import_index(ImportKind::Print)?;
+                c.local_get(0).local_get(1).call(print).local_set(2);
                 c.local_get(2).if_();
-                self.fail_code(&mut c);
+                self.fail_code(&mut c, "output write failed")?;
                 c.end();
-                (vec![(1, I32)], c.bytes)
+                Ok((vec![(1, I32)], c.bytes))
             }
             WasmTarget::Wasip1 => {
                 // WASI fd_write(fd=1, iovec, 1, nwritten), retried until every
@@ -1665,11 +1821,14 @@ impl Emitter {
                 // fails through the host exit import instead of silently
                 // truncating output.
                 //
+                // The iovec/nwritten live in the shared static header scratch
+                // rather than the bump heap, so printing is O(1) heap no
+                // matter how many calls a program makes.
+                //
                 // params 0 ptr, 1 len; locals 2 iovec, 3 remaining, 4 cursor,
                 // 5 errno, 6 nwritten.
-                c.i32_const(16)
-                    .call(Helper::Alloc.wasm_index())
-                    .local_set(2);
+                let fd_write = self.import_index(ImportKind::FdWrite)?;
+                c.i32_const(ERROR_IOVEC as i32).local_set(2);
                 c.local_get(1).local_set(3);
                 c.local_get(0).local_set(4);
                 c.block();
@@ -1682,20 +1841,20 @@ impl Emitter {
                 c.local_get(2);
                 c.i32_const(1);
                 c.local_get(2).i32_const(8).op(0x6a);
-                c.call(0).local_set(5);
+                c.call(fd_write).local_set(5);
                 c.local_get(5).if_();
-                self.fail_code(&mut c);
+                self.fail_code(&mut c, "output write failed")?;
                 c.end();
                 c.local_get(2).i32_load(8).local_set(6);
                 c.local_get(6).op(0x45).if_();
-                self.fail_code(&mut c);
+                self.fail_code(&mut c, "output write failed")?;
                 c.end();
                 c.local_get(4).local_get(6).op(0x6a).local_set(4);
                 c.local_get(3).local_get(6).op(0x6b).local_set(3);
                 c.br(0);
                 c.end();
                 c.end();
-                (vec![(5, I32)], c.bytes)
+                Ok((vec![(5, I32)], c.bytes))
             }
         }
     }
@@ -1704,16 +1863,16 @@ impl Emitter {
         let mut c = Code::new();
         // param 0 = value box; local 1 = text box.
         c.local_get(0)
-            .call(Helper::ToText.wasm_index())
+            .call(self.helper_index(Helper::ToText))
             .local_set(1);
         c.local_get(1).i32_load(4);
         c.local_get(1).i32_load(8);
-        c.call(Helper::PrintText.wasm_index());
+        c.call(self.helper_index(Helper::PrintText));
         if newline {
             let (ptr, len) = self.string_ref("\n")?;
             c.i32_const(ptr as i32)
                 .i32_const(len as i32)
-                .call(Helper::PrintText.wasm_index());
+                .call(self.helper_index(Helper::PrintText));
         }
         Ok((vec![(1, I32)], c.bytes))
     }
@@ -1728,7 +1887,7 @@ impl Emitter {
         c.local_get(3)
             .local_get(5)
             .op(0x6a)
-            .call(Helper::Alloc.wasm_index())
+            .call(self.helper_index(Helper::Alloc))
             .local_set(7);
         c.i32_const(0).local_set(6);
         c.block();
@@ -1755,7 +1914,7 @@ impl Emitter {
         c.end();
         c.local_get(7);
         c.local_get(3).local_get(5).op(0x6a);
-        c.call(Helper::BoxText.wasm_index());
+        c.call(self.helper_index(Helper::BoxText));
         (vec![(6, I32)], c.bytes)
     }
 
@@ -1820,6 +1979,9 @@ impl Emitter {
         let (nothing_ptr, nothing_len) = self.string_ref("nothing")?;
         let (yes_ptr, yes_len) = self.string_ref("yes")?;
         let (no_ptr, no_len) = self.string_ref("no")?;
+        let (nan_ptr, nan_len) = self.string_ref("not a number")?;
+        let (inf_ptr, inf_len) = self.string_ref("infinity")?;
+        let (neg_inf_ptr, neg_inf_len) = self.string_ref("negative infinity")?;
         let mut c = Code::new();
         // param 0 box; locals 1 tag,2 n(f64),3 buf,4 pos,5 len,6 unused,
         // 7 unused,8 intval(i64),9 frac(f64),10 unused,11 unused,12 intpart(f64),
@@ -1873,7 +2035,7 @@ impl Emitter {
         c.local_get(1).i32_const(0).op(0x46).if_();
         c.i32_const(nothing_ptr as i32)
             .i32_const(nothing_len as i32)
-            .call(Helper::BoxText.wasm_index())
+            .call(self.helper_index(Helper::BoxText))
             .ret();
         c.end();
         // text
@@ -1885,24 +2047,46 @@ impl Emitter {
         c.local_get(0).i32_load(4).i32_const(0).op(0x47).if_();
         c.i32_const(yes_ptr as i32)
             .i32_const(yes_len as i32)
-            .call(Helper::BoxText.wasm_index())
+            .call(self.helper_index(Helper::BoxText))
             .ret();
         c.end();
         c.i32_const(no_ptr as i32)
             .i32_const(no_len as i32)
-            .call(Helper::BoxText.wasm_index())
+            .call(self.helper_index(Helper::BoxText))
             .ret();
         c.end();
         // unknown tag: fail
         c.local_get(1).i32_const(1).op(0x46).op(0x45).if_();
-        self.fail_code(&mut c);
+        self.fail_code(&mut c, "unsupported value")?;
         c.end();
 
         c.local_get(0).f64_load(8).local_set(2);
+        // Non-finite numbers render with the same words as `Value`'s Display:
+        // NaN, +infinity and -infinity. Programs cannot compute these through
+        // `Value::number`, but raw constants and boundary callers can carry
+        // them, and they must not fall through into the finite formatter.
+        c.local_get(2).local_get(2).op(0x61).op(0x45).if_();
+        c.i32_const(nan_ptr as i32)
+            .i32_const(nan_len as i32)
+            .call(self.helper_index(Helper::BoxText))
+            .ret();
+        c.end();
+        c.local_get(2).f64_const(f64::INFINITY).op(0x61).if_();
+        c.i32_const(inf_ptr as i32)
+            .i32_const(inf_len as i32)
+            .call(self.helper_index(Helper::BoxText))
+            .ret();
+        c.end();
+        c.local_get(2).f64_const(f64::NEG_INFINITY).op(0x61).if_();
+        c.i32_const(neg_inf_ptr as i32)
+            .i32_const(neg_inf_len as i32)
+            .call(self.helper_index(Helper::BoxText))
+            .ret();
+        c.end();
         // Large enough for the longest shortest-roundtrip decimal output of a
         // subnormal number under 2^63 (sign + "0." + 323 zeros + 17 digits).
         c.i32_const(512)
-            .call(Helper::Alloc.wasm_index())
+            .call(self.helper_index(Helper::Alloc))
             .local_set(3);
 
         // Whole numbers within the exact integer range.
@@ -1922,11 +2106,11 @@ impl Emitter {
         c.local_get(2).op(0xb0).local_set(8);
         c.local_get(8);
         c.local_get(3).local_get(4).op(0x6a);
-        c.call(Helper::WriteU64.wasm_index()).local_set(5);
+        c.call(self.helper_index(Helper::WriteU64)).local_set(5);
         c.local_get(4).local_get(5).op(0x6a).local_set(4);
         c.local_get(3)
             .local_get(4)
-            .call(Helper::BoxText.wasm_index())
+            .call(self.helper_index(Helper::BoxText))
             .ret();
         c.end();
 
@@ -1954,10 +2138,10 @@ impl Emitter {
         c.local_get(12).op(0xb0).local_set(8);
         c.local_get(8);
         c.local_get(3).local_get(4).op(0x6a);
-        c.call(Helper::WriteU64.wasm_index()).local_set(5);
+        c.call(self.helper_index(Helper::WriteU64)).local_set(5);
         c.local_get(4).local_get(5).op(0x6a).local_set(4);
         c.else_();
-        self.fail_code(&mut c);
+        self.fail_code(&mut c, "number out of range")?;
         c.end();
 
         c.local_get(2).local_get(12).op(0xa1).local_set(9);
@@ -2004,7 +2188,7 @@ impl Emitter {
         c.end();
         c.i32_const(sd)
             .local_get(L_TMP64)
-            .call(Helper::BigSetU64.wasm_index());
+            .call(self.helper_index(Helper::BigSetU64));
 
         // Generate exact fractional digits until the dyadic expansion
         // terminates or we have 18 significant digits plus the tail flag.
@@ -2022,7 +2206,7 @@ impl Emitter {
             .br_if(1);
         c.i32_const(sd)
             .i32_const(10)
-            .call(Helper::BigMulSmall.wasm_index());
+            .call(self.helper_index(Helper::BigMulSmall));
         c.local_get(L_K).i32_const(5).op(0x76).local_set(L_Q);
         c.local_get(L_K).i32_const(31).op(0x71).local_set(L_BIT);
         c.local_get(L_BIT).op(0x45).if_();
@@ -2118,7 +2302,9 @@ impl Emitter {
             .local_get(L_DIGIT)
             .i32_store8(0);
         c.local_get(L_GEN).i32_const(1).op(0x6a).local_set(L_GEN);
-        c.i32_const(sd).call(Helper::BigIsZero.wasm_index()).if_();
+        c.i32_const(sd)
+            .call(self.helper_index(Helper::BigIsZero))
+            .if_();
         c.i32_const(0).local_set(L_REM);
         c.br(2);
         c.else_();
@@ -2194,10 +2380,10 @@ impl Emitter {
 
         c.i32_const(slr)
             .local_get(L_BLOW)
-            .call(Helper::BigSetU64.wasm_index());
+            .call(self.helper_index(Helper::BigSetU64));
         c.i32_const(sur)
             .local_get(L_BUP)
-            .call(Helper::BigSetU64.wasm_index());
+            .call(self.helper_index(Helper::BigSetU64));
         // Right-hand comparison operands start at 10^(lead + 1).
         c.i32_const(0).local_set(L_IDX);
         c.block();
@@ -2210,10 +2396,10 @@ impl Emitter {
             .br_if(1);
         c.i32_const(slr)
             .i32_const(10)
-            .call(Helper::BigMulSmall.wasm_index());
+            .call(self.helper_index(Helper::BigMulSmall));
         c.i32_const(sur)
             .i32_const(10)
-            .call(Helper::BigMulSmall.wasm_index());
+            .call(self.helper_index(Helper::BigMulSmall));
         c.local_get(L_IDX).i32_const(1).op(0x6a).local_set(L_IDX);
         c.br(0);
         c.end();
@@ -2333,20 +2519,20 @@ impl Emitter {
         // Build D = candint followed by the f fractional digits.
         c.i32_const(sd)
             .local_get(L_CANDINT)
-            .call(Helper::BigSetU64.wasm_index());
+            .call(self.helper_index(Helper::BigSetU64));
         c.i32_const(0).local_set(L_IDX);
         c.block();
         c.loop_();
         c.local_get(L_IDX).local_get(L_F).op(0x4f).br_if(1);
         c.i32_const(sd)
             .i32_const(10)
-            .call(Helper::BigMulSmall.wasm_index());
+            .call(self.helper_index(Helper::BigMulSmall));
         c.i32_const(sd)
             .i32_const(sr)
             .local_get(L_IDX)
             .op(0x6a)
             .i32_load8_u(0)
-            .call(Helper::BigAddSmall.wasm_index());
+            .call(self.helper_index(Helper::BigAddSmall));
         c.local_get(L_IDX).i32_const(1).op(0x6a).local_set(L_IDX);
         c.br(0);
         c.end();
@@ -2359,10 +2545,10 @@ impl Emitter {
         c.i32_const(sl)
             .i32_const(sd)
             .local_get(L_KLOW)
-            .call(Helper::BigShiftCopy.wasm_index());
+            .call(self.helper_index(Helper::BigShiftCopy));
         c.i32_const(sl)
             .i32_const(slr)
-            .call(Helper::BigCmp.wasm_index())
+            .call(self.helper_index(Helper::BigCmp))
             .local_set(L_CMP);
         c.else_();
         c.i32_const(sl)
@@ -2370,10 +2556,10 @@ impl Emitter {
             .i32_const(0)
             .local_get(L_KLOW)
             .op(0x6b)
-            .call(Helper::BigShiftCopy.wasm_index());
+            .call(self.helper_index(Helper::BigShiftCopy));
         c.i32_const(sd)
             .i32_const(sl)
-            .call(Helper::BigCmp.wasm_index())
+            .call(self.helper_index(Helper::BigCmp))
             .local_set(L_CMP);
         c.end();
         c.local_get(L_CMP).i32_const(0).op(0x4a).if_();
@@ -2391,10 +2577,10 @@ impl Emitter {
         c.i32_const(sl)
             .i32_const(sd)
             .local_get(L_KUP)
-            .call(Helper::BigShiftCopy.wasm_index());
+            .call(self.helper_index(Helper::BigShiftCopy));
         c.i32_const(sl)
             .i32_const(sur)
-            .call(Helper::BigCmp.wasm_index())
+            .call(self.helper_index(Helper::BigCmp))
             .local_set(L_CMP);
         c.else_();
         c.i32_const(sl)
@@ -2402,10 +2588,10 @@ impl Emitter {
             .i32_const(0)
             .local_get(L_KUP)
             .op(0x6b)
-            .call(Helper::BigShiftCopy.wasm_index());
+            .call(self.helper_index(Helper::BigShiftCopy));
         c.i32_const(sd)
             .i32_const(sl)
-            .call(Helper::BigCmp.wasm_index())
+            .call(self.helper_index(Helper::BigCmp))
             .local_set(L_CMP);
         c.end();
         c.local_get(L_CMP).i32_const(0).op(0x48).if_();
@@ -2425,10 +2611,10 @@ impl Emitter {
         c.local_get(L_P).local_get(L_PMAX).op(0x48).if_();
         c.i32_const(slr)
             .i32_const(10)
-            .call(Helper::BigMulSmall.wasm_index());
+            .call(self.helper_index(Helper::BigMulSmall));
         c.i32_const(sur)
             .i32_const(10)
-            .call(Helper::BigMulSmall.wasm_index());
+            .call(self.helper_index(Helper::BigMulSmall));
         c.end();
         c.end();
         c.local_get(L_P).i32_const(1).op(0x6a).local_set(L_P);
@@ -2436,7 +2622,7 @@ impl Emitter {
         c.end();
         c.end();
         c.local_get(L_FOUND).op(0x45).if_();
-        self.fail_code(&mut c);
+        self.fail_code(&mut c, "number formatting failed")?;
         c.end();
 
         // Trim trailing fractional zeros and emit the decimal point only when a
@@ -2488,20 +2674,20 @@ impl Emitter {
         c.end();
         c.local_get(3)
             .local_get(4)
-            .call(Helper::BoxText.wasm_index());
+            .call(self.helper_index(Helper::BoxText));
         Ok((locals, c.bytes))
     }
 
-    fn helper_expect_number(&self) -> (Vec<(u32, u8)>, Vec<u8>) {
+    fn helper_expect_number(&self) -> EmitResult<HelperBody> {
         let mut c = Code::new();
         c.local_get(0).i32_load(0).i32_const(1).op(0x47).if_();
-        self.fail_code(&mut c);
+        self.fail_code(&mut c, "type mismatch")?;
         c.end();
         c.local_get(0).f64_load(8);
-        (Vec::new(), c.bytes)
+        Ok((Vec::new(), c.bytes))
     }
 
-    fn helper_init_repeat(&self) -> (Vec<(u32, u8)>, Vec<u8>) {
+    fn helper_init_repeat(&self) -> EmitResult<HelperBody> {
         let mut c = Code::new();
         // param 0 box; local 1 f64 count.
         // A non-number count runs zero turns, matching
@@ -2510,6 +2696,11 @@ impl Emitter {
         c.i64_const(0).ret();
         c.end();
         c.local_get(0).f64_load(8).op(0x9d).local_set(1);
+        // Reject NaN and +/-infinity before truncation and the sign/range
+        // comparisons, matching `expect_repeat_count` -> `finite_number`.
+        // Without this a NaN would reach the trapping `i64.trunc_f64_s`.
+        c.local_get(1)
+            .call(self.helper_index(Helper::RequireFinite));
         c.local_get(1).f64_const(0.0).op(0x65).if_();
         c.i64_const(0).ret();
         c.end();
@@ -2520,7 +2711,7 @@ impl Emitter {
         c.i64_const(i64::MAX).ret();
         c.end();
         c.local_get(1).op(0xb0);
-        (vec![(1, F64)], c.bytes)
+        Ok((vec![(1, F64)], c.bytes))
     }
 
     fn helper_range_has_next(&self) -> (Vec<(u32, u8)>, Vec<u8>) {
@@ -2535,7 +2726,7 @@ impl Emitter {
         (Vec::new(), c.bytes)
     }
 
-    fn helper_require_finite(&self) -> (Vec<(u32, u8)>, Vec<u8>) {
+    fn helper_require_finite(&self) -> EmitResult<HelperBody> {
         let mut c = Code::new();
         c.local_get(0)
             .op(0x99)
@@ -2543,38 +2734,48 @@ impl Emitter {
             .op(0x63)
             .op(0x45)
             .if_();
-        self.fail_code(&mut c);
+        self.fail_code(&mut c, "number is not a finite number")?;
         c.end();
-        (Vec::new(), c.bytes)
+        Ok((Vec::new(), c.bytes))
     }
 
-    fn helper_exit_code(&self) -> (Vec<(u32, u8)>, Vec<u8>) {
+    fn helper_exit_code(&self) -> EmitResult<HelperBody> {
         let mut c = Code::new();
         // param 0 box; local 1 f64 n.
         c.local_get(0).i32_load(0).i32_const(1).op(0x47).if_();
-        self.fail_code(&mut c);
+        self.fail_code(&mut c, "sys.exit requires a number")?;
         c.end();
         c.local_get(0).f64_load(8).local_set(1);
+        // Reject NaN and +/-infinity exactly as `helper_require_finite` does.
+        c.local_get(1)
+            .op(0x99)
+            .f64_const(f64::INFINITY)
+            .op(0x63)
+            .op(0x45)
+            .if_();
+        self.fail_code(&mut c, "sys.exit requires a finite number")?;
+        c.end();
+        // `sys.exit` accepts only whole-number statuses, matching the runtime.
         c.local_get(1).local_get(1).op(0x9d).op(0x61).op(0x45).if_();
-        self.fail_code(&mut c);
+        self.fail_code(&mut c, "sys.exit requires a whole number")?;
         c.end();
         c.local_get(1).f64_const(-2_147_483_648.0).op(0x63).if_();
-        self.fail_code(&mut c);
+        self.fail_code(&mut c, "sys.exit code out of range")?;
         c.end();
         c.local_get(1).f64_const(2_147_483_647.0).op(0x64).if_();
-        self.fail_code(&mut c);
+        self.fail_code(&mut c, "sys.exit code out of range")?;
         c.end();
         c.local_get(1).op(0xaa);
-        (vec![(1, F64)], c.bytes)
+        Ok((vec![(1, F64)], c.bytes))
     }
 
-    fn helper_ensure_bound(&self) -> (Vec<(u32, u8)>, Vec<u8>) {
+    fn helper_ensure_bound(&self) -> EmitResult<HelperBody> {
         let mut c = Code::new();
         c.local_get(0).i32_load(0).i32_const(4).op(0x46).if_();
-        self.fail_code(&mut c);
+        self.fail_code(&mut c, "uninitialized variable")?;
         c.end();
         c.local_get(0);
-        (Vec::new(), c.bytes)
+        Ok((Vec::new(), c.bytes))
     }
 }
 
@@ -3156,12 +3357,12 @@ impl Emitter {
 
         let mut wrapper = Code::new();
         wrapper.call(self.main_internal_idx);
-        self.funcs[(self.main_wrapper_idx - IMPORT_COUNT) as usize].body = wrapper.bytes;
+        self.funcs[(self.main_wrapper_idx - self.import_count) as usize].body = wrapper.bytes;
 
         let mut start = Code::new();
         start.call(self.main_wrapper_idx);
         start.drop_();
-        self.funcs[(self.start_wrapper_idx - IMPORT_COUNT) as usize].body = start.bytes;
+        self.funcs[(self.start_wrapper_idx - self.import_count) as usize].body = start.bytes;
         Ok(())
     }
 
@@ -3173,7 +3374,7 @@ impl Emitter {
         let is_function = block.kind == BlockKind::Function;
         let mut c = Code::new();
         if is_function {
-            self.emit_enter_call(&mut c);
+            self.emit_enter_call(&mut c)?;
         }
         c.i32_const(0).local_set(plan.pc_local);
         c.loop_();
@@ -3197,7 +3398,7 @@ impl Emitter {
         Ok(c.bytes)
     }
 
-    fn emit_enter_call(&self, c: &mut Code) {
+    fn emit_enter_call(&self, c: &mut Code) -> EmitResult<()> {
         // `0x4e` is `i32.ge_s`: fail once the active depth is already at the
         // cap, then increment. The tree-walking interpreter and bytecode VM
         // charge only user-function calls (`call_depth >= max_call_depth`
@@ -3208,13 +3409,13 @@ impl Emitter {
         c.i32_const(crate::MAX_CALL_DEPTH as i32);
         c.op(0x4e);
         c.if_();
-        c.call(Helper::Fail.wasm_index());
-        c.unreachable();
+        self.fail_code(c, "call depth exceeded")?;
         c.end();
         c.global_get(CALL_DEPTH_GLOBAL);
         c.i32_const(1);
         c.op(0x6a);
         c.global_set(CALL_DEPTH_GLOBAL);
+        Ok(())
     }
 
     fn emit_leave_call(&self, c: &mut Code) {
@@ -3224,7 +3425,7 @@ impl Emitter {
         c.global_set(CALL_DEPTH_GLOBAL);
     }
 
-    fn emit_charge_iteration(&self, c: &mut Code, counter: u32) {
+    fn emit_charge_iteration(&self, c: &mut Code, counter: u32) -> EmitResult<()> {
         // `0x4e` is `i32.ge_s`: fail once the counter already reached the cap,
         // then increment, matching `charge_iteration`/`charge_loop`'s `>=`
         // check so exactly `MAX_ITERATIONS` turns are permitted.
@@ -3232,13 +3433,13 @@ impl Emitter {
         c.i32_const(crate::MAX_ITERATIONS as i32);
         c.op(0x4e);
         c.if_();
-        c.call(Helper::Fail.wasm_index());
-        c.unreachable();
+        self.fail_code(c, "iteration guard exceeded")?;
         c.end();
         c.local_get(counter);
         c.i32_const(1);
         c.op(0x6a);
         c.local_set(counter);
+        Ok(())
     }
 
     fn stack_local(plan: &BlockPlan, offset: u32) -> u32 {
@@ -3264,7 +3465,7 @@ impl Emitter {
         match op {
             Opcode::Nop | Opcode::Pop => {
                 if let Some(loop_index) = self.repeat_until_loop_at_top(plan, block, pc) {
-                    self.emit_charge_iteration(c, plan.loops[loop_index].iterations_local);
+                    self.emit_charge_iteration(c, plan.loops[loop_index].iterations_local)?;
                 }
                 self.set_pc_and_loop(c, plan, next_pc);
             }
@@ -3292,7 +3493,8 @@ impl Emitter {
                         c.local_get(index);
                     }
                     NameLocation::Global(index) => {
-                        c.global_get(index).call(Helper::EnsureBound.wasm_index());
+                        c.global_get(index)
+                            .call(self.helper_index(Helper::EnsureBound));
                     }
                 }
                 c.local_set(Self::stack_local(plan, depth));
@@ -3333,9 +3535,9 @@ impl Emitter {
             Opcode::Say | Opcode::Print => {
                 c.local_get(Self::stack_local(plan, depth - 1));
                 c.call(if op == Opcode::Say {
-                    Helper::SayValue.wasm_index()
+                    self.helper_index(Helper::SayValue)
                 } else {
-                    Helper::PrintValue.wasm_index()
+                    self.helper_index(Helper::PrintValue)
                 });
                 self.set_pc_and_loop(c, plan, next_pc);
             }
@@ -3345,19 +3547,19 @@ impl Emitter {
                     let (ptr, len) = self.string_ref("")?;
                     c.i32_const(ptr as i32)
                         .i32_const(len as i32)
-                        .call(Helper::BoxText.wasm_index())
+                        .call(self.helper_index(Helper::BoxText))
                         .local_set(Self::stack_local(plan, depth));
                 } else {
                     for part in 0..count {
                         if part == 0 {
                             c.local_get(Self::stack_local(plan, depth - count));
-                            c.call(Helper::ToText.wasm_index());
+                            c.call(self.helper_index(Helper::ToText));
                             c.local_set(plan.tmp_i32[0]);
                         } else {
                             c.local_get(plan.tmp_i32[0]);
                             c.local_get(Self::stack_local(plan, depth - count + part));
-                            c.call(Helper::ToText.wasm_index());
-                            c.call(Helper::ConcatText.wasm_index());
+                            c.call(self.helper_index(Helper::ToText));
+                            c.call(self.helper_index(Helper::ConcatText));
                             c.local_set(plan.tmp_i32[0]);
                         }
                     }
@@ -3398,16 +3600,16 @@ impl Emitter {
                 };
                 c.local_get(Self::stack_local(plan, depth - 2));
                 c.local_get(Self::stack_local(plan, depth - 1));
-                c.call(helper.wasm_index());
+                c.call(self.helper_index(helper));
                 c.local_set(Self::stack_local(plan, depth - 2));
                 self.set_pc_and_loop(c, plan, next_pc);
             }
             Opcode::Neg | Opcode::Not => {
                 c.local_get(Self::stack_local(plan, depth - 1));
                 c.call(if op == Opcode::Neg {
-                    Helper::NegValue.wasm_index()
+                    self.helper_index(Helper::NegValue)
                 } else {
-                    Helper::NotValue.wasm_index()
+                    self.helper_index(Helper::NotValue)
                 });
                 c.local_set(Self::stack_local(plan, depth - 1));
                 self.set_pc_and_loop(c, plan, next_pc);
@@ -3423,7 +3625,7 @@ impl Emitter {
                 for argument in 0..arg_count {
                     c.local_get(Self::stack_local(plan, depth - arg_count + argument));
                 }
-                c.call(user_wasm_index(ordinal));
+                c.call(user_wasm_index(self.import_count, ordinal));
                 c.local_set(Self::stack_local(plan, depth - arg_count));
                 self.set_pc_and_loop(c, plan, next_pc);
             }
@@ -3434,9 +3636,13 @@ impl Emitter {
                         "WebAssembly emitter does not support bytecode opcode CALL_METHOD '{dotted}'"
                     )));
                 }
+                let exit_import = match self.target {
+                    WasmTarget::UnknownUnknown => self.import_index(ImportKind::Exit)?,
+                    WasmTarget::Wasip1 => self.import_index(ImportKind::ProcExit)?,
+                };
                 c.local_get(Self::stack_local(plan, depth - 1));
-                c.call(Helper::ExitCode.wasm_index());
-                c.call(1);
+                c.call(self.helper_index(Helper::ExitCode));
+                c.call(exit_import);
                 c.unreachable();
             }
             Opcode::Return => {
@@ -3465,13 +3671,13 @@ impl Emitter {
             }
             Opcode::JumpIfFalse => {
                 c.local_get(Self::stack_local(plan, depth - 1));
-                c.call(Helper::Truthy.wasm_index());
+                c.call(self.helper_index(Helper::Truthy));
                 if let Some(loop_index) =
                     self.while_condition_loop(plan, block, pc, instruction.arg)
                 {
                     let counter = plan.loops[loop_index].iterations_local;
                     c.if_();
-                    self.emit_charge_iteration(c, counter);
+                    self.emit_charge_iteration(c, counter)?;
                     c.i32_const(next_pc as i32).local_set(plan.pc_local);
                     c.else_();
                     c.i32_const(0).local_set(counter);
@@ -3513,7 +3719,7 @@ impl Emitter {
                         WasmEmitError::new("repeat loop is missing its counter local")
                     })?;
                     c.local_get(Self::stack_local(plan, depth - 1));
-                    c.call(Helper::InitRepeat.wasm_index());
+                    c.call(self.helper_index(Helper::InitRepeat));
                     c.local_set(remaining);
                 } else {
                     let current = lp.current_local.ok_or_else(|| {
@@ -3527,21 +3733,21 @@ impl Emitter {
                     })?;
                     if instruction.aux == 2 {
                         c.local_get(Self::stack_local(plan, depth - 2));
-                        c.call(Helper::ExpectNumber.wasm_index());
+                        c.call(self.helper_index(Helper::ExpectNumber));
                         c.local_set(current);
                         c.local_get(Self::stack_local(plan, depth - 1));
-                        c.call(Helper::ExpectNumber.wasm_index());
+                        c.call(self.helper_index(Helper::ExpectNumber));
                         c.local_set(end);
                         c.f64_const(1.0).local_set(step_local);
                     } else {
                         c.local_get(Self::stack_local(plan, depth - 3));
-                        c.call(Helper::ExpectNumber.wasm_index());
+                        c.call(self.helper_index(Helper::ExpectNumber));
                         c.local_set(current);
                         c.local_get(Self::stack_local(plan, depth - 2));
-                        c.call(Helper::ExpectNumber.wasm_index());
+                        c.call(self.helper_index(Helper::ExpectNumber));
                         c.local_set(end);
                         c.local_get(Self::stack_local(plan, depth - 1));
-                        c.call(Helper::ExpectNumber.wasm_index());
+                        c.call(self.helper_index(Helper::ExpectNumber));
                         c.local_set(step_local);
                     }
                 }
@@ -3648,7 +3854,7 @@ impl Emitter {
             c.i64_const(0);
             c.op(0x55);
             c.if_();
-            self.emit_charge_iteration(c, lp.iterations_local);
+            self.emit_charge_iteration(c, lp.iterations_local)?;
             c.local_get(remaining);
             c.i64_const(1);
             c.op(0x7d);
@@ -3672,18 +3878,18 @@ impl Emitter {
             c.local_get(current);
             c.local_get(end);
             c.local_get(step);
-            c.call(Helper::RangeHasNext.wasm_index());
+            c.call(self.helper_index(Helper::RangeHasNext));
             c.if_();
-            self.emit_charge_iteration(c, lp.iterations_local);
+            self.emit_charge_iteration(c, lp.iterations_local)?;
             c.local_get(current);
-            c.call(Helper::BoxNumber.wasm_index());
+            c.call(self.helper_index(Helper::BoxNumber));
             c.local_set(var_local);
             c.local_get(current);
             c.local_get(step);
             c.op(0xa0);
             c.local_set(current);
             c.local_get(current);
-            c.call(Helper::RequireFinite.wasm_index());
+            c.call(self.helper_index(Helper::RequireFinite));
             c.i32_const(next_pc as i32).local_set(plan.pc_local);
             c.else_();
             c.i32_const(exit as i32).local_set(plan.pc_local);

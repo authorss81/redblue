@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use redblue::bytecode::vm::BytecodeVm;
 use redblue::bytecode::wasm_emit::{emit, WasmTarget};
-use redblue::bytecode::{compile_source, Block, BlockKind, Chunk, Instruction, Opcode};
+use redblue::bytecode::{compile_source, Block, BlockKind, Chunk, Constant, Instruction, Opcode};
 use redblue::{run_isolated_with_depth, MAX_CALL_DEPTH};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -119,11 +119,7 @@ fn write_temp_wasm(wasm: &[u8]) -> PathBuf {
     path
 }
 
-fn run_unknown(wasm: &[u8]) -> (String, i32) {
-    run_unknown_print_status(wasm, 0)
-}
-
-fn run_unknown_print_status(wasm: &[u8], print_status: i32) -> (String, i32) {
+fn run_unknown_capture(wasm: &[u8], print_status: i32) -> (String, String, i32) {
     let path = write_temp_wasm(wasm);
     let script = r#"
 const fs = require('fs');
@@ -131,14 +127,22 @@ const bytes = fs.readFileSync(process.argv[1]);
 if (!WebAssembly.validate(bytes)) { console.error('INVALID'); process.exit(125); }
 class Exit extends Error { constructor(code) { super('exit'); this.code = code; } }
 let output = '';
+let errorOutput = '';
 let code = 0;
 let instance;
 instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
   env: {
     print(ptr, len) {
-      const mem = new Uint8Array(instance.exports.memory.buffer);
-      output += new TextDecoder().decode(mem.slice(ptr, ptr + len));
+      if (__PRINT_STATUS__ === 0) {
+        const mem = new Uint8Array(instance.exports.memory.buffer);
+        output += new TextDecoder().decode(mem.slice(ptr, ptr + len));
+      }
       return __PRINT_STATUS__;
+    },
+    error(ptr, len) {
+      const mem = new Uint8Array(instance.exports.memory.buffer);
+      errorOutput += new TextDecoder().decode(mem.slice(ptr, ptr + len));
+      return 0;
     },
     exit(c) { throw new Exit(c); }
   }
@@ -147,9 +151,10 @@ try {
   instance.exports.main();
 } catch (e) {
   if (e instanceof Exit) code = e.code;
-  else throw e;
+  else { console.error('MODULE_TRAP:' + e); process.exit(126); }
 }
 process.stdout.write(output);
+process.stderr.write(errorOutput);
 process.exitCode = code;
 "#
     .replace("__PRINT_STATUS__", &print_status.to_string());
@@ -166,17 +171,27 @@ process.exitCode = code;
         "node rejected the emitted module as invalid WebAssembly"
     );
     assert!(
+        !stderr.contains("MODULE_TRAP"),
+        "node reported a trap instead of a host failure: {stderr}"
+    );
+    assert!(
         output.status.code().is_some(),
         "node was terminated by a signal: {stderr}"
     );
-    assert!(stderr.is_empty(), "node reported an error: {stderr}");
     (
         String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr.into_owned(),
         output.status.code().unwrap_or(0),
     )
 }
 
-fn run_wasip1(wasm: &[u8]) -> (String, i32) {
+fn run_unknown(wasm: &[u8]) -> (String, i32) {
+    let (out, err, code) = run_unknown_capture(wasm, 0);
+    assert!(err.is_empty(), "unexpected module stderr: {err}");
+    (out, code)
+}
+
+fn run_wasip1_capture(wasm: &[u8]) -> (String, String, i32) {
     let path = write_temp_wasm(wasm);
     let script = r#"
 const fs = require('fs');
@@ -205,16 +220,22 @@ process.exitCode = wasi.start(instance);
         output.status.code().is_some(),
         "node was terminated by a signal: {stderr}"
     );
-    assert!(stderr.is_empty(), "node reported an error: {stderr}");
     (
         String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr.into_owned(),
         output.status.code().unwrap_or(0),
     )
 }
 
+fn run_wasip1(wasm: &[u8]) -> (String, i32) {
+    let (out, err, code) = run_wasip1_capture(wasm);
+    assert!(err.is_empty(), "unexpected module stderr: {err}");
+    (out, code)
+}
+
 /// Runs a WASI preview-1 module against a small JS mock host so tests can
 /// force short writes and a failing `fd_write` errno deterministically.
-fn run_wasip1_mock(wasm: &[u8], partial: bool, fail_writes: bool) -> (String, i32) {
+fn run_wasip1_mock(wasm: &[u8], partial: bool, fail_writes: bool) -> (String, String, i32) {
     let path = write_temp_wasm(wasm);
     let script = r#"
 const fs = require('fs');
@@ -222,21 +243,24 @@ const bytes = fs.readFileSync(process.argv[1]);
 if (!WebAssembly.validate(bytes)) { console.error('INVALID'); process.exit(125); }
 class Exit extends Error { constructor(code) { super('exit'); this.code = code; } }
 let output = '';
+let errorOutput = '';
 let code = 0;
 const state = { memory: null };
 const decoder = new TextDecoder();
 const imports = {
   wasi_snapshot_preview1: {
     fd_write(fd, iovs, iovsLen, nwrittenPtr) {
-      if (__FAIL_WRITES__) return 5;
+      if (__FAIL_WRITES__ && fd === 1) return 5;
       const view = new DataView(state.memory.buffer);
       let total = 0;
       for (let i = 0; i < iovsLen; i += 1) {
         const ptr = view.getUint32(iovs + i * 8, true);
         const len = view.getUint32(iovs + i * 8 + 4, true);
-        const cap = __PARTIAL__ ? Math.min(len, 2) : len;
+        const cap = (__PARTIAL__ && (fd === 1 || fd === 2)) ? Math.min(len, 2) : len;
         if (cap > 0) {
-          output += decoder.decode(new Uint8Array(state.memory.buffer, ptr, cap));
+          const text = decoder.decode(new Uint8Array(state.memory.buffer, ptr, cap));
+          if (fd === 1) output += text;
+          else if (fd === 2) errorOutput += text;
         }
         total += cap;
         if (cap < len) break;
@@ -256,6 +280,7 @@ try {
   else throw e;
 }
 process.stdout.write(output);
+process.stderr.write(errorOutput);
 process.exitCode = code;
 "#
     .replace("__PARTIAL__", if partial { "true" } else { "false" })
@@ -279,9 +304,9 @@ process.exitCode = code;
         output.status.code().is_some(),
         "node was terminated by a signal: {stderr}"
     );
-    assert!(stderr.is_empty(), "node reported an error: {stderr}");
     (
         String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr.into_owned(),
         output.status.code().unwrap_or(0),
     )
 }
@@ -315,6 +340,7 @@ fn edge_wasm_emitter_header_sections_imports_and_determinism() {
                 assert!(text.contains("env"), "env import module missing");
                 assert!(text.contains("print"), "env.print import missing");
                 assert!(text.contains("exit"), "env.exit import missing");
+                assert!(text.contains("error"), "env.error import missing");
             }
             WasmTarget::Wasip1 => {
                 assert!(
@@ -459,7 +485,7 @@ fn edge_wasm_emitter_call_depth_boundary_matches_other_engines() {
 
         let wasm = emit(&chunk, WasmTarget::UnknownUnknown).expect("module must emit");
         parse_sections(&wasm);
-        let (out, code) = run_unknown(&wasm);
+        let (out, err, code) = run_unknown_capture(&wasm, 0);
 
         if legal {
             assert_eq!(
@@ -477,6 +503,7 @@ fn edge_wasm_emitter_call_depth_boundary_matches_other_engines() {
                 ("", 0),
                 "wasm must admit exactly MAX_CALL_DEPTH active function frames"
             );
+            assert!(err.is_empty(), "successful run wrote stderr: {err}");
         } else {
             assert!(
                 matches!(
@@ -496,6 +523,10 @@ fn edge_wasm_emitter_call_depth_boundary_matches_other_engines() {
                 (out.as_str(), code),
                 ("", 1),
                 "wasm must reject MAX_CALL_DEPTH + 1 active function frames"
+            );
+            assert!(
+                err.contains("call depth exceeded"),
+                "call-depth failure must report a diagnostic on stderr: {err:?}"
             );
         }
     }
@@ -528,7 +559,7 @@ const fs = require('fs');
 const bytes = fs.readFileSync(process.argv[1]);
 if (!WebAssembly.validate(bytes)) { console.error('INVALID'); process.exit(125); }
 const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
-  env: { print() {}, exit(code) { throw new Error('exit ' + code); } }
+  env: { print() {}, error() {}, exit(code) { throw new Error('exit ' + code); } }
 });
 const ptr = instance.exports.answer();
 const view = new DataView(instance.exports.memory.buffer);
@@ -665,35 +696,55 @@ fn edge_wasm_emitter_arithmetic_recursion_loops_and_exit_code_execute() {
         ("bye\n", 7),
         "say output must flush before sys.exit code"
     );
-    let (out, code) = run_unknown(&type_error_wasm);
+    let (out, err, code) = run_unknown_capture(&type_error_wasm, 0);
     assert_eq!(
         (out.as_str(), code),
         ("", 1),
         "a scalar type mismatch must fail through the host exit import"
     );
-    let (out, code) = run_unknown(&divide_by_zero_wasm);
+    assert!(
+        err.contains("type mismatch"),
+        "type mismatch must report a diagnostic on stderr: {err:?}"
+    );
+    let (out, err, code) = run_unknown_capture(&divide_by_zero_wasm, 0);
     assert_eq!(
         (out.as_str(), code),
         ("", 1),
         "division by zero must fail through the host exit import"
     );
-    let (out, code) = run_unknown(&recursion_limit_wasm);
+    assert!(
+        err.contains("division by zero"),
+        "division by zero must report a diagnostic on stderr: {err:?}"
+    );
+    let (out, err, code) = run_unknown_capture(&recursion_limit_wasm, 0);
     assert_eq!(
         (out.as_str(), code),
         ("", 1),
         "unbounded recursion must stop cleanly at the call-depth guard"
     );
-    let (out, code) = run_unknown(&iteration_limit_wasm);
+    assert!(
+        err.contains("call depth exceeded"),
+        "call-depth failure must report a diagnostic on stderr: {err:?}"
+    );
+    let (out, err, code) = run_unknown_capture(&iteration_limit_wasm, 0);
     assert_eq!(
         (out.as_str(), code),
         ("", 1),
         "a loop past the iteration guard must fail before printing"
     );
-    let (out, code) = run_unknown(&over_output_limit_wasm);
+    assert!(
+        err.contains("iteration guard exceeded"),
+        "iteration guard failure must report a diagnostic on stderr: {err:?}"
+    );
+    let (out, err, code) = run_unknown_capture(&over_output_limit_wasm, 0);
     assert_eq!(
         (out.as_str(), code),
         ("", 1),
         "output past the shared byte budget must be refused before printing"
+    );
+    assert!(
+        err.contains("output limit exceeded"),
+        "output limit failure must report a diagnostic on stderr: {err:?}"
     );
 
     let wasi_exit = emit_wasm(exit, WasmTarget::Wasip1);
@@ -702,6 +753,17 @@ fn edge_wasm_emitter_arithmetic_recursion_loops_and_exit_code_execute() {
         (out.as_str(), code),
         ("bye\n", 7),
         "wasip1 proc_exit must carry the exit code"
+    );
+    let wasi_div_zero = emit_wasm(divide_by_zero, WasmTarget::Wasip1);
+    let (out, err, code) = run_wasip1_capture(&wasi_div_zero);
+    assert_eq!(
+        (out.as_str(), code),
+        ("", 1),
+        "wasip1 division by zero must fail through proc_exit"
+    );
+    assert!(
+        err.contains("division by zero"),
+        "wasip1 failures must write their diagnostic to stderr (fd 2): {err:?}"
     );
 }
 
@@ -720,11 +782,15 @@ fn edge_wasm_emitter_iteration_guard_allows_exactly_the_cap() {
     let over_cap = "set x to 0\nrepeat 1000001 times\n    set x to x + 1\nend\nsay x\n";
     let wasm = emit_wasm(over_cap, WasmTarget::UnknownUnknown);
     parse_sections(&wasm);
-    let (out, code) = run_unknown(&wasm);
+    let (out, err, code) = run_unknown_capture(&wasm, 0);
     assert_eq!(
         (out.as_str(), code),
         ("", 1),
         "one turn past MAX_ITERATIONS must fail before printing"
+    );
+    assert!(
+        err.contains("iteration guard exceeded"),
+        "iteration guard must report a diagnostic on stderr: {err:?}"
     );
 }
 
@@ -737,11 +803,15 @@ fn edge_wasm_emitter_heap_exhaustion_fails_cleanly() {
     let source = "set s to \"x\"\nrepeat 30 times\n    set s to s + s\nend\nsay s\n";
     let wasm = emit_wasm(source, WasmTarget::UnknownUnknown);
     parse_sections(&wasm);
-    let (out, code) = run_unknown(&wasm);
+    let (out, err, code) = run_unknown_capture(&wasm, 0);
     assert_eq!(
         (out.as_str(), code),
         ("", 1),
         "heap exhaustion above MAX_HEAP_BYTES must fail cleanly through env.exit"
+    );
+    assert!(
+        err.contains("heap exhausted"),
+        "heap exhaustion must report a diagnostic on stderr: {err:?}"
     );
 }
 
@@ -783,11 +853,88 @@ fn edge_wasm_emitter_number_formatting_boundaries_and_large_magnitude_refusal() 
 
     let huge = emit_wasm("say 100000000000000000000\n", WasmTarget::UnknownUnknown);
     parse_sections(&huge);
-    let (out, code) = run_unknown(&huge);
+    let (out, err, code) = run_unknown_capture(&huge, 0);
     assert_eq!(
         (out.as_str(), code),
         ("", 1),
         "a magnitude at or above 2^63 must fail cleanly instead of printing a placeholder digit"
+    );
+    assert!(
+        err.contains("number out of range"),
+        "large-magnitude refusal must report a diagnostic on stderr: {err:?}"
+    );
+}
+
+#[test]
+fn edge_wasm_emitter_non_finite_text_parity() {
+    require_node();
+    for (value, expected) in [
+        (f64::NAN, "not a number"),
+        (f64::INFINITY, "infinity"),
+        (f64::NEG_INFINITY, "negative infinity"),
+    ] {
+        assert_eq!(
+            redblue::Value::Number(value).to_string(),
+            expected,
+            "reference Display for {value}"
+        );
+        let chunk = Chunk {
+            constants: vec![Constant::Number(value)],
+            main: Block {
+                name: "main".to_string(),
+                kind: BlockKind::Main,
+                arity: 0,
+                params: Vec::new(),
+                code: vec![
+                    Instruction {
+                        opcode: Opcode::PushConst,
+                        arg: 0,
+                        aux: 0,
+                        line: 1,
+                        column: 1,
+                    },
+                    Instruction {
+                        opcode: Opcode::Say,
+                        arg: 0,
+                        aux: 0,
+                        line: 1,
+                        column: 1,
+                    },
+                ],
+                blocks: Vec::new(),
+            },
+        };
+        let wasm = emit(&chunk, WasmTarget::UnknownUnknown).expect("raw non-finite constant emits");
+        parse_sections(&wasm);
+        let (out, err, code) = run_unknown_capture(&wasm, 0);
+        assert_eq!(
+            (out.as_str(), code),
+            (format!("{expected}\n").as_str(), 0),
+            "wasm text for {value} must match Value Display"
+        );
+        assert!(err.is_empty(), "successful run wrote stderr: {err}");
+    }
+
+    // A program computing an overflow is refused on both engines.
+    let source = "say 1e308 * 10\n";
+    let interpreter_error = redblue::run_source_value(source)
+        .expect_err("the interpreter must refuse a non-finite computed number");
+    let interpreter_message = interpreter_error.to_string();
+    assert!(
+        interpreter_message.contains("not a finite number"),
+        "unexpected interpreter diagnostic: {interpreter_message}"
+    );
+    let wasm = emit_wasm(source, WasmTarget::UnknownUnknown);
+    parse_sections(&wasm);
+    let (out, err, code) = run_unknown_capture(&wasm, 0);
+    assert_eq!(
+        (out.as_str(), code),
+        ("", 1),
+        "the emitted module must refuse a non-finite computed number"
+    );
+    assert!(
+        err.contains("not a finite number"),
+        "wasm diagnostic must match the interpreter refusal: {err:?}"
     );
 }
 
@@ -813,11 +960,206 @@ fn edge_wasm_emitter_repeat_and_range_failures_match_scalar_semantics() {
     ] {
         let wasm = emit_wasm(source, WasmTarget::UnknownUnknown);
         parse_sections(&wasm);
-        let (out, code) = run_unknown(&wasm);
+        let (out, err, code) = run_unknown_capture(&wasm, 0);
         assert_eq!(
             (out.as_str(), code),
             ("", 1),
             "range failure/guard must exit non-zero: {source}"
+        );
+        assert!(
+            !err.is_empty(),
+            "range failure must report a diagnostic on stderr: {source}"
+        );
+    }
+}
+
+#[test]
+fn edge_wasm_emitter_exit_code_refusals_match_interpreter() {
+    require_node();
+    let cases = [
+        (
+            "sys.exit(2.5)",
+            "whole-number status",
+            "sys.exit requires a whole number",
+        ),
+        (
+            r#"sys.exit("x")"#,
+            "whole-number status",
+            "sys.exit requires a number",
+        ),
+        (
+            "sys.exit(-2147483649)",
+            "whole-number status",
+            "sys.exit code out of range",
+        ),
+        (
+            "sys.exit(4294967296)",
+            "whole-number status",
+            "sys.exit code out of range",
+        ),
+        (
+            "sys.exit(1e300)",
+            "whole-number status",
+            "sys.exit code out of range",
+        ),
+    ];
+    for (source, interpreter_fragment, wasm_fragment) in cases {
+        let interpreter = redblue::run_source_value(source)
+            .expect_err("the interpreter must refuse an invalid sys.exit status");
+        let interpreter_message = interpreter.to_string();
+        assert!(
+            interpreter_message.contains(interpreter_fragment),
+            "{source}: interpreter diagnostic must mention {interpreter_fragment:?}, got {interpreter_message}"
+        );
+        let wasm = emit_wasm(&format!("{source}\n"), WasmTarget::UnknownUnknown);
+        parse_sections(&wasm);
+        let (out, err, code) = run_unknown_capture(&wasm, 0);
+        assert_eq!(
+            (out.as_str(), code),
+            ("", 1),
+            "{source}: emitted module must refuse the status through env.exit"
+        );
+        assert!(
+            err.contains(wasm_fragment),
+            "{source}: wasm diagnostic must mention {wasm_fragment:?}, got {err:?}"
+        );
+    }
+
+    // A non-finite status cannot be written in Redblue source, so mutate the
+    // compiled number constant to exercise the finite branch of the helper.
+    for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut chunk = compile_source("sys.exit(0)\n").expect("source must compile");
+        let mut mutated = false;
+        for constant in &mut chunk.constants {
+            if let Constant::Number(number) = constant {
+                *number = non_finite;
+                mutated = true;
+            }
+        }
+        assert!(mutated, "sys.exit argument must be a number constant");
+        let wasm = emit(&chunk, WasmTarget::UnknownUnknown).expect("module must emit");
+        parse_sections(&wasm);
+        let (out, err, code) = run_unknown_capture(&wasm, 0);
+        assert_eq!(
+            (out.as_str(), code),
+            ("", 1),
+            "{non_finite}: non-finite status must be refused through env.exit"
+        );
+        assert!(
+            err.contains("sys.exit requires a finite number"),
+            "{non_finite}: wasm diagnostic must name the finite-number requirement, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn edge_wasm_emitter_repeat_fractional_and_huge_counts_match_interpreter() {
+    require_node();
+    let fractional = "set n to 0\nrepeat 2.5 times\n    set n to n + 1\nend\n";
+    assert_eq!(
+        redblue::run_source_value(&format!("{fractional}n\n"))
+            .expect("the interpreter truncates a fractional repeat count toward zero"),
+        redblue::Value::Number(2.0)
+    );
+    let wasm = emit_wasm(&format!("{fractional}say n\n"), WasmTarget::UnknownUnknown);
+    parse_sections(&wasm);
+    let (out, code) = run_unknown(&wasm);
+    assert_eq!(
+        (out.as_str(), code),
+        ("2\n", 0),
+        "attempting `repeat 2.5 times` must run two turns on both engines"
+    );
+
+    let negative_fractional = "set n to 0\nrepeat -2.5 times\n    set n to n + 1\nend\n";
+    assert_eq!(
+        redblue::run_source_value(&format!("{negative_fractional}n\n"))
+            .expect("a negative fractional repeat count runs zero turns"),
+        redblue::Value::Number(0.0)
+    );
+    let wasm = emit_wasm(
+        &format!("{negative_fractional}say n\n"),
+        WasmTarget::UnknownUnknown,
+    );
+    parse_sections(&wasm);
+    let (out, code) = run_unknown(&wasm);
+    assert_eq!(
+        (out.as_str(), code),
+        ("0\n", 0),
+        "attempting `repeat -2.5 times` must run zero turns on both engines"
+    );
+
+    // A count above i64::MAX clamps to i64::MAX rather than trapping in the
+    // i64 conversion, so a break on the first turn observes exactly one turn.
+    let huge_break = "set n to 0\nrepeat 1e19 times\n    set n to n + 1\n    break\nend\n";
+    assert_eq!(
+        redblue::run_source_value(&format!("{huge_break}n\n"))
+            .expect("the interpreter clamps a repeat count above i64::MAX"),
+        redblue::Value::Number(1.0)
+    );
+    let wasm = emit_wasm(&format!("{huge_break}say n\n"), WasmTarget::UnknownUnknown);
+    parse_sections(&wasm);
+    let (out, code) = run_unknown(&wasm);
+    assert_eq!(
+        (out.as_str(), code),
+        ("1\n", 0),
+        "a clamped count above i64::MAX must not trap before the body runs"
+    );
+
+    // Without a break, the clamped count reaches the shared iteration guard
+    // and exits cleanly instead of trapping in the f64-to-i64 conversion.
+    let huge_unbounded = "set n to 0\nrepeat 1e19 times\n    set n to n + 1\nend\nsay n\n";
+    let interpreter = redblue::run_source_value(huge_unbounded)
+        .expect_err("the interpreter must stop an unbounded huge repeat at the iteration guard");
+    assert!(
+        interpreter.to_string().contains("iteration limit")
+            || interpreter.to_string().contains("iteration"),
+        "unexpected interpreter diagnostic: {interpreter}"
+    );
+    let wasm = emit_wasm(huge_unbounded, WasmTarget::UnknownUnknown);
+    parse_sections(&wasm);
+    let (out, err, code) = run_unknown_capture(&wasm, 0);
+    assert_eq!(
+        (out.as_str(), code),
+        ("", 1),
+        "a repeat count above i64::MAX must stop at the iteration guard"
+    );
+    assert!(
+        err.contains("iteration guard exceeded"),
+        "huge repeat count must report the iteration guard: {err:?}"
+    );
+}
+
+#[test]
+fn edge_wasm_emitter_non_finite_repeat_count_is_refused_without_trap() {
+    require_node();
+    // A non-finite repeat count cannot be written in Redblue source, so mutate
+    // the compiled count constant to exercise the finiteness guard directly.
+    for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut chunk = compile_source("repeat 0 times\n    say \"never\"\nend\n")
+            .expect("source must compile");
+        let mut mutated = false;
+        for constant in &mut chunk.constants {
+            if let Constant::Number(number) = constant {
+                *number = non_finite;
+                mutated = true;
+            }
+        }
+        assert!(mutated, "repeat count must be a number constant");
+        let wasm = emit(&chunk, WasmTarget::UnknownUnknown).expect("module must emit");
+        parse_sections(&wasm);
+        let (out, err, code) = run_unknown_capture(&wasm, 0);
+        assert_eq!(
+            (out.as_str(), code),
+            ("", 1),
+            "{non_finite}: non-finite repeat count must fail cleanly instead of trapping"
+        );
+        assert!(
+            !err.contains("MODULE_TRAP"),
+            "{non_finite}: non-finite repeat count trapped the module: {err:?}"
+        );
+        assert!(
+            err.contains("number is not a finite number"),
+            "{non_finite}: wasm diagnostic must match the interpreter refusal: {err:?}"
         );
     }
 }
@@ -827,24 +1169,85 @@ fn edge_wasm_emitter_wasi_write_loop_and_error_checks() {
     require_node();
     let wasi = emit_wasm("say \"abcdefghij\"\n", WasmTarget::Wasip1);
     parse_sections(&wasi);
-    let (out, code) = run_wasip1_mock(&wasi, true, false);
+    let (out, err, code) = run_wasip1_mock(&wasi, true, false);
     assert_eq!(
         (out.as_str(), code),
         ("abcdefghij\n", 0),
         "short fd_write results must be retried until every byte is written"
     );
-    let (out, code) = run_wasip1_mock(&wasi, false, true);
+    assert!(err.is_empty(), "successful run wrote stderr: {err}");
+    let (out, err, code) = run_wasip1_mock(&wasi, false, true);
     assert_eq!(
         (out.as_str(), code),
         ("", 1),
         "a non-zero fd_write errno must fail through proc_exit"
     );
+    assert!(
+        err.contains("output write failed"),
+        "WASI write failure must report a diagnostic on stderr: {err:?}"
+    );
 
     let unknown = emit_wasm("say \"x\"\n", WasmTarget::UnknownUnknown);
-    let (_, code) = run_unknown_print_status(&unknown, 7);
+    let (out, err, code) = run_unknown_capture(&unknown, 7);
     assert_eq!(
-        code, 1,
+        (out.as_str(), code),
+        ("", 1),
         "a non-zero env.print status must fail through env.exit"
+    );
+    assert!(
+        err.contains("output write failed"),
+        "env.print failure must report a diagnostic on stderr: {err:?}"
+    );
+}
+
+#[test]
+fn edge_wasm_emitter_wasi_diagnostic_partial_writes_are_retried() {
+    require_node();
+    let wasi = emit_wasm("say 1 / 0\n", WasmTarget::Wasip1);
+    parse_sections(&wasi);
+    let (out, err, code) = run_wasip1_mock(&wasi, true, false);
+    assert_eq!(
+        (out.as_str(), code),
+        ("", 1),
+        "a failing WASI module must still exit through proc_exit"
+    );
+    assert!(
+        err.contains("division by zero"),
+        "partial fd 2 writes must be retried so the diagnostic is not truncated: {err:?}"
+    );
+}
+
+#[test]
+fn edge_wasm_emitter_wasi_print_path_uses_constant_heap() {
+    require_node();
+    // More than 2^21 PrintText calls across sequential loops. Before the
+    // print path used the static header scratch, every call allocated a fresh
+    // 16-byte iovec from the monotonic bump heap (2.2M * 16 B > 32 MiB
+    // MAX_HEAP_BYTES), so this program died with `heap exhausted` despite
+    // printing well under MAX_OUTPUT_BYTES.
+    let source = "repeat 1000000 times\n    print \"\"\nend\n\
+                  repeat 1000000 times\n    print \"\"\nend\n\
+                  repeat 200000 times\n    print \"x\"\nend\nsay \"done\"\n";
+    let wasm = emit_wasm(source, WasmTarget::Wasip1);
+    parse_sections(&wasm);
+    let (out, err, code) = run_wasip1_capture(&wasm);
+    assert_eq!(
+        code, 0,
+        "printing must not grow the heap with print-call count: {err}"
+    );
+    assert!(err.is_empty(), "successful run wrote stderr: {err}");
+    assert_eq!(
+        out.len(),
+        200_005,
+        "unexpected output size from print loops"
+    );
+    assert!(
+        out[..200_000].bytes().all(|byte| byte == b'x'),
+        "print loops must emit every character"
+    );
+    assert!(
+        out.ends_with("done\n"),
+        "program output after the print loops is missing"
     );
 }
 
