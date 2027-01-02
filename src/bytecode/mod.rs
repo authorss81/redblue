@@ -32,6 +32,7 @@ mod opcode;
 mod sra;
 pub mod typed_ir;
 pub mod vm;
+pub mod wasm_emit;
 
 pub use codegen::compile as compile_program;
 
