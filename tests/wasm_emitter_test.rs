@@ -24,6 +24,19 @@ fn emit_wasm(source: &str, target: WasmTarget) -> Vec<u8> {
     emit(&chunk, target).expect("module must emit")
 }
 
+fn bytecode_say_output(source: &str) -> String {
+    let chunk = compile_source(source).expect("source must compile to bytecode");
+    let mut vm = BytecodeVm::new();
+    vm.set_echo(false);
+    vm.run(&chunk).expect("bytecode VM must run the program");
+    let lines = vm.take_output();
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    }
+}
+
 fn uleb(value: u64) -> Vec<u8> {
     let mut out = Vec::new();
     let mut value = value;
@@ -791,6 +804,155 @@ fn edge_wasm_emitter_iteration_guard_allows_exactly_the_cap() {
     assert!(
         err.contains("iteration guard exceeded"),
         "iteration guard must report a diagnostic on stderr: {err:?}"
+    );
+}
+
+#[test]
+fn edge_wasm_emitter_function_locals_are_per_frame() {
+    require_node();
+    // Parameters and `for each` loop binders are the language's per-frame
+    // locals; every wasm function invocation gets its own wasm locals for
+    // them, so a recursive call cannot clobber its caller's parameter or loop
+    // variable, and a loop binder shadows a same-named parameter only for its
+    // own turn (restoring the parameter afterwards).
+    let source = "to depth_count(n)\n\
+                      if n is greater than 0 then\n\
+                          set unused to depth_count(n - 1)\n\
+                      end\n\
+                      give back n\n\
+                  end\n\
+                  to shadowed(start)\n\
+                      set total to 0\n\
+                      for each start from 1 to 3\n\
+                          set total to total + start\n\
+                      end\n\
+                      give back total * 100 + start\n\
+                  end\n\
+                  to per_frame(limit)\n\
+                      for each step from limit to limit\n\
+                          if limit is greater than 0 then\n\
+                              set unused to per_frame(limit - 1)\n\
+                          end\n\
+                          give back limit * 100 + step\n\
+                      end\n\
+                      give back 0\n\
+                  end\n\
+                  say depth_count(5)\n\
+                  say shadowed(9)\n\
+                  say per_frame(3)\n";
+    let expected = bytecode_say_output(source);
+    assert_eq!(expected, "5\n609\n303\n");
+    let wasm = emit_wasm(source, WasmTarget::UnknownUnknown);
+    parse_sections(&wasm);
+    let (out, err, code) = run_unknown_capture(&wasm, 0);
+    assert_eq!(
+        (out.as_str(), code),
+        (expected.as_str(), 0),
+        "per-frame parameters and loop binders must match the bytecode VM"
+    );
+    assert!(err.is_empty(), "successful run wrote stderr: {err}");
+
+    // A `set` in a function body that names neither a parameter nor a loop
+    // binder writes the program-level binding in both VMs (see SPEC.md and
+    // tests/closure_capture_test.rs), so recursion shares that global and both
+    // engines see the innermost frame's value. Pin that parity as well rather
+    // than accidentally diverging by giving the wasm module per-frame storage
+    // the bytecode VM does not have.
+    let program_global = "to depth_global(n)\n\
+                              set start to n\n\
+                              if n is greater than 0 then\n\
+                                  set unused to depth_global(n - 1)\n\
+                              end\n\
+                              give back start\n\
+                          end\n\
+                          say depth_global(5)\n";
+    let expected_global = bytecode_say_output(program_global);
+    assert_eq!(expected_global, "0\n");
+    let wasm = emit_wasm(program_global, WasmTarget::UnknownUnknown);
+    parse_sections(&wasm);
+    let (out, code) = run_unknown(&wasm);
+    assert_eq!(
+        (out.as_str(), code),
+        (expected_global.as_str(), 0),
+        "non-local function assignment must share the program global like the bytecode VM"
+    );
+}
+
+#[test]
+fn edge_wasm_emitter_while_loop_iteration_guard_matches_bytecode_vm() {
+    require_node();
+    let infinite = "set x to 0\nwhile 1 is 1\n    set x to x + 1\nend\n";
+    let chunk = compile_source(infinite).expect("source must compile");
+    let mut vm = BytecodeVm::new();
+    vm.set_echo(false);
+    let error = vm
+        .run(&chunk)
+        .expect_err("the bytecode VM must stop an unbounded while at the iteration cap");
+    let message = error.to_string();
+    assert!(
+        message.contains("1000000") && message.contains("'while'"),
+        "bytecode VM must name the iteration cap in its while loop: {message}"
+    );
+    assert!(vm.take_output().is_empty());
+
+    let wasm = emit_wasm(infinite, WasmTarget::UnknownUnknown);
+    parse_sections(&wasm);
+    let (out, err, code) = run_unknown_capture(&wasm, 0);
+    assert_eq!(
+        (out.as_str(), code),
+        ("", 1),
+        "an unbounded while must stop at the same iteration cap as the VM"
+    );
+    assert!(
+        err.contains("iteration guard exceeded"),
+        "while guard failure must report a diagnostic on stderr: {err:?}"
+    );
+
+    let at_cap = "set x to 0\nwhile x < 1000000\n    set x to x + 1\nend\nsay x\n";
+    let wasm = emit_wasm(at_cap, WasmTarget::UnknownUnknown);
+    parse_sections(&wasm);
+    let (out, code) = run_unknown(&wasm);
+    assert_eq!(
+        (out.as_str(), code),
+        ("1000000\n", 0),
+        "a while loop of exactly MAX_ITERATIONS turns must be permitted"
+    );
+
+    let over_cap = "set x to 0\nwhile x < 1000001\n    set x to x + 1\nend\nsay x\n";
+    let wasm = emit_wasm(over_cap, WasmTarget::UnknownUnknown);
+    parse_sections(&wasm);
+    let (out, err, code) = run_unknown_capture(&wasm, 0);
+    assert_eq!(
+        (out.as_str(), code),
+        ("", 1),
+        "one turn past MAX_ITERATIONS in a while must fail before printing"
+    );
+    assert!(
+        err.contains("iteration guard exceeded"),
+        "while guard failure must report a diagnostic on stderr: {err:?}"
+    );
+
+    // Leaving a while through `break` discards the VM loop entry; re-entering
+    // the same statement must start its counter from zero again rather than
+    // summing sibling entries past MAX_ITERATIONS.
+    // Constant loop values keep every turn allocation-free, so this drives
+    // 1.2M entries through the same inner `while` without touching the heap.
+    let reentered = "repeat 400000 times\n\
+                         repeat 3 times\n\
+                             while yes\n\
+                                 break\n\
+                             end\n\
+                         end\n\
+                     end\n\
+                     say \"ok\"\n";
+    assert_eq!(bytecode_say_output(reentered), "ok\n");
+    let wasm = emit_wasm(reentered, WasmTarget::UnknownUnknown);
+    parse_sections(&wasm);
+    let (out, err, code) = run_unknown_capture(&wasm, 0);
+    assert_eq!(
+        (out.as_str(), code, err.as_str()),
+        ("ok\n", 0, ""),
+        "each break-and-reenter of a while must reset its iteration counter"
     );
 }
 

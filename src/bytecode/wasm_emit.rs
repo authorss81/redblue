@@ -2801,6 +2801,11 @@ struct LoopPlan {
 
 struct BlockPlan {
     locals: Vec<(u32, u8)>,
+    /// Wasm locals that hold Redblue variable bindings (per-turn loop
+    /// variables). They are seeded to `UNBOUND_BOX` in the prologue so a read
+    /// before their first binding reports the same uninitialized-variable
+    /// failure as the VMs instead of dereferencing a zero address.
+    unbound_locals: Vec<u32>,
     pc_local: u32,
     tmp_i32: [u32; 4],
     stack_base: u32,
@@ -3080,11 +3085,12 @@ impl Emitter {
         pc: u32,
         name: &str,
     ) -> EmitResult<NameLocation> {
-        if let Some(position) = block.params.iter().position(|param| param == name) {
-            if position < plan.arity as usize {
-                return Ok(NameLocation::Param(position as u32));
-            }
-        }
+        // Resolution order matches the bytecode VM's live scope stack: the
+        // innermost iterator turn scope is pushed above the function parameter
+        // scope, so a `for each` variable shadows a same-named parameter (and a
+        // parameter shadows a program global). Every parameter and loop binder
+        // is a wasm local of its own, so nested and recursive calls each get a
+        // fresh frame slot rather than sharing a module global.
         let mut active: Option<&LoopPlan> = None;
         for lp in &plan.loops {
             if !lp.site.iterator {
@@ -3103,6 +3109,15 @@ impl Emitter {
                 return Ok(NameLocation::Local(local));
             }
         }
+        if let Some(position) = block.params.iter().position(|param| param == name) {
+            if position < plan.arity as usize {
+                return Ok(NameLocation::Param(position as u32));
+            }
+        }
+        // A `set` inside a function that is neither a parameter nor a loop
+        // binder writes the program-level binding in both VMs (see
+        // tests/closure_capture_test.rs and SPEC.md's scope rules), so those
+        // names live in module globals.
         if let Some(global) = self.var_globals.get(name) {
             return Ok(NameLocation::Global(*global));
         }
@@ -3269,6 +3284,7 @@ impl Emitter {
         }
 
         let mut loops = Vec::with_capacity(sites.len());
+        let mut unbound_locals = Vec::new();
         for site in &sites {
             let mut lp = LoopPlan {
                 site: *site,
@@ -3296,7 +3312,9 @@ impl Emitter {
             if !lp.site.iterator {
                 continue;
             }
-            lp.var_local = Some(alloc_local(&mut locals, &mut next_local, I32));
+            let var_local = alloc_local(&mut locals, &mut next_local, I32);
+            lp.var_local = Some(var_local);
+            unbound_locals.push(var_local);
             if lp.get_range_pc.is_some() {
                 if lp.get_range_aux == 1 {
                     lp.remaining_local = Some(alloc_local(&mut locals, &mut next_local, I64));
@@ -3309,6 +3327,7 @@ impl Emitter {
         }
         Ok(BlockPlan {
             locals,
+            unbound_locals,
             pc_local,
             tmp_i32,
             stack_base,
@@ -3377,6 +3396,9 @@ impl Emitter {
             self.emit_enter_call(&mut c)?;
         }
         c.i32_const(0).local_set(plan.pc_local);
+        for local in &plan.unbound_locals {
+            c.i32_const(UNBOUND_BOX as i32).local_set(*local);
+        }
         c.loop_();
         for (pc, instruction) in block.code.iter().enumerate() {
             let Some(depth) = plan.depths.get(pc).copied().flatten() else {
@@ -3493,16 +3515,16 @@ impl Emitter {
                         c.local_get(index);
                     }
                     NameLocation::Global(index) => {
-                        c.global_get(index)
-                            .call(self.helper_index(Helper::EnsureBound));
+                        c.global_get(index);
                     }
                 }
+                c.call(self.helper_index(Helper::EnsureBound));
                 c.local_set(Self::stack_local(plan, depth));
                 self.set_pc_and_loop(c, plan, next_pc);
             }
             Opcode::Store | Opcode::DeclareConst => {
                 if let Some(loop_index) = self.find_iter_top(plan, pc) {
-                    self.emit_loop_bind(c, plan, loop_index, depth)?;
+                    self.emit_loop_bind(c, plan, loop_index)?;
                     return Ok(());
                 }
                 let name = constant_text(&self.chunk, instruction.arg)?;
@@ -3660,6 +3682,12 @@ impl Emitter {
                     ))
                 })?;
                 let target = if op == Opcode::Break {
+                    // Leaving a loop discards its VM loop entry, so a later
+                    // entry into the same statement starts at zero again. A
+                    // `while` has no opening instruction that resets its
+                    // counter (unlike `GET_RANGE`), so reset it on `break` too.
+                    c.i32_const(0)
+                        .local_set(plan.loops[loop_index].iterations_local);
                     plan.loops[loop_index].site.exit
                 } else {
                     plan.loops[loop_index].site.top
@@ -3832,13 +3860,7 @@ impl Emitter {
             .next()
     }
 
-    fn emit_loop_bind(
-        &self,
-        c: &mut Code,
-        plan: &BlockPlan,
-        loop_index: usize,
-        depth: u32,
-    ) -> EmitResult<()> {
+    fn emit_loop_bind(&self, c: &mut Code, plan: &BlockPlan, loop_index: usize) -> EmitResult<()> {
         let lp = &plan.loops[loop_index];
         let top = lp.site.top;
         let exit = lp.site.exit;
@@ -3896,7 +3918,6 @@ impl Emitter {
             c.end();
             c.br(1);
         }
-        let _ = depth;
         Ok(())
     }
 }
