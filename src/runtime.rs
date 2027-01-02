@@ -7026,6 +7026,12 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
             })?;
             Ok(Some(Value::Text(text)))
         }
+        "json_open_lines" => crate::stream::json_open_lines(args, span).map(Some),
+        "json_next_item" => crate::stream::json_next_item(args, span).map(Some),
+        "json_close" => crate::stream::json_close(args, span).map(Some),
+        "csv_open_stream" => crate::stream::csv_open_stream(args, span).map(Some),
+        "csv_next_row" => crate::stream::csv_next_row(args, span).map(Some),
+        "csv_close" => crate::stream::csv_close(args, span).map(Some),
         "toml_parse" => {
             let Some(text) = args.first().and_then(Value::as_text) else {
                 return Err(Error::Runtime("toml.parse requires text".to_string(), span));
@@ -7033,6 +7039,46 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
             crate::formats::toml_parse(text)
                 .map(Some)
                 .map_err(|message| Error::Runtime(message, span))
+        }
+        "toml_stringify" => {
+            let value = args.first().ok_or_else(|| {
+                Error::Runtime("toml.stringify requires a record".to_string(), span)
+            })?;
+            let text = crate::formats::toml_stringify(value)
+                .map_err(|message| Error::Runtime(message, span))?;
+            Ok(Some(Value::Text(text)))
+        }
+        "yaml_parse" => {
+            let Some(text) = args.first().and_then(Value::as_text) else {
+                return Err(Error::Runtime("yaml.parse requires text".to_string(), span));
+            };
+            crate::formats::yaml_parse(text)
+                .map(Some)
+                .map_err(|message| Error::Runtime(message, span))
+        }
+        "yaml_stringify" => {
+            let value = args.first().ok_or_else(|| {
+                Error::Runtime("yaml.stringify requires a value".to_string(), span)
+            })?;
+            let text = crate::formats::yaml_stringify(value)
+                .map_err(|message| Error::Runtime(message, span))?;
+            Ok(Some(Value::Text(text)))
+        }
+        "xml_parse" => {
+            let Some(text) = args.first().and_then(Value::as_text) else {
+                return Err(Error::Runtime("xml.parse requires text".to_string(), span));
+            };
+            crate::formats::xml_parse(text)
+                .map(Some)
+                .map_err(|message| Error::Runtime(message, span))
+        }
+        "xml_stringify" => {
+            let value = args.first().ok_or_else(|| {
+                Error::Runtime("xml.stringify requires an element record".to_string(), span)
+            })?;
+            let text = crate::formats::xml_stringify(value)
+                .map_err(|message| Error::Runtime(message, span))?;
+            Ok(Some(Value::Text(text)))
         }
         "zip_write" => {
             let path = args.first().and_then(crate::path::text_of).ok_or_else(|| {

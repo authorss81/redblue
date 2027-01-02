@@ -1470,6 +1470,103 @@ say "slept""#
             "{name: Ada}\n".into(),
         ),
         (
+            "csv_open_stream",
+            format!(
+                r#"files.write("{}", "a,b\n")
+set handle to csv.open_stream("{}")
+say csv.next_row(handle)
+csv.close(handle)"#,
+                path("rows_csv_open_stream.csv"),
+                path("rows_csv_open_stream.csv")
+            ),
+            "[a, b]\n".into(),
+        ),
+        (
+            "csv_next_row",
+            format!(
+                r#"files.write("{}", "a,b\n")
+set handle to csv.open_stream("{}")
+say csv.next_row(handle)
+csv.close(handle)"#,
+                path("rows_csv_next_row.csv"),
+                path("rows_csv_next_row.csv")
+            ),
+            "[a, b]\n".into(),
+        ),
+        (
+            "csv_close",
+            format!(
+                r#"files.write("{}", "a,b\n")
+set handle to csv.open_stream("{}")
+csv.close(handle)
+say "closed""#,
+                path("rows_csv_close.csv"),
+                path("rows_csv_close.csv")
+            ),
+            "closed\n".into(),
+        ),
+        (
+            "json_open_lines",
+            format!(
+                r#"files.write("{}", "{{\"a\": 1}}\n")
+set handle to json.open_lines("{}")
+say json.next_item(handle)
+json.close(handle)"#,
+                path("rows_json_open_lines.jsonl"),
+                path("rows_json_open_lines.jsonl")
+            ),
+            "{a: 1}\n".into(),
+        ),
+        (
+            "json_next_item",
+            format!(
+                r#"files.write("{}", "{{\"a\": 1}}\n")
+set handle to json.open_lines("{}")
+say json.next_item(handle)
+json.close(handle)"#,
+                path("rows_json_next_item.jsonl"),
+                path("rows_json_next_item.jsonl")
+            ),
+            "{a: 1}\n".into(),
+        ),
+        (
+            "json_close",
+            format!(
+                r#"files.write("{}", "{{}}")
+set handle to json.open_lines("{}")
+json.close(handle)
+say "closed""#,
+                path("rows_json_close.jsonl"),
+                path("rows_json_close.jsonl")
+            ),
+            "closed\n".into(),
+        ),
+        (
+            "toml_stringify",
+            r#"say toml.stringify({name: "Ada"})"#.into(),
+            "name = \"Ada\"\n".into(),
+        ),
+        (
+            "yaml_parse",
+            "set doc to yaml.parse(\"a: 1\")\nsay doc.a".into(),
+            "1\n".into(),
+        ),
+        (
+            "yaml_stringify",
+            "say yaml.stringify({a: 1})".into(),
+            "a: 1\n".into(),
+        ),
+        (
+            "xml_parse",
+            "set node to xml.parse(\"<a>hi</a>\")\nsay node.children[0]".into(),
+            "hi\n".into(),
+        ),
+        (
+            "xml_stringify",
+            r#"say xml.stringify({name: "a", attributes: {}, children: []})"#.into(),
+            "<a/>\n".into(),
+        ),
+        (
             "tui_frame",
             r#"say tui.frame("Hi", 4, 3)"#.into(),
             "+--+\n|Hi|\n+--+\n".into(),

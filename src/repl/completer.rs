@@ -994,6 +994,9 @@ mod tests {
         assert_eq!(
             completer.complete("json."),
             vec![
+                "json.close".to_string(),
+                "json.next_item".to_string(),
+                "json.open_lines".to_string(),
                 "json.parse".to_string(),
                 "json.parse_lines".to_string(),
                 "json.stringify".to_string(),

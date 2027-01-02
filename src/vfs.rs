@@ -51,15 +51,69 @@ fn next_streamed_line<R: std::io::BufRead>(
     reader: &mut R,
     buffer: &mut Vec<u8>,
 ) -> std::io::Result<Option<String>> {
-    buffer.clear();
-    if reader.read_until(b'\n', buffer)? == 0 {
+    next_streamed_line_bounded(reader, buffer, usize::MAX)
+}
+
+/// The same line reader, refusing a line longer than `limit` bytes before the
+/// buffer grows past the bound. A streaming format caller uses this so a
+/// multi-gigabyte single line cannot exhaust memory.
+fn next_streamed_line_bounded<R: std::io::BufRead>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<Option<String>> {
+    let Some(mut line) = next_streamed_raw_line_bounded(reader, buffer, limit)? else {
         return Ok(None);
-    }
-    if buffer.last() == Some(&b'\n') {
-        buffer.pop();
-        if buffer.last() == Some(&b'\r') {
-            buffer.pop();
+    };
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
         }
+    }
+    Ok(Some(line))
+}
+
+/// One physical line, keeping its line ending.
+///
+/// The CSV streaming reader needs the line ending because a CRLF inside a
+/// quoted field is part of that field's text, while the same pair between
+/// fields ends a record. Keeping the ending here lets the CSV state machine
+/// make that distinction exactly as `csv.parse` does.
+fn next_streamed_raw_line_bounded<R: std::io::BufRead>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<Option<String>> {
+    buffer.clear();
+    let too_long = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("line exceeds the maximum record size of {limit} bytes"),
+        )
+    };
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buffer.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if buffer.len().saturating_add(pos) > limit {
+                return Err(too_long());
+            }
+            buffer.extend_from_slice(&available[..=pos]);
+            reader.consume(pos + 1);
+            break;
+        }
+        let take = available.len();
+        if buffer.len().saturating_add(take) > limit {
+            return Err(too_long());
+        }
+        buffer.extend_from_slice(available);
+        reader.consume(take);
     }
     match std::str::from_utf8(buffer) {
         Ok(line) => Ok(Some(line.to_string())),
@@ -225,6 +279,17 @@ mod native {
         pub fn next_line(&mut self) -> io::Result<Option<String>> {
             super::next_streamed_line(&mut self.reader, &mut self.buffer)
         }
+
+        /// The next line, refusing one longer than `limit` bytes without
+        /// buffering past the limit.
+        pub fn next_line_bounded(&mut self, limit: usize) -> io::Result<Option<String>> {
+            super::next_streamed_line_bounded(&mut self.reader, &mut self.buffer, limit)
+        }
+
+        /// The next physical line including its line ending, bounded by `limit`.
+        pub fn next_raw_line_bounded(&mut self, limit: usize) -> io::Result<Option<String>> {
+            super::next_streamed_raw_line_bounded(&mut self.reader, &mut self.buffer, limit)
+        }
     }
 
     /// Opens `path` for streaming line reads.
@@ -345,12 +410,31 @@ pub mod memory {
     impl LineReader {
         /// The next line of the file, or `None` at end of file.
         pub fn next_line(&mut self) -> io::Result<Option<String>> {
+            self.next_line_bounded(usize::MAX)
+        }
+
+        /// The next line, refusing one longer than `limit` bytes.
+        pub fn next_line_bounded(&mut self, limit: usize) -> io::Result<Option<String>> {
+            let raw = self.next_raw_line_bounded(limit)?;
+            Ok(raw.map(|mut line| {
+                if line.ends_with('\n') {
+                    line.pop();
+                    if line.ends_with('\r') {
+                        line.pop();
+                    }
+                }
+                line
+            }))
+        }
+
+        /// The next physical line including its line ending, bounded by `limit`.
+        pub fn next_raw_line_bounded(&mut self, limit: usize) -> io::Result<Option<String>> {
             let bytes = lock_file(&self.bytes);
             if self.position >= bytes.len() {
                 return Ok(None);
             }
             let mut cursor = io::Cursor::new(&bytes[self.position..]);
-            let line = super::next_streamed_line(&mut cursor, &mut self.buffer);
+            let line = super::next_streamed_raw_line_bounded(&mut cursor, &mut self.buffer, limit);
             self.position = self.position.saturating_add(cursor.position() as usize);
             line
         }

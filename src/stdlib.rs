@@ -45,6 +45,8 @@ pub const MODULES: &[&str] = &[
     "tui",
     "uuid",
     "window",
+    "xml",
+    "yaml",
     "zip",
 ];
 
@@ -203,7 +205,10 @@ pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
             "reset",
         ],
     ),
-    ("csv", &["parse", "stringify"]),
+    (
+        "csv",
+        &["parse", "stringify", "open_stream", "next_row", "close"],
+    ),
     // The opt-in native bridge. Each member is a module-only builtin: the flat
     // spelling `ffi_open` is deliberately not in the registry, because a native
     // call is a capability-gated operation and not a name a program should find
@@ -231,7 +236,15 @@ pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
     ("hex", &["encode", "decode"]),
     (
         "json",
-        &["parse", "stringify", "parse_lines", "stringify_lines"],
+        &[
+            "parse",
+            "stringify",
+            "parse_lines",
+            "stringify_lines",
+            "open_lines",
+            "next_item",
+            "close",
+        ],
     ),
     // `filter`, `reduce`, `sort` and `reverse` are here for the same reason
     // `map` is: each is a flat builtin with a dotted spelling, and the member
@@ -390,7 +403,7 @@ pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
             "length",
         ],
     ),
-    ("toml", &["parse"]),
+    ("toml", &["parse", "stringify"]),
     (
         "tui",
         &[
@@ -415,6 +428,8 @@ pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
             "backend",
         ],
     ),
+    ("xml", &["parse", "stringify"]),
+    ("yaml", &["parse", "stringify"]),
     ("zip", &["read", "write"]),
     ("tar", &["read", "write"]),
     (
@@ -1030,9 +1045,20 @@ fn builtins_full() -> HashMap<String, Value> {
     );
     for name in [
         "csv_stringify",
+        "csv_open_stream",
+        "csv_next_row",
+        "csv_close",
         "json_parse_lines",
         "json_stringify_lines",
+        "json_open_lines",
+        "json_next_item",
+        "json_close",
         "toml_parse",
+        "toml_stringify",
+        "yaml_parse",
+        "yaml_stringify",
+        "xml_parse",
+        "xml_stringify",
         "zip_read",
         "zip_write",
         "tar_read",
@@ -3109,7 +3135,18 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "csv_stringify",
     "json_parse_lines",
     "json_stringify_lines",
+    "json_open_lines",
+    "json_next_item",
+    "json_close",
+    "csv_open_stream",
+    "csv_next_row",
+    "csv_close",
     "toml_parse",
+    "toml_stringify",
+    "yaml_parse",
+    "yaml_stringify",
+    "xml_parse",
+    "xml_stringify",
     "tui_frame",
     "tui_hsplit",
     "tui_vsplit",
@@ -3739,6 +3776,50 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
     ),
     ("toml_parse", "toml_parse(text) -> a record of the TOML document"),
     (
+        "toml_stringify",
+        "toml_stringify(record) -> text; a TOML document with sorted keys",
+    ),
+    (
+        "yaml_parse",
+        "yaml_parse(text) -> the value in the safe YAML subset; tags are refused",
+    ),
+    (
+        "yaml_stringify",
+        "yaml_stringify(any) -> text; block-style YAML with sorted keys",
+    ),
+    (
+        "xml_parse",
+        "xml_parse(text) -> an element record; DOCTYPE and external entities are refused",
+    ),
+    (
+        "xml_stringify",
+        "xml_stringify(element) -> text; sorted attributes and escaped text",
+    ),
+    (
+        "json_open_lines",
+        "json_open_lines(text) -> a JSON Lines reader handle, one item at a time",
+    ),
+    (
+        "json_next_item",
+        "json_next_item(handle) -> the next JSON item, or nothing at the end",
+    ),
+    (
+        "json_close",
+        "json_close(handle) -> nothing; releases the JSON Lines reader",
+    ),
+    (
+        "csv_open_stream",
+        "csv_open_stream(text) -> a CSV reader handle, one row at a time",
+    ),
+    (
+        "csv_next_row",
+        "csv_next_row(handle) -> the next row, or nothing at the end",
+    ),
+    (
+        "csv_close",
+        "csv_close(handle) -> nothing; releases the CSV reader",
+    ),
+    (
         "tui_frame",
         "tui.frame(text, number, number) -> text; a box of the given width and height",
     ),
@@ -4197,6 +4278,12 @@ pub const EFFECTFUL_BUILTINS: &[&str] = &[
     "files_open_lines",
     "files_next_line",
     "files_close",
+    "json_open_lines",
+    "json_next_item",
+    "json_close",
+    "csv_open_stream",
+    "csv_next_row",
+    "csv_close",
     "files_delete",
     "files_copy",
     "files_rename",
