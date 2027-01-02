@@ -1775,9 +1775,10 @@ that work.
 A decimal normally holds at most 18 places after the point. Addition,
 subtraction, multiplication and remainder are exact while the result fits; a
 result that would need more than 18 places, or that leaves the integer range, is
-a runtime error rather than a rounded value. Division answers to 18 places by
-default, rounded half away from zero. `decimal.sum(xs)` adds a list of decimals
-exactly, and the empty list is the decimal zero.
+a runtime error rather than a rounded value. Division answers to 18 places,
+rounded half away from zero, even when either operand was quantized wider.
+`decimal.sum(xs)` adds a list of decimals exactly, and the empty list is the
+decimal zero.
 
 The module spells its members `decimal.from_text`, `decimal.from_number`,
 `decimal.to_text`, `decimal.to_number`, `decimal.sum`, `decimal.sub`,
@@ -1788,16 +1789,24 @@ answers -1, 0 or 1 in exact numeric order. Explicit rounding takes one of
 `half_even`, `half_up`, `half_down`, `down`, `up`, `floor` or `ceil`.
 `decimal.quantize(d, places, mode)` fixes the result to exactly that many places
 and holds scales above 18 with a BigInt-backed mantissa, up to 1,000 places; a
-scale past that limit is a catchable runtime error. Division by zero and modulo
-by zero are descriptive runtime errors as well. The flat `abs`, `floor`, `ceil`
-and `round` functions also keep a decimal a decimal, and round ties away from
-zero.
+scale past that limit is a catchable runtime error. `decimal.round(d, places,
+mode)` stays within the ordinary 18-place bound; it also accepts a rounding mode
+as its second argument (`decimal.round(d, "up")`) to round to zero places, with
+no third argument. Division by zero and modulo by zero are descriptive runtime
+errors as well. The flat `abs`, `floor`, `ceil` and `round` functions also keep
+a decimal a decimal, and round ties away from zero. `abs` of the one decimal an
+`i128` cannot make positive, `-170141183460469231731687303715884105728`, is a
+catchable runtime error rather than a wrapped value; `neg` of that same decimal
+is likewise a catchable runtime error rather than a wrapped value.
 
 A decimal and a `number` never mix implicitly. `decimal.from_text("0.1") + 0.2`
 is a runtime error naming both kinds, because the number `0.1` is not exactly
 one tenth and treating it as if it were is the defect this type removes. The
 conversions are named and explicit: `decimal.from_number(n)` and
-`decimal.to_number(d)` both say out loud when an `f64` is substituted.
+`decimal.to_number(d)` both say out loud when an `f64` is substituted;
+`decimal.to_number` is lossy within the finite `number` range and refuses a
+decimal whose magnitude would overflow that range with a catchable runtime
+error.
 
 ```redblue
 set price to decimal.from_text("19.99")

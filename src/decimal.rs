@@ -83,6 +83,11 @@ pub struct Decimal {
 
 impl PartialEq for Decimal {
     fn eq(&self, other: &Self) -> bool {
+        if let (Some(left), Some(right)) =
+            (self.canonical_small_parts(), other.canonical_small_parts())
+        {
+            return left == right;
+        }
         self.canonical_parts() == other.canonical_parts()
     }
 }
@@ -91,9 +96,17 @@ impl Eq for Decimal {}
 
 impl Hash for Decimal {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        if let Some((negative, magnitude, scale)) = self.canonical_small_parts() {
+            let mut buffer = [0u8; 39];
+            let digits = decimal_digits(magnitude, &mut buffer);
+            negative.hash(state);
+            digits.hash(state);
+            scale.hash(state);
+            return;
+        }
         let (negative, digits, scale) = self.canonical_parts();
         negative.hash(state);
-        digits.hash(state);
+        digits.as_bytes().hash(state);
         scale.hash(state);
     }
 }
@@ -133,6 +146,23 @@ impl Decimal {
             Some(value) => value.abs().to_string(),
             None => self.mantissa.unsigned_abs().to_string(),
         }
+    }
+
+    fn canonical_small_parts(&self) -> Option<(bool, u128, u32)> {
+        if self.wide.is_some() {
+            return None;
+        }
+        if self.mantissa == 0 {
+            return Some((false, 0, 0));
+        }
+        let negative = self.mantissa < 0;
+        let mut magnitude = self.mantissa.unsigned_abs();
+        let mut scale = self.scale;
+        while scale > 0 && magnitude % 10 == 0 {
+            magnitude /= 10;
+            scale -= 1;
+        }
+        Some((negative, magnitude, scale))
     }
 
     fn canonical_parts(&self) -> (bool, String, u32) {
@@ -302,9 +332,10 @@ impl Decimal {
     }
 
     /// Rounds to `places` fractional digits using `mode`, normalizing trailing
-    /// zeros.
+    /// zeros. Ordinary rounding holds at most [`MAX_SCALE`] places; only
+    /// [`quantized_with_mode`](Self::quantized_with_mode) fixes a wider scale.
     pub fn rounded_with_mode(&self, places: u32, mode: RoundingMode) -> Result<Decimal, String> {
-        self.round_to_mode(places, mode, false, MAX_PRECISION)
+        self.round_to_mode(places, mode, false, MAX_SCALE)
     }
 
     /// Rounds to `places` fractional digits using `mode`, keeping exactly that
@@ -404,17 +435,61 @@ impl Decimal {
     /// `f64` has or than its shortest text round-trips, which is why it is a
     /// named function and never an implicit coercion.
     pub fn to_f64(&self) -> f64 {
-        if self.wide.is_some() {
-            let magnitude = self.signed_mantissa().abs().to_f64();
-            let value = magnitude / 10f64.powi(self.scale as i32);
-            if self.is_negative() {
-                -value
+        // Go through the exact decimal text so the mantissa and the scale are
+        // never separately rounded or overflowed to `inf`: `inf / inf` would be
+        // `NaN` for a scale above 308. Rust's decimal float parser rounds the
+        // full value and answers `0.0` on underflow or `±inf` on overflow.
+        self.to_string().parse::<f64>().unwrap_or_else(|_| {
+            debug_assert!(false, "Display emitted unparseable decimal text");
+            if self.is_zero() {
+                0.0
+            } else if self.is_negative() {
+                f64::NEG_INFINITY
             } else {
-                value
+                f64::INFINITY
             }
-        } else {
-            self.mantissa as f64 / 10f64.powi(self.scale as i32)
+        })
+    }
+
+    /// Calls `action` with the canonical decimal text, using a stack buffer
+    /// for the ordinary `i128` representation so key hashing does not allocate.
+    pub fn with_canonical_text<R>(&self, action: impl FnOnce(&str) -> R) -> R {
+        if let Some((negative, magnitude, scale)) = self.canonical_small_parts() {
+            let mut digit_buffer = [0u8; 39];
+            let digits = decimal_digits(magnitude, &mut digit_buffer);
+            let mut text = [0u8; 1100];
+            let mut used = 0;
+            if negative {
+                text[used] = b'-';
+                used += 1;
+            }
+            let scale = scale as usize;
+            if scale == 0 {
+                text[used..used + digits.len()].copy_from_slice(digits);
+                used += digits.len();
+            } else if digits.len() <= scale {
+                text[used] = b'0';
+                text[used + 1] = b'.';
+                used += 2;
+                let zeros = scale - digits.len();
+                text[used..used + zeros].fill(b'0');
+                used += zeros;
+                text[used..used + digits.len()].copy_from_slice(digits);
+                used += digits.len();
+            } else {
+                let split = digits.len() - scale;
+                text[used..used + split].copy_from_slice(&digits[..split]);
+                used += split;
+                text[used] = b'.';
+                used += 1;
+                text[used..used + digits.len() - split].copy_from_slice(&digits[split..]);
+                used += digits.len() - split;
+            }
+            let rendered = std::str::from_utf8(&text[..used])
+                .expect("canonical decimal text is ASCII digits, sign and point");
+            return action(rendered);
         }
+        action(&self.canonical_text())
     }
 
     /// The decimal as text, without trailing fractional zeros.
@@ -581,17 +656,7 @@ impl Decimal {
         if other.is_zero() {
             return Err("Division by zero".to_string());
         }
-        let wide = self.uses_wide_precision() || other.uses_wide_precision();
-        let target = if wide {
-            MAX_SCALE.max(self.scale).max(other.scale)
-        } else {
-            MAX_SCALE
-        };
-        if target > MAX_PRECISION {
-            return Err(format!(
-                "the decimal quotient needs {target} places after the point; a decimal can have at most {MAX_PRECISION}"
-            ));
-        }
+        let target = MAX_SCALE;
         if self.is_zero() {
             return Ok(Decimal::zero());
         }
@@ -616,7 +681,7 @@ impl Decimal {
             signed,
             target,
             true,
-            MAX_PRECISION,
+            MAX_SCALE,
             "the decimal quotient is too large to hold",
         )
     }
@@ -819,36 +884,30 @@ impl Decimal {
     /// A decimal with no fractional part is already whole. Otherwise the
     /// mantissa is divided by its scale, which is exact integer arithmetic:
     /// `floor(-1.2)` is `-2`, not `-1` by truncation.
-    pub fn floor(&self) -> Decimal {
+    pub fn floor(&self) -> Result<Decimal, String> {
         if self.uses_wide_precision() {
-            return self
-                .round_to_mode(0, RoundingMode::Floor, false, MAX_PRECISION)
-                .unwrap_or_else(|_| self.clone());
+            return self.round_to_mode(0, RoundingMode::Floor, false, MAX_PRECISION);
         }
-        self.whole(Whole::Floor)
+        Ok(self.whole(Whole::Floor))
     }
 
     /// The least whole decimal no less than this one, exactly.
-    pub fn ceil(&self) -> Decimal {
+    pub fn ceil(&self) -> Result<Decimal, String> {
         if self.uses_wide_precision() {
-            return self
-                .round_to_mode(0, RoundingMode::Ceil, false, MAX_PRECISION)
-                .unwrap_or_else(|_| self.clone());
+            return self.round_to_mode(0, RoundingMode::Ceil, false, MAX_PRECISION);
         }
-        self.whole(Whole::Ceil)
+        Ok(self.whole(Whole::Ceil))
     }
 
     /// The nearest whole decimal, with a tie rounded away from zero, exactly.
     ///
     /// This is the same tie rule as `round` on a `number`, and it never leaves
     /// the decimal kind, so money does not become an `f64` on the way.
-    pub fn round(&self) -> Decimal {
+    pub fn round(&self) -> Result<Decimal, String> {
         if self.uses_wide_precision() {
-            return self
-                .round_to_mode(0, RoundingMode::HalfUp, false, MAX_PRECISION)
-                .unwrap_or_else(|_| self.clone());
+            return self.round_to_mode(0, RoundingMode::HalfUp, false, MAX_PRECISION);
         }
-        self.whole(Whole::Round)
+        Ok(self.whole(Whole::Round))
     }
 
     fn whole(&self, direction: Whole) -> Decimal {
@@ -969,6 +1028,21 @@ fn compare_digits(
         }
         other => other,
     }
+}
+
+/// The ASCII decimal digits of `magnitude`, written from the end of `buffer`.
+fn decimal_digits(mut magnitude: u128, buffer: &mut [u8; 39]) -> &[u8] {
+    if magnitude == 0 {
+        buffer[38] = b'0';
+        return &buffer[38..];
+    }
+    let mut index = buffer.len();
+    while magnitude > 0 {
+        index -= 1;
+        buffer[index] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+    }
+    &buffer[index..]
 }
 
 fn pow10_big(power: u32) -> Result<BigInt, String> {

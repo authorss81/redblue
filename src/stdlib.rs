@@ -1706,6 +1706,18 @@ fn resolve_builtin(
             };
         }
     }
+    if matches!(name, "floor" | "ceil" | "round") {
+        if let Some(ValueKind::Decimal(decimal)) = args.first().map(|value| value.kind()) {
+            let rounded = match name {
+                "floor" => decimal.floor(),
+                "ceil" => decimal.ceil(),
+                _ => decimal.round(),
+            };
+            return rounded
+                .map(|decimal| Some(Value::Decimal(Box::new(decimal))))
+                .map_err(|message| crate::error::Error::Runtime(message, span));
+        }
+    }
     match builtin_function(name, args.to_vec()) {
         // `Value::Nothing()` out of `builtin_function` means the builtin ran and
         // has no answer to give — `sqrt` of a negative, `log` of zero, an
@@ -3478,7 +3490,7 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
     ("decimal_to_text", "decimal.to_text(decimal) -> text"),
     (
         "decimal_to_number",
-        "decimal.to_number(decimal) -> number, which is lossy when the decimal is finer than an f64",
+        "decimal.to_number(decimal) -> number, which is lossy when the decimal is finer than an f64 and refuses a value outside the finite number range",
     ),
     (
         "decimal_sum",
@@ -3522,7 +3534,7 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
     ),
     (
         "decimal_round",
-        "decimal.round(decimal, places?, mode?) -> decimal, rounded with half_even, half_up, half_down, down, up, floor or ceil",
+        "decimal.round(decimal, places?, mode?) -> decimal, rounded to at most 18 places with half_even, half_up, half_down, down, up, floor or ceil; a mode as the second argument rounds to zero places",
     ),
     (
         "decimal_floor",
@@ -4282,7 +4294,10 @@ impl Value {
     fn floor(&self) -> Value {
         match (self).kind() {
             ValueKind::Number(n) => Value::Number(n.floor()),
-            ValueKind::Decimal(decimal) => Value::Decimal(Box::new(decimal.floor())),
+            ValueKind::Decimal(decimal) => decimal
+                .floor()
+                .map(|value| Value::Decimal(Box::new(value)))
+                .unwrap_or(Value::Nothing()),
             ValueKind::BigInt(bigint) => Value::BigInt(bigint.clone()),
             _ => Value::Nothing(),
         }
@@ -4291,7 +4306,10 @@ impl Value {
     fn ceil(&self) -> Value {
         match (self).kind() {
             ValueKind::Number(n) => Value::Number(n.ceil()),
-            ValueKind::Decimal(decimal) => Value::Decimal(Box::new(decimal.ceil())),
+            ValueKind::Decimal(decimal) => decimal
+                .ceil()
+                .map(|value| Value::Decimal(Box::new(value)))
+                .unwrap_or(Value::Nothing()),
             ValueKind::BigInt(bigint) => Value::BigInt(bigint.clone()),
             _ => Value::Nothing(),
         }
@@ -4300,7 +4318,10 @@ impl Value {
     fn round(&self) -> Value {
         match (self).kind() {
             ValueKind::Number(n) => Value::Number(n.round()),
-            ValueKind::Decimal(decimal) => Value::Decimal(Box::new(decimal.round())),
+            ValueKind::Decimal(decimal) => decimal
+                .round()
+                .map(|value| Value::Decimal(Box::new(value)))
+                .unwrap_or(Value::Nothing()),
             ValueKind::BigInt(bigint) => Value::BigInt(bigint.clone()),
             _ => Value::Nothing(),
         }

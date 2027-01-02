@@ -3871,10 +3871,9 @@ fn group_value_hash(value: &Value) -> std::result::Result<u64, &'static str> {
                         ));
                     }
                     ValueKind::Decimal(decimal) => {
-                        results.push(hash_tagged_bytes(
-                            HASH_DECIMAL,
-                            decimal.canonical_text().as_bytes(),
-                        ));
+                        results.push(decimal.with_canonical_text(|text| {
+                            hash_tagged_bytes(HASH_DECIMAL, text.as_bytes())
+                        }));
                     }
                     ValueKind::BigInt(bigint) => {
                         // `bigint 42 is 42` is true, so equal values must share a
@@ -5075,7 +5074,15 @@ fn decimal_builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Valu
         }
         "decimal_to_number" => {
             let decimal = decimal_argument(span, "decimal.to_number", args, 0)?;
-            Value::number(decimal.to_f64(), span)?
+            let number = decimal.to_f64();
+            if !number.is_finite() {
+                return Err(Error::Runtime(
+                    "decimal.to_number: the decimal is too large to hold as a finite number"
+                        .to_string(),
+                    span,
+                ));
+            }
+            Value::Number(number)
         }
         "decimal_sum" => {
             let items = match (args.first()).kind() {
@@ -5214,11 +5221,19 @@ fn decimal_builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Valu
         }
         "decimal_floor" => {
             let decimal = decimal_argument(span, "decimal.floor", args, 0)?;
-            decimal_value(decimal.floor())
+            decimal_value(
+                decimal
+                    .floor()
+                    .map_err(|message| Error::Runtime(message, span))?,
+            )
         }
         "decimal_ceil" => {
             let decimal = decimal_argument(span, "decimal.ceil", args, 0)?;
-            decimal_value(decimal.ceil())
+            decimal_value(
+                decimal
+                    .ceil()
+                    .map_err(|message| Error::Runtime(message, span))?,
+            )
         }
         "decimal_quantize" => {
             let decimal = decimal_argument(span, "decimal.quantize", args, 0)?;
@@ -5340,6 +5355,14 @@ fn round_arguments(
     match args.get(1) {
         None => Ok((0, crate::decimal::RoundingMode::HalfUp)),
         Some(value) if matches!(value.kind(), ValueKind::Text(_)) => {
+            if args.get(2).is_some() {
+                return Err(Error::Runtime(
+                    format!(
+                        "{name}: a rounding mode as the second argument rounds to zero places and takes no third argument"
+                    ),
+                    span,
+                ));
+            }
             Ok((0, rounding_mode_argument(span, name, args, 1)?))
         }
         Some(value) => {
@@ -5364,9 +5387,6 @@ fn quantize_arguments(
             "decimal.quantize requires a whole number of places".to_string(),
             span,
         )),
-        Some(value) if matches!(value.kind(), ValueKind::Text(_)) => {
-            Ok((0, rounding_mode_argument(span, name, args, 1)?))
-        }
         Some(value) => {
             let places = decimal_places_argument(span, name, value)?;
             let mode = if args.get(2).is_some() {
