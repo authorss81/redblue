@@ -110,6 +110,50 @@ pub fn provenance_payload(
     )
 }
 
+/// The provenance fields a package discovery record may carry.
+///
+/// Discovery output reports whether an index entry is signed by a configured
+/// trusted key without turning an untrusted package into a failed listing.
+pub struct PackageProvenance<'a> {
+    pub publisher: &'a str,
+    pub public_key: &'a str,
+    pub signature: &'a str,
+    pub manifest: Option<&'a str>,
+    pub manifest_sha256: Option<&'a str>,
+    pub manifest_url: Option<&'a str>,
+}
+
+/// Verifies one discovery index entry against the configured trusted keys.
+///
+/// The same canonical payload and Ed25519 check used by installation are
+/// reused, so a discovery listing can never call an entry verified that
+/// `rb install` would refuse.
+pub fn verify_package_provenance(
+    name: &str,
+    version: &Version,
+    sha256: &str,
+    url: &str,
+    provenance: PackageProvenance<'_>,
+    trusted: &TrustedKeys,
+) -> Result<()> {
+    let entry = IndexEntry {
+        name: name.to_string(),
+        version: *version,
+        url: url.to_string(),
+        sha256: sha256.to_string(),
+        provenance: Provenance {
+            publisher: provenance.publisher.to_string(),
+            public_key: provenance.public_key.to_string(),
+            signature: provenance.signature.to_string(),
+        },
+        manifest: provenance.manifest.map(str::to_string),
+        manifest_url: provenance.manifest_url.map(str::to_string),
+        manifest_sha256: provenance.manifest_sha256.map(str::to_string),
+        path: None,
+    };
+    verify_provenance(name, version, &entry, &entry.provenance, trusted)
+}
+
 /// A configured trust anchor for signed registry provenance.
 ///
 /// Verification never trusts the `public_key` embedded in an index entry by
@@ -401,6 +445,37 @@ impl RemoteRegistry {
         Ok(Some(text))
     }
 
+    /// Fetches one registry-relative document with the shared ETag HTTP cache.
+    ///
+    /// A missing document is `None` both online (HTTP 404) and offline (no
+    /// cached body), so discovery can probe candidate taxonomy files without
+    /// turning an absent optional file into a fatal error. Paths are validated
+    /// as registry-relative before any request or cache lookup.
+    pub fn document_optional(&self, relative: &str) -> Result<Option<String>> {
+        check_relative_document_path(relative)?;
+        let url = join_url(&self.base_url, relative);
+        let what = format!("registry document '{relative}'");
+        if self.offline {
+            let (body_path, _) = self.http_cache_paths(&url);
+            if !body_path.is_file() {
+                return Ok(None);
+            }
+        }
+        let Some(body) = self.http_get(&url, &what, MAX_INDEX_BYTES)? else {
+            return Ok(None);
+        };
+        let text = String::from_utf8(body.bytes.clone()).map_err(|_| {
+            Error::Runtime(
+                format!("Registry document '{relative}' at '{url}' is not valid UTF-8 text"),
+                Span::unknown(),
+            )
+        })?;
+        if body.fresh {
+            self.store_http(&url, &body.bytes, body.etag.as_deref())?;
+        }
+        Ok(Some(text))
+    }
+
     /// Package names near `target` in this remote registry, for the typosquat
     /// guard.
     ///
@@ -436,20 +511,7 @@ impl RemoteRegistry {
     }
 
     fn index_url(&self, name: &str) -> String {
-        let canonical = name.to_ascii_lowercase();
-        let chars: Vec<char> = canonical.chars().collect();
-        let relative = if chars.len() >= 4 {
-            let first: String = chars[..2].iter().collect();
-            let second: String = chars[2..4].iter().collect();
-            format!("index/{first}/{second}/{canonical}.json")
-        } else if chars.len() == 3 {
-            let first: String = chars[..2].iter().collect();
-            let third: String = chars[2..3].iter().collect();
-            format!("index/{first}/{third}/{canonical}.json")
-        } else {
-            format!("index/{canonical}.json")
-        };
-        join_url(&self.base_url, &relative)
+        join_url(&self.base_url, &index_relative_path(name))
     }
 
     fn entries_for(&self, name: &str) -> Option<Vec<IndexEntry>> {
@@ -1620,6 +1682,45 @@ fn check_relative_path(name: &str, version: &Version, path: &str) -> Result<Stri
         ));
     }
     Ok(expected)
+}
+
+/// The sparse index path for `name`: `index/<aa>/<bb>/<name>.json`.
+pub fn index_relative_path(name: &str) -> String {
+    let canonical = name.to_ascii_lowercase();
+    let chars: Vec<char> = canonical.chars().collect();
+    if chars.len() >= 4 {
+        let first: String = chars[..2].iter().collect();
+        let second: String = chars[2..4].iter().collect();
+        format!("index/{first}/{second}/{canonical}.json")
+    } else if chars.len() == 3 {
+        let first: String = chars[..2].iter().collect();
+        let third: String = chars[2..3].iter().collect();
+        format!("index/{first}/{third}/{canonical}.json")
+    } else {
+        format!("index/{canonical}.json")
+    }
+}
+
+fn check_relative_document_path(relative: &str) -> Result<()> {
+    if relative.is_empty()
+        || relative.starts_with('/')
+        || relative.contains('\\')
+        || relative
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(Error::Runtime(
+            format!("Registry document path '{relative}' is not a safe relative path"),
+            Span::unknown(),
+        ));
+    }
+    if relative.contains("://") {
+        return Err(Error::Runtime(
+            format!("Registry document path '{relative}' must be relative to the registry root"),
+            Span::unknown(),
+        ));
+    }
+    Ok(())
 }
 
 fn join_url(base: &str, relative: &str) -> String {
