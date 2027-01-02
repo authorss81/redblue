@@ -170,11 +170,23 @@ fn parse_options(command: &str, rest: &[String]) -> Result<Options> {
             continue;
         }
         if token == "--json" {
+            if !matches!(command, "search" | "list" | "info") {
+                return Err(Error::Runtime(
+                    format!("rb {command} does not take --json"),
+                    Span::unknown(),
+                ));
+            }
             options.json = true;
             index += 1;
             continue;
         }
         if matches!(token.as_str(), "--category" | "--kind") {
+            if !matches!(command, "search" | "list") {
+                return Err(Error::Runtime(
+                    format!("rb {command} does not take {token}"),
+                    Span::unknown(),
+                ));
+            }
             let value = rest.get(index + 1).ok_or_else(|| {
                 Error::Runtime(
                     format!("rb {command} {token} needs a package domain"),
@@ -195,6 +207,17 @@ fn parse_options(command: &str, rest: &[String]) -> Result<Options> {
             .strip_prefix("--category=")
             .or_else(|| token.strip_prefix("--kind="))
         {
+            if !matches!(command, "search" | "list") {
+                let flag = if token.starts_with("--kind") {
+                    "--kind"
+                } else {
+                    "--category"
+                };
+                return Err(Error::Runtime(
+                    format!("rb {command} does not take {flag}"),
+                    Span::unknown(),
+                ));
+            }
             if value.is_empty() || value.starts_with('-') {
                 return Err(Error::Runtime(
                     format!("rb {command} {token} needs a non-empty package domain"),
@@ -206,6 +229,12 @@ fn parse_options(command: &str, rest: &[String]) -> Result<Options> {
             continue;
         }
         if token == "--limit" || token.starts_with("--limit=") {
+            if !matches!(command, "search" | "list") {
+                return Err(Error::Runtime(
+                    format!("rb {command} does not take --limit"),
+                    Span::unknown(),
+                ));
+            }
             let value = if let Some(value) = token.strip_prefix("--limit=") {
                 value.to_string()
             } else {
@@ -234,6 +263,12 @@ fn parse_options(command: &str, rest: &[String]) -> Result<Options> {
             continue;
         }
         if token == "--version" || token.starts_with("--version=") {
+            if command != "info" {
+                return Err(Error::Runtime(
+                    format!("rb {command} does not take --version"),
+                    Span::unknown(),
+                ));
+            }
             let value = if let Some(value) = token.strip_prefix("--version=") {
                 value.to_string()
             } else {
@@ -2410,6 +2445,56 @@ impl DiscoverySource {
     }
 }
 
+/// Maximum number of taxonomy concept hints accepted for one discovery
+/// command. A registry taxonomy is untrusted input (up to `MAX_INDEX_BYTES`),
+/// so discovery must stop with a named error instead of walking an unbounded
+/// concept list and issuing one network request per entry.
+const MAX_DISCOVERY_HINTS: usize = 128;
+
+/// Maximum number of candidate packages collected for one discovery command.
+const MAX_DISCOVERY_CANDIDATES: usize = 256;
+
+/// Maximum number of registry documents fetched while resolving one discovery
+/// command (capability documents plus package index documents).
+const MAX_DISCOVERY_DOCUMENTS: usize = 256;
+
+/// Counts registry document requests issued by a single discovery operation.
+#[derive(Debug, Default)]
+struct DiscoveryBudget {
+    documents: usize,
+}
+
+impl DiscoveryBudget {
+    fn consume(&mut self, what: &str) -> Result<()> {
+        self.documents += 1;
+        if self.documents > MAX_DISCOVERY_DOCUMENTS {
+            return Err(Error::Runtime(
+                format!(
+                    "Registry discovery exceeded the limit of {MAX_DISCOVERY_DOCUMENTS} \
+                     document requests while reading {what}; narrow the requested domain or \
+                     taxonomy"
+                ),
+                Span::unknown(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn push_concept_hint(out: &mut Vec<ConceptHint>, hint: ConceptHint) -> Result<()> {
+    if out.len() >= MAX_DISCOVERY_HINTS {
+        return Err(Error::Runtime(
+            format!(
+                "Registry taxonomy exceeds the discovery limit of {MAX_DISCOVERY_HINTS} \
+                 concept hints; split the taxonomy into smaller category documents"
+            ),
+            Span::unknown(),
+        ));
+    }
+    out.push(hint);
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default)]
 struct ConceptHint {
     id: Option<String>,
@@ -2988,12 +3073,15 @@ fn collect_concepts(
                 let title = fields_text(&fields, &["title", "summary", "description"]);
                 let category = fields_text(&fields, &["category"])
                     .or_else(|| doc_category.map(str::to_string));
-                out.push(ConceptHint {
-                    id,
-                    name,
-                    title,
-                    category,
-                });
+                push_concept_hint(
+                    out,
+                    ConceptHint {
+                        id,
+                        name,
+                        title,
+                        category,
+                    },
+                )?;
                 return Ok(());
             }
             for (key, nested) in fields.iter() {
@@ -3005,33 +3093,42 @@ fn collect_concepts(
                         let category = fields_text(&inner, &["category"])
                             .or_else(|| doc_category.map(str::to_string));
                         if name.is_some() || title.is_some() {
-                            out.push(ConceptHint {
-                                id: Some(key.clone()),
-                                name,
-                                title,
-                                category,
-                            });
+                            push_concept_hint(
+                                out,
+                                ConceptHint {
+                                    id: Some(key.clone()),
+                                    name,
+                                    title,
+                                    category,
+                                },
+                            )?;
                         }
                     }
                     ValueKind::Text(text) => {
-                        out.push(ConceptHint {
-                            id: Some(key.clone()),
-                            name: Some(text.as_str().to_string()),
-                            title: None,
-                            category: doc_category.map(str::to_string),
-                        });
+                        push_concept_hint(
+                            out,
+                            ConceptHint {
+                                id: Some(key.clone()),
+                                name: Some(text.as_str().to_string()),
+                                title: None,
+                                category: doc_category.map(str::to_string),
+                            },
+                        )?;
                     }
                     _ => {}
                 }
             }
         }
         ValueKind::Text(text) => {
-            out.push(ConceptHint {
-                id: Some(text.as_str().to_string()),
-                name: None,
-                title: None,
-                category: doc_category.map(str::to_string),
-            });
+            push_concept_hint(
+                out,
+                ConceptHint {
+                    id: Some(text.as_str().to_string()),
+                    name: None,
+                    title: None,
+                    category: doc_category.map(str::to_string),
+                },
+            )?;
         }
         _ => {}
     }
@@ -3043,6 +3140,7 @@ fn parse_taxonomy_document(
     expected_domain: &str,
     label: &str,
     inferred_domain: Option<&str>,
+    inferred_category: Option<&str>,
 ) -> Result<(bool, Vec<ConceptHint>)> {
     let document = crate::runtime::parse_json_document(text).map_err(|message| {
         Error::Runtime(
@@ -3062,8 +3160,8 @@ fn parse_taxonomy_document(
                         return Ok((false, hints));
                     }
                 }
-                let doc_category =
-                    fields_text(&fields, &["category"]).or_else(|| inferred_domain.and(None));
+                let doc_category = fields_text(&fields, &["category"])
+                    .or_else(|| inferred_category.map(str::to_string));
                 collect_concepts(
                     concepts,
                     doc_domain.as_deref().or(Some(expected_domain)),
@@ -3081,7 +3179,8 @@ fn parse_taxonomy_document(
                         return Ok((false, hints));
                     }
                 }
-                let category = fields_text(&fields, &["category"]);
+                let category = fields_text(&fields, &["category"])
+                    .or_else(|| inferred_category.map(str::to_string));
                 collect_concepts(
                     packages,
                     doc_domain.as_deref().or(Some(expected_domain)),
@@ -3104,7 +3203,8 @@ fn parse_taxonomy_document(
                         return Ok((false, hints));
                     }
                 }
-                let category = fields_text(&fields, &["category"]);
+                let category = fields_text(&fields, &["category"])
+                    .or_else(|| inferred_category.map(str::to_string));
                 collect_concepts(
                     &document,
                     doc_domain.as_deref().or(Some(expected_domain)),
@@ -3117,7 +3217,8 @@ fn parse_taxonomy_document(
                 let category = match entry.kind() {
                     ValueKind::Record(inner) => fields_text(&inner, &["category"]),
                     _ => None,
-                };
+                }
+                .or_else(|| inferred_category.map(str::to_string));
                 collect_concepts(
                     entry,
                     Some(expected_domain),
@@ -3136,7 +3237,8 @@ fn parse_taxonomy_document(
                                 let domain = fields_text(&inner, &["domain", "kind", "name"])
                                     .map(|text| text.to_ascii_lowercase());
                                 if domain.as_deref() == Some(expected_domain) {
-                                    let category = fields_text(&inner, &["category"]);
+                                    let category = fields_text(&inner, &["category"])
+                                        .or_else(|| inferred_category.map(str::to_string));
                                     if let Some(concepts) = inner.get("concepts") {
                                         collect_concepts(
                                             concepts,
@@ -3152,7 +3254,12 @@ fn parse_taxonomy_document(
                     }
                     ValueKind::Record(map) => {
                         if let Some(entry) = map.get(expected_domain) {
-                            collect_concepts(entry, Some(expected_domain), None, &mut hints)?;
+                            collect_concepts(
+                                entry,
+                                Some(expected_domain),
+                                inferred_category,
+                                &mut hints,
+                            )?;
                             return Ok((true, hints));
                         }
                     }
@@ -3162,7 +3269,12 @@ fn parse_taxonomy_document(
             Ok((false, hints))
         }
         ValueKind::List(_) => {
-            collect_concepts(&document, Some(expected_domain), None, &mut hints)?;
+            collect_concepts(
+                &document,
+                Some(expected_domain),
+                inferred_category,
+                &mut hints,
+            )?;
             Ok((true, hints))
         }
         _ => Ok((false, hints)),
@@ -3206,20 +3318,26 @@ fn collect_json_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn local_taxonomy_domain(taxonomy_root: &Path, path: &Path) -> Option<String> {
+fn local_taxonomy_domain(taxonomy_root: &Path, path: &Path) -> Option<(String, Option<String>)> {
     let relative = path.strip_prefix(taxonomy_root).ok()?;
     let components: Vec<String> = relative
         .components()
         .filter_map(|component| component.as_os_str().to_str().map(str::to_string))
         .collect();
     if components.len() >= 2 {
-        return Some(components[0].to_ascii_lowercase());
-    }
-    if components.len() == 1 {
-        return path
+        let domain = components[0].to_ascii_lowercase();
+        let category = path
             .file_stem()
             .and_then(|stem| stem.to_str())
             .map(|stem| stem.to_ascii_lowercase());
+        return Some((domain, category));
+    }
+    if components.len() == 1 {
+        let domain = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(|stem| stem.to_ascii_lowercase())?;
+        return Some((domain, None));
     }
     None
 }
@@ -3241,10 +3359,28 @@ fn load_taxonomy_hints(source: &DiscoverySource, domain: &str) -> Result<(Vec<Co
                     ))
                 })?;
                 let inferred = local_taxonomy_domain(&taxonomy_root, &path);
-                let (applies, mut parsed) =
-                    parse_taxonomy_document(&text, domain, &label, inferred.as_deref())?;
+                let (inferred_domain, inferred_category) = match &inferred {
+                    Some((domain, category)) => (Some(domain.as_str()), Some(category.as_deref())),
+                    None => (None, None),
+                };
+                let (applies, mut parsed) = parse_taxonomy_document(
+                    &text,
+                    domain,
+                    &label,
+                    inferred_domain,
+                    inferred_category.flatten(),
+                )?;
                 if applies {
                     found_document = true;
+                    if hints.len() + parsed.len() > MAX_DISCOVERY_HINTS {
+                        return Err(Error::Runtime(
+                            format!(
+                                "Registry taxonomy for domain '{domain}' exceeds the discovery \
+                                 limit of {MAX_DISCOVERY_HINTS} concept hints"
+                            ),
+                            Span::unknown(),
+                        ));
+                    }
                     hints.append(&mut parsed);
                 }
             }
@@ -3257,9 +3393,19 @@ fn load_taxonomy_hints(source: &DiscoverySource, domain: &str) -> Result<(Vec<Co
                         root_taxonomy.display()
                     ))
                 })?;
-                let (applies, mut parsed) = parse_taxonomy_document(&text, domain, &label, None)?;
+                let (applies, mut parsed) =
+                    parse_taxonomy_document(&text, domain, &label, None, None)?;
                 if applies {
                     found_document = true;
+                    if hints.len() + parsed.len() > MAX_DISCOVERY_HINTS {
+                        return Err(Error::Runtime(
+                            format!(
+                                "Registry taxonomy for domain '{domain}' exceeds the discovery \
+                                 limit of {MAX_DISCOVERY_HINTS} concept hints"
+                            ),
+                            Span::unknown(),
+                        ));
+                    }
                     hints.append(&mut parsed);
                 }
             }
@@ -3281,17 +3427,35 @@ fn load_taxonomy_hints(source: &DiscoverySource, domain: &str) -> Result<(Vec<Co
                 let Some(text) = registry.document_optional(&relative)? else {
                     continue;
                 };
-                let inferred = if relative.starts_with(&format!("taxonomy/{domain}/"))
-                    || relative == format!("taxonomy/{domain}.json")
-                {
-                    Some(domain.to_string())
-                } else {
-                    None
-                };
-                let (applies, mut parsed) =
-                    parse_taxonomy_document(&text, domain, &relative, inferred.as_deref())?;
+                let (inferred_domain, inferred_category) =
+                    if let Some(rest) = relative.strip_prefix(&format!("taxonomy/{domain}/")) {
+                        (
+                            Some(domain.to_string()),
+                            rest.strip_suffix(".json").map(str::to_string),
+                        )
+                    } else if relative == format!("taxonomy/{domain}.json") {
+                        (Some(domain.to_string()), None)
+                    } else {
+                        (None, None)
+                    };
+                let (applies, mut parsed) = parse_taxonomy_document(
+                    &text,
+                    domain,
+                    &relative,
+                    inferred_domain.as_deref(),
+                    inferred_category.as_deref(),
+                )?;
                 if applies {
                     found_document = true;
+                    if hints.len() + parsed.len() > MAX_DISCOVERY_HINTS {
+                        return Err(Error::Runtime(
+                            format!(
+                                "Registry taxonomy for domain '{domain}' exceeds the discovery \
+                                 limit of {MAX_DISCOVERY_HINTS} concept hints"
+                            ),
+                            Span::unknown(),
+                        ));
+                    }
                     hints.append(&mut parsed);
                 }
             }
@@ -3401,7 +3565,12 @@ fn evaluate_provenance(
                 trusted,
             ) {
                 Ok(()) => ("verified".to_string(), true, publisher),
-                Err(_) => ("unverified".to_string(), false, publisher),
+                Err(_) => {
+                    let untrusted = trusted.is_empty()
+                        || matches!(trusted.contains_public_key(public_key), Ok(false));
+                    let status = if untrusted { "untrusted" } else { "invalid" };
+                    (status.to_string(), false, publisher)
+                }
             }
         } else {
             ("invalid".to_string(), false, publisher)
@@ -3513,6 +3682,7 @@ fn discovery_candidates(
     project: Option<&Path>,
     options: &Options,
     domain: &str,
+    stop_at_limit: Option<usize>,
 ) -> Result<Vec<ResolvedPackage>> {
     validate_domain(domain)?;
     let cwd = env::current_dir()
@@ -3521,19 +3691,29 @@ fn discovery_candidates(
     let source = DiscoverySource::open(project, &cache_base, options)?;
     let trusted = load_trusted_keys(project, options)?;
     let (hints, found_taxonomy) = load_taxonomy_hints(&source, domain)?;
-    if !found_taxonomy && source.directory_root().is_none() && source.is_remote_offline() {
+    if !found_taxonomy && source.directory_root().is_none() {
+        if source.is_remote_offline() {
+            return Err(Error::Runtime(
+                format!(
+                    "Offline registry cache miss for the taxonomy of package domain '{domain}': \
+                     run the command online first to populate the cache"
+                ),
+                Span::unknown(),
+            ));
+        }
         return Err(Error::Runtime(
             format!(
-                "Offline registry cache miss for the taxonomy of package domain '{domain}': \
-                 run the command online first to populate the cache"
+                "Registry did not publish taxonomy for package domain '{domain}': no taxonomy \
+                 document was found for this domain"
             ),
             Span::unknown(),
         ));
     }
+    let mut budget = DiscoveryBudget::default();
     let mut contexts: BTreeMap<String, (String, DiscoveryContext)> = BTreeMap::new();
-    let mut insert_candidate = |name: String, context: DiscoveryContext| {
+    let mut insert_candidate = |name: String, context: DiscoveryContext| -> Result<()> {
         if !manifest::is_module_name(&name) {
-            return;
+            return Ok(());
         }
         let key = name.to_ascii_lowercase();
         if let Some((_, existing)) = contexts.get_mut(&key) {
@@ -3556,9 +3736,20 @@ fn discovery_candidates(
                 existing.verified = context.verified;
             }
         } else {
+            if contexts.len() >= MAX_DISCOVERY_CANDIDATES {
+                return Err(Error::Runtime(
+                    format!(
+                        "Registry discovery exceeded the limit of {MAX_DISCOVERY_CANDIDATES} \
+                         candidate packages; narrow the requested domain or taxonomy"
+                    ),
+                    Span::unknown(),
+                ));
+            }
             contexts.insert(key, (name, context));
         }
+        Ok(())
     };
+    let mut fetched_capabilities: BTreeSet<String> = BTreeSet::new();
     for hint in &hints {
         let mut context = DiscoveryContext {
             domain: Some(domain.to_string()),
@@ -3574,20 +3765,23 @@ fn discovery_candidates(
         normalized_lowercase(&mut context.categories);
         if let Some(id) = &hint.id {
             context.capabilities.push(id.clone());
-            if let Some(text) = fetch_capability_document(&source, id)? {
-                let details = parse_capability_document(&text)?;
-                context.capabilities.extend(details.capabilities);
-                normalize_string_list(&mut context.capabilities);
-                if details.verified.is_some() {
-                    context.verified = details.verified;
-                }
-                for package in details.packages {
-                    insert_candidate(package, context.clone());
+            if fetched_capabilities.insert(id.clone()) {
+                budget.consume(&format!("capability document for '{id}'"))?;
+                if let Some(text) = fetch_capability_document(&source, id)? {
+                    let details = parse_capability_document(&text)?;
+                    context.capabilities.extend(details.capabilities);
+                    normalize_string_list(&mut context.capabilities);
+                    if details.verified.is_some() {
+                        context.verified = details.verified;
+                    }
+                    for package in details.packages {
+                        insert_candidate(package, context.clone())?;
+                    }
                 }
             }
         }
         if let Some(name) = &hint.name {
-            insert_candidate(name.clone(), context);
+            insert_candidate(name.clone(), context)?;
         }
     }
     if let Some(root) = source.directory_root() {
@@ -3617,7 +3811,7 @@ fn discovery_candidates(
                             categories: vec![domain.to_string()],
                             ..DiscoveryContext::default()
                         },
-                    );
+                    )?;
                 }
             }
         }
@@ -3626,50 +3820,85 @@ fn discovery_candidates(
     if let Some(root) = source.directory_root() {
         let mut files = Vec::new();
         collect_json_files(&root.join("index"), &mut files)?;
+        let domain_prefix = format!("{domain}_");
         for file in files {
             let stem = file
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .unwrap_or("unknown")
                 .to_string();
-            let text = fs::read_to_string(&file).map_err(|error| {
-                Error::Io(format!(
-                    "Cannot read registry index '{}': {error}",
-                    file.display()
-                ))
-            })?;
-            let pkg = parse_package_document(&stem, &text)?;
-            preloaded.insert(pkg.name.to_ascii_lowercase(), pkg);
+            let stem_lower = stem.to_ascii_lowercase();
+            let relevant =
+                contexts.contains_key(&stem_lower) || stem_lower.starts_with(&domain_prefix);
+            let text = match fs::read_to_string(&file) {
+                Ok(text) => text,
+                Err(error) if relevant => {
+                    return Err(Error::Io(format!(
+                        "Cannot read registry index '{}': {error}",
+                        file.display()
+                    )))
+                }
+                Err(_) => continue,
+            };
+            match parse_package_document(&stem, &text) {
+                Ok(pkg) => {
+                    if relevant || package_matches_domain(&pkg, domain) {
+                        preloaded.insert(pkg.name.to_ascii_lowercase(), pkg);
+                    }
+                }
+                Err(error) if relevant => return Err(error),
+                Err(_) => continue,
+            }
+        }
+    }
+    let mut ordered_keys: BTreeSet<String> = contexts.keys().cloned().collect();
+    for (key, pkg) in &preloaded {
+        if package_matches_domain(pkg, domain) {
+            ordered_keys.insert(key.clone());
         }
     }
     let mut packages: BTreeMap<String, DiscoveryPackage> = BTreeMap::new();
-    for (key, (name, context)) in contexts {
-        let mut pkg = if let Some(pkg) = preloaded.remove(&key) {
-            pkg
-        } else if let Some(text) = source.read_document(&registry::index_relative_path(&name))? {
-            parse_package_document(&name, &text)?
-        } else if let Some(root) = source.directory_root() {
-            match local_module_package(root, &name) {
-                Some(pkg) => pkg,
-                None => continue,
-            }
-        } else if source.is_remote_offline() {
-            return Err(Error::Runtime(
-                format!(
-                    "Offline registry cache miss for the index of package '{name}': run the \
-                     command online first to populate the cache"
-                ),
-                Span::unknown(),
-            ));
-        } else {
-            continue;
-        };
-        apply_context(&mut pkg, &context);
-        packages.insert(key, pkg);
-    }
-    for (key, pkg) in preloaded {
-        if package_matches_domain(&pkg, domain) {
+    let mut reached_limit = false;
+    for key in ordered_keys {
+        if stop_at_limit.is_some_and(|limit| packages.len() >= limit) {
+            reached_limit = true;
+            break;
+        }
+        if let Some((name, context)) = contexts.remove(&key) {
+            let mut pkg = if let Some(pkg) = preloaded.remove(&key) {
+                pkg
+            } else {
+                budget.consume(&format!("index document for '{name}'"))?;
+                if let Some(text) = source.read_document(&registry::index_relative_path(&name))? {
+                    parse_package_document(&name, &text)?
+                } else if let Some(root) = source.directory_root() {
+                    match local_module_package(root, &name) {
+                        Some(pkg) => pkg,
+                        None => continue,
+                    }
+                } else if source.is_remote_offline() {
+                    return Err(Error::Runtime(
+                        format!(
+                            "Offline registry cache miss for the index of package '{name}': run \
+                             the command online first to populate the cache"
+                        ),
+                        Span::unknown(),
+                    ));
+                } else {
+                    continue;
+                }
+            };
+            apply_context(&mut pkg, &context);
             packages.insert(key, pkg);
+        } else if let Some(pkg) = preloaded.remove(&key) {
+            packages.insert(key, pkg);
+        }
+    }
+    if !reached_limit {
+        for (key, pkg) in preloaded {
+            if package_matches_domain(&pkg, domain) {
+                packages.insert(key, pkg);
+            }
         }
     }
     let mut resolved = Vec::new();
@@ -3692,7 +3921,9 @@ fn discovered_packages(
     domain: &str,
     query: Option<&str>,
 ) -> Result<Vec<ResolvedPackage>> {
-    let mut packages = discovery_candidates(project, options, domain)?;
+    let has_query = query.is_some_and(|query| !query.trim().is_empty());
+    let stop_at_limit = if has_query { None } else { options.limit };
+    let mut packages = discovery_candidates(project, options, domain, stop_at_limit)?;
     if let Some(query) = query {
         let trimmed = query.trim();
         if !trimmed.is_empty() {
@@ -3894,9 +4125,9 @@ fn cmd_search(options: &Options) -> Result<String> {
             Span::unknown(),
         ));
     }
-    if options.version.is_some() || options.limit.is_some() || options.json {
+    if options.limit.is_some() || options.json {
         return Err(Error::Runtime(
-            "rb search --json/--limit/--version needs --category <domain>".to_string(),
+            "rb search --json/--limit needs --category <domain>".to_string(),
             Span::unknown(),
         ));
     }
@@ -3984,7 +4215,9 @@ fn enrich_package_capabilities(source: &DiscoverySource, pkg: &mut DiscoveryPack
         ids.extend(version.capabilities.iter().cloned());
     }
     normalize_string_list(&mut ids);
+    let mut budget = DiscoveryBudget::default();
     for id in ids {
+        budget.consume(&format!("capability document for '{id}'"))?;
         if let Some(text) = fetch_capability_document(source, &id)? {
             let details = parse_capability_document(&text)?;
             pkg.capabilities.extend(details.capabilities);

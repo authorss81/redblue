@@ -706,6 +706,519 @@ fn edge_malformed_taxonomy_index_and_checksum_are_named_errors() {
     );
 }
 
+#[test]
+fn edge_discovery_rejects_flags_that_do_not_apply_to_the_command() {
+    let base = scratch("discovery-flag-errors");
+    let registry = base.join("registry");
+    let manifest = "name app\nversion 0.1.0\n";
+    write(&base.join("redblue.manifest"), manifest);
+    write(
+        &index_path(&registry, "Foo"),
+        r#"{
+            "name": "Foo",
+            "domain": "data",
+            "versions": [
+                {
+                    "version": "1.0.0",
+                    "url": "/Foo-1.0.0.rb",
+                    "sha256": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+                },
+                {
+                    "version": "2.0.0",
+                    "url": "/Foo-2.0.0.rb",
+                    "sha256": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+                }
+            ]
+        }"#,
+    );
+    let registry_text = registry.to_str().unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &[
+                "pkg",
+                "add",
+                "Foo",
+                "--version",
+                "1.2.0",
+                "--registry",
+                registry_text,
+            ],
+            "rb add does not take --version",
+        ),
+        (
+            &[
+                "pkg",
+                "install",
+                "Foo",
+                "--limit",
+                "5",
+                "--registry",
+                registry_text,
+            ],
+            "rb install does not take --limit",
+        ),
+        (
+            &["pkg", "update", "--json", "--registry", registry_text],
+            "rb update does not take --json",
+        ),
+        (
+            &[
+                "pkg",
+                "remove",
+                "Foo",
+                "--category",
+                "data",
+                "--registry",
+                registry_text,
+            ],
+            "rb remove does not take --category",
+        ),
+        (
+            &[
+                "search",
+                "--category",
+                "data",
+                "--version",
+                "2.0.0",
+                "--registry",
+                registry_text,
+            ],
+            "rb search does not take --version",
+        ),
+        (
+            &[
+                "pkg",
+                "list",
+                "--kind",
+                "data",
+                "--version",
+                "2.0.0",
+                "--registry",
+                registry_text,
+            ],
+            "rb list does not take --version",
+        ),
+        (
+            &[
+                "pkg",
+                "info",
+                "Foo",
+                "--category",
+                "data",
+                "--registry",
+                registry_text,
+            ],
+            "rb info does not take --category",
+        ),
+    ];
+    for (args, expected) in cases {
+        let rendered_args = args.join(" ");
+        let output = run_in(&base, args);
+        assert!(
+            !output.status.success(),
+            "`rb {rendered_args}` must be rejected, stdout:\n{}",
+            stdout(&output)
+        );
+        let err = stderr(&output);
+        assert!(
+            err.contains(expected),
+            "`rb {rendered_args}` should report '{expected}', got:\n{err}"
+        );
+        assert!(
+            !err.contains("Usage:"),
+            "`rb {rendered_args}` must fail with a named error, got:\n{err}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(base.join("redblue.manifest")).unwrap(),
+        manifest,
+        "rejected flags must leave redblue.manifest untouched"
+    );
+    assert!(
+        !base.join("redblue.lock").exists(),
+        "rejected flags must not create a lockfile"
+    );
+}
+
+#[test]
+fn edge_directory_discovery_skips_malformed_unrelated_index_entries() {
+    let base = scratch("discovery-skip-unrelated");
+    let registry = base.join("registry");
+    write(
+        &registry.join("taxonomy/data/formats.json"),
+        r#"{
+            "domain": "data",
+            "category": "formats",
+            "concepts": [
+                {
+                    "id": "data.formats.json_parser",
+                    "canonical_name": "data_json_parser",
+                    "title": "JSON parser"
+                }
+            ]
+        }"#,
+    );
+    write(
+        &index_path(&registry, "data_json_parser"),
+        r#"{
+            "name": "data_json_parser",
+            "description": "Deterministic JSON parser",
+            "license": "MIT",
+            "domain": "data",
+            "verified": true,
+            "versions": [
+                {
+                    "version": "1.0.0",
+                    "url": "/data_json_parser-1.0.0.rb",
+                    "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                }
+            ]
+        }"#,
+    );
+    write(&index_path(&registry, "zz_broken"), "{ not valid json");
+    write(
+        &index_path(&registry, "zz_versionless"),
+        r#"{
+            "name": "zz_versionless",
+            "domain": "web",
+            "versions": [
+                {
+                    "url": "/zz_versionless-1.0.0.rb"
+                }
+            ]
+        }"#,
+    );
+    let output = run_in(
+        &base,
+        &[
+            "search",
+            "--category",
+            "data",
+            "--registry",
+            registry.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "unrelated malformed index entries must not abort data discovery:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let out = stdout(&output);
+    assert!(
+        out.contains("data_json_parser 1.0.0") && !out.contains("zz_broken"),
+        "discovery should list only the valid requested-domain package:\n{out}"
+    );
+}
+
+#[test]
+fn edge_untrusted_and_tampered_provenance_are_distinguished() {
+    let base = scratch("provenance-status");
+    let (index, _digest) = signed_web_router_index();
+    let registry = base.join("registry");
+    write(&index_path(&registry, "web_router"), &index);
+    let registry_text = registry.to_str().unwrap();
+
+    let untrusted = run_in(
+        &base,
+        &[
+            "pkg",
+            "info",
+            "web_router",
+            "--json",
+            "--registry",
+            registry_text,
+        ],
+    );
+    assert!(
+        untrusted.status.success(),
+        "untrusted info should still render safely: {}",
+        stderr(&untrusted)
+    );
+    let untrusted_json = json_output(&untrusted);
+    assert_eq!(untrusted_json["verified"], false);
+    assert_eq!(
+        untrusted_json["provenance"], "untrusted",
+        "a key outside the trusted set must be reported as untrusted: {untrusted_json}"
+    );
+
+    let public_key = test_public_key_hex();
+    let envs = [("RB_TRUSTED_KEYS", public_key.as_str())];
+    let verified = run_in_env(
+        &base,
+        &[
+            "pkg",
+            "info",
+            "web_router",
+            "--json",
+            "--registry",
+            registry_text,
+        ],
+        &envs,
+    );
+    assert!(
+        verified.status.success(),
+        "verified info failed: {}",
+        stderr(&verified)
+    );
+    let verified_json = json_output(&verified);
+    assert_eq!(verified_json["verified"], true);
+    assert_eq!(verified_json["provenance"], "verified");
+
+    let tampered_registry = base.join("tampered-registry");
+    let tampered_index = index.replace("/web_router-1.0.0.rbl", "/web_router-1.0.1.rbl");
+    assert_ne!(
+        tampered_index, index,
+        "the signed url must be present for the tamper fixture"
+    );
+    write(
+        &index_path(&tampered_registry, "web_router"),
+        &tampered_index,
+    );
+    let tampered = run_in_env(
+        &base,
+        &[
+            "pkg",
+            "info",
+            "web_router",
+            "--json",
+            "--registry",
+            tampered_registry.to_str().unwrap(),
+        ],
+        &envs,
+    );
+    assert!(
+        tampered.status.success(),
+        "tampered info should render with an invalid provenance status: {}",
+        stderr(&tampered)
+    );
+    let tampered_json = json_output(&tampered);
+    assert_eq!(tampered_json["verified"], false);
+    assert_eq!(
+        tampered_json["provenance"], "invalid",
+        "a signature over a mutated url must be reported as invalid: {tampered_json}"
+    );
+}
+
+#[test]
+fn edge_remote_discovery_without_taxonomy_is_a_named_error() {
+    let base = scratch("remote-discovery-no-taxonomy");
+    let server = TestServer::start(|_request| Reply::status(404, "Not Found"));
+    let output = run_in(
+        &base,
+        &[
+            "search",
+            "--category",
+            "web",
+            "--registry",
+            server.url.as_str(),
+        ],
+    );
+    assert!(
+        !output.status.success(),
+        "an online registry without taxonomy must not report an empty catalogue, stdout:\n{}",
+        stdout(&output)
+    );
+    let err = stderr(&output);
+    assert!(
+        err.contains("did not publish taxonomy") && err.contains("taxonomy") && err.contains("web"),
+        "missing remote taxonomy should be a named error:\n{err}"
+    );
+}
+
+#[test]
+fn edge_taxonomy_path_infers_category_metadata() {
+    let base = scratch("taxonomy-category-inference");
+    let registry = base.join("registry");
+    write(
+        &registry.join("taxonomy/data/formats.json"),
+        r#"{
+            "domain": "data",
+            "concepts": [
+                {
+                    "canonical_name": "data_inferred",
+                    "title": "Package relying on path metadata"
+                }
+            ]
+        }"#,
+    );
+    write(
+        &index_path(&registry, "data_inferred"),
+        r#"{
+            "name": "data_inferred",
+            "description": "Category comes from taxonomy path",
+            "domain": "data",
+            "versions": [
+                {
+                    "version": "1.0.0",
+                    "url": "/data_inferred-1.0.0.rbl",
+                    "sha256": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+            ]
+        }"#,
+    );
+    let output = run_in(
+        &base,
+        &[
+            "search",
+            "--category",
+            "data",
+            "--json",
+            "--registry",
+            registry.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "path-inferred taxonomy discovery failed: {}",
+        stderr(&output)
+    );
+    let json = json_output(&output);
+    let categories = json[0]["categories"]
+        .as_array()
+        .expect("categories should be a JSON array");
+    assert!(
+        categories.iter().any(|value| value == "formats"),
+        "the taxonomy path category must reach discovery output: {json}"
+    );
+    assert!(
+        categories.iter().any(|value| value == "data"),
+        "the requested domain must remain a category: {json}"
+    );
+}
+
+#[test]
+fn edge_discovery_rejects_oversized_taxonomy() {
+    let base = scratch("oversized-taxonomy");
+    let registry = base.join("registry");
+    let mut concepts = Vec::new();
+    for index in 0..129 {
+        concepts.push(format!(
+            r#"{{"canonical_name": "data_pkg_{index:03}", "title": "Package {index}"}}"#
+        ));
+    }
+    write(
+        &registry.join("taxonomy/data/formats.json"),
+        &format!(
+            r#"{{"domain": "data", "concepts": [{}]}}"#,
+            concepts.join(",")
+        ),
+    );
+    let output = run_in(
+        &base,
+        &[
+            "search",
+            "--category",
+            "data",
+            "--registry",
+            registry.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !output.status.success(),
+        "an oversized taxonomy must be refused instead of resolving every hint"
+    );
+    let err = stderr(&output);
+    assert!(
+        err.contains("discovery limit") && err.contains("concept hints"),
+        "oversized taxonomy failure should be a named bounded-discovery error:\n{err}"
+    );
+}
+
+#[test]
+fn edge_remote_discovery_dedupes_capabilities_and_stops_at_limit() {
+    let base = scratch("remote-limit-dedupe");
+    let taxonomy = r#"{
+        "domain": "data",
+        "concepts": [
+            {
+                "id": "data.formats.shared",
+                "canonical_name": "data_alpha"
+            },
+            {
+                "id": "data.formats.shared",
+                "canonical_name": "data_beta"
+            }
+        ]
+    }"#;
+    let capability = r#"{
+        "concept_id": "data.formats.shared",
+        "capabilities": ["data.formats.shared"]
+    }"#;
+    let alpha = r#"{
+        "name": "data_alpha",
+        "domain": "data",
+        "versions": [
+            {
+                "version": "1.0.0",
+                "url": "/data_alpha-1.0.0.rbl",
+                "sha256": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+            }
+        ]
+    }"#;
+    let beta = r#"{
+        "name": "data_beta",
+        "domain": "data",
+        "versions": [
+            {
+                "version": "1.0.0",
+                "url": "/data_beta-1.0.0.rbl",
+                "sha256": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            }
+        ]
+    }"#;
+    let server = TestServer::start(move |request| match request.path.as_str() {
+        "/taxonomy/data/formats.json" => Reply::ok(taxonomy),
+        "/capabilities/data.formats.shared.json" => Reply::ok(capability),
+        "/index/da/ta/data_alpha.json" => Reply::ok(alpha),
+        "/index/da/ta/data_beta.json" => Reply::ok(beta),
+        _ => Reply::status(404, "Not Found"),
+    });
+    let output = run_in(
+        &base,
+        &[
+            "pkg",
+            "list",
+            "--kind",
+            "data",
+            "--limit",
+            "1",
+            "--json",
+            "--registry",
+            server.url.as_str(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "bounded remote discovery failed: {}",
+        stderr(&output)
+    );
+    let json = json_output(&output);
+    assert_eq!(json.as_array().map(Vec::len), Some(1), "{json}");
+    assert_eq!(json[0]["name"], "data_alpha");
+    let requests = server.requests();
+    let capability_requests = requests
+        .iter()
+        .filter(|request| request.path == "/capabilities/data.formats.shared.json")
+        .count();
+    assert_eq!(
+        capability_requests, 1,
+        "duplicate concept ids must fetch the capability document once: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.path == "/index/da/ta/data_alpha.json"),
+        "the first candidate index should be resolved: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.path != "/index/da/ta/data_beta.json"),
+        "resolving must stop once --limit results are known: {requests:?}"
+    );
+}
+
 // --- Minimal loopback HTTP harness for remote discovery / ETag / offline ---
 
 use std::io::{BufRead, BufReader, Write};

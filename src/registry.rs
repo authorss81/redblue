@@ -302,7 +302,8 @@ impl TrustedKeys {
         Ok(keys)
     }
 
-    fn contains_public_key(&self, public_key: &str) -> std::result::Result<bool, String> {
+    /// Whether `public_key` decodes to one of the configured trusted keys.
+    pub fn contains_public_key(&self, public_key: &str) -> std::result::Result<bool, String> {
         let bytes = decode_ed25519_public_key(public_key)?;
         Ok(self.keys.contains(&bytes))
     }
