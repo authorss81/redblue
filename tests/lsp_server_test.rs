@@ -376,7 +376,7 @@ fn lsp_server_renames_across_open_documents_and_refuses_reserved_names() {
     let uri_a = "file:///virtual-redblue-lsp-workspace/a.rbl";
     let uri_b = "file:///virtual-redblue-lsp-workspace/b.rbl";
     let source_a = "to greet(name)\n    give back name\nend\nsay greet(\"x\")\nset n to abs(-1)\n";
-    let source_b = "say greet(\"y\")\n";
+    let source_b = "say greet(\"y\")\nimport a\n";
     let run = run_lsp(&[
         initialize(1),
         notification("initialized", json!({})),
@@ -851,15 +851,18 @@ fn edge_lsp_server_rename_skips_locally_bound_identifier_in_other_document() {
     let uri_a = "file:///virtual-redblue-lsp-workspace/rename_origin.rbl";
     let uri_b = "file:///virtual-redblue-lsp-workspace/rename_local.rbl";
     let uri_c = "file:///virtual-redblue-lsp-workspace/rename_remote.rbl";
+    let uri_d = "file:///virtual-redblue-lsp-workspace/rename_unrelated.rbl";
     let source_a = "to total(value)\n    give back value\nend\nsay total(1)\n";
-    let source_b = "set total to 5\nsay total\n";
-    let source_c = "say total(2)\n";
+    let source_b = "set total to 5\nsay total\nimport rename_origin\n";
+    let source_c = "say total(2)\nimport rename_origin\n";
+    let source_d = "say total(2)\n";
     let run = run_lsp(&[
         initialize(1),
         notification("initialized", json!({})),
         open(uri_a, source_a),
         open(uri_b, source_b),
         open(uri_c, source_c),
+        open(uri_d, source_d),
         request(
             2,
             "textDocument/rename",
@@ -881,9 +884,13 @@ fn edge_lsp_server_rename_skips_locally_bound_identifier_in_other_document() {
     );
     let remote = changes[uri_c]
         .as_array()
-        .expect("unbound cross-file call is edited");
+        .expect("caller in a file importing the origin module is edited");
     assert_eq!(remote.len(), 1);
     assert_eq!(remote[0]["newText"], "sum");
+    assert!(
+        changes.get(uri_d).is_none(),
+        "an unrelated file that does not import the origin module must not be edited: {changes}"
+    );
 }
 
 #[test]
@@ -941,7 +948,19 @@ fn edge_lsp_server_rejects_out_of_range_incremental_change() {
             "textDocument/documentSymbol",
             json!({"textDocument": {"uri": uri}}),
         ),
-        request(3, "shutdown", json!({})),
+        notification(
+            "textDocument/didChange",
+            json!({
+                "textDocument": {"uri": uri, "version": 4},
+                "contentChanges": [{"range": null, "text": source}]
+            }),
+        ),
+        request(
+            3,
+            "textDocument/documentSymbol",
+            json!({"textDocument": {"uri": uri}}),
+        ),
+        request(4, "shutdown", json!({})),
         notification("exit", json!({})),
     ]);
     assert_eq!(run.code, Some(0), "stderr:\n{}", run.stderr);
@@ -950,14 +969,28 @@ fn edge_lsp_server_rejects_out_of_range_incremental_change() {
         "rejected incremental changes must be logged: {}",
         run.stderr
     );
-    let symbols = response(&run.messages, 2)["result"]
+    let rejected = response(&run.messages, 2);
+    assert_eq!(
+        rejected["error"]["code"], -32602,
+        "content requests must be rejected while desynchronized: {rejected}"
+    );
+    let message = rejected["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("desynchronized") && message.contains("textDocument/documentSymbol"),
+        "the desync error must name the request: {rejected}"
+    );
+    let symbols = response(&run.messages, 3)["result"]
         .as_array()
         .expect("symbols array");
     let names: Vec<&str> = symbols
         .iter()
         .filter_map(|symbol| symbol["name"].as_str())
         .collect();
-    assert_eq!(names, vec!["value"], "the document must remain unchanged");
+    assert_eq!(
+        names,
+        vec!["value"],
+        "a full-text resync restores the unchanged document"
+    );
     let log_messages = run
         .messages
         .iter()
@@ -969,16 +1002,39 @@ fn edge_lsp_server_rejects_out_of_range_incremental_change() {
         log_messages, 2,
         "each rejected change must notify the client via window/logMessage"
     );
-    let diagnostic_notifications = run
+    let diagnostic_notifications: Vec<&Value> = run
         .messages
         .iter()
         .filter(|message| {
             message.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics")
         })
-        .count();
+        .collect();
     assert_eq!(
-        diagnostic_notifications, 3,
-        "didOpen plus each rejected change republishes the unchanged document's diagnostics"
+        diagnostic_notifications.len(),
+        4,
+        "didOpen, each rejected change, and the resync publish diagnostics"
+    );
+    assert_eq!(diagnostic_notifications[0]["params"]["version"], 1);
+    for rejected in &diagnostic_notifications[1..3] {
+        assert!(
+            rejected["params"].get("version").is_none(),
+            "a rejected change must not tag diagnostics with the stale document version: {rejected}"
+        );
+        assert!(
+            rejected["params"]["diagnostics"]
+                .as_array()
+                .expect("diagnostics after rejection")
+                .iter()
+                .any(|diag| diag["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("desynchronized")),
+            "the document itself must report the desynchronized state: {rejected}"
+        );
+    }
+    assert_eq!(
+        diagnostic_notifications[3]["params"]["version"], 4,
+        "the resync publishes the new version"
     );
 }
 
@@ -1362,7 +1418,7 @@ fn edge_lsp_server_rejects_second_initialize_request() {
 fn lsp_server_renames_callers_in_closed_workspace_files() {
     let dir = unique_temp_dir("rename_closed");
     let source_a = "to greet(name)\n    give back name\nend\nsay greet(\"x\")\n";
-    let source_b = "say greet(\"closed\")\n";
+    let source_b = "say greet(\"closed\")\nimport origin\n";
     let origin_path = dir.join("origin.rbl");
     let caller_path = dir.join("caller.rbl");
     std::fs::write(&origin_path, source_a).expect("origin file writes");
@@ -1725,16 +1781,38 @@ fn edge_lsp_server_rejects_out_of_line_character_and_requires_full_resync() {
         4,
         "open, two rejected changes, and the resync each publish diagnostics"
     );
+    assert_eq!(diagnostics[0]["params"]["version"], 1);
     assert!(
-        diagnostics[1]["params"]["diagnostics"]
-            .as_array()
-            .expect("diagnostics after rejection")
-            .iter()
-            .any(|diag| diag["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("Unused variable: 'old_name'")),
-        "the unchanged document keeps its diagnostics: {:?}",
+        diagnostics[1]["params"].get("version").is_none(),
+        "rejected change must publish diagnostics without a stale version: {}",
+        diagnostics[1]
+    );
+    assert!(
+        diagnostics[2]["params"].get("version").is_none(),
+        "desynchronized rejection must publish diagnostics without a stale version: {}",
+        diagnostics[2]
+    );
+    assert_eq!(
+        diagnostics[3]["params"]["version"], 4,
+        "the full-text resync publishes the new document version"
+    );
+    let rejected_diagnostics = diagnostics[1]["params"]["diagnostics"]
+        .as_array()
+        .expect("diagnostics after rejection");
+    assert!(
+        rejected_diagnostics.iter().any(|diag| diag["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("desynchronized")),
+        "the rejected document must publish the desync diagnostic: {:?}",
+        diagnostics[1]
+    );
+    assert!(
+        !rejected_diagnostics.iter().any(|diag| diag["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Unused variable: 'old_name'")),
+        "a desynchronized document must not republish diagnostics from stale text: {:?}",
         diagnostics[1]
     );
     assert_eq!(

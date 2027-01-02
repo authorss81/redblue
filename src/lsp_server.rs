@@ -24,7 +24,9 @@ const MAX_WORKSPACE_FILES: usize = 2000;
 const MAX_WORKSPACE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_WORKSPACE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WORKSPACE_SYMBOLS: usize = 500;
-const MAX_SEMANTIC_DOCUMENT_BYTES: usize = 1024 * 1024;
+const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
+const MAX_OPEN_DOCUMENTS: usize = 256;
+const MAX_SEMANTIC_DOCUMENT_BYTES: usize = MAX_DOCUMENT_BYTES;
 
 #[derive(Clone, Copy, Debug)]
 struct WorkspaceLimits {
@@ -235,6 +237,21 @@ struct Document {
     desynced: bool,
 }
 
+impl Document {
+    fn require_synchronized(&self, request: &str) -> Result<(), RpcError> {
+        if self.desynced {
+            return Err(RpcError::new(
+                -32602,
+                format!(
+                    "{request}: document is desynchronized; reopen or resend full text ({})",
+                    self.uri
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn push_log_message(notifications: &mut Vec<Value>, kind: i64, message: String) {
     notifications.push(json!({
         "jsonrpc": "2.0",
@@ -276,12 +293,20 @@ impl Server {
     }
 
     fn handle(&mut self, message: Value) -> HandleOutcome {
-        let id = message.get("id").cloned();
-        let method = message
+        let Some(object) = message.as_object() else {
+            let reason = if message.is_array() {
+                "JSON-RPC batch requests are not supported"
+            } else {
+                "JSON-RPC message must be an object"
+            };
+            return self.error_outcome(None, RpcError::new(-32600, reason));
+        };
+        let id = object.get("id").cloned();
+        let method = object
             .get("method")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let params = object.get("params").cloned().unwrap_or(Value::Null);
 
         let Some(method) = method else {
             return self.error_outcome(id, RpcError::new(-32600, "JSON-RPC message has no method"));
@@ -389,15 +414,12 @@ impl Server {
     }
 
     fn error_outcome(&self, id: Option<Value>, error: RpcError) -> HandleOutcome {
-        let response = id.map(|id| {
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {"code": error.code, "message": error.message},
-            })
-        });
         HandleOutcome {
-            response,
+            response: Some(json!({
+                "jsonrpc": "2.0",
+                "id": id.unwrap_or(Value::Null),
+                "error": {"code": error.code, "message": error.message},
+            })),
             notifications: Vec::new(),
             exit: false,
         }
@@ -446,29 +468,94 @@ impl Server {
         })))
     }
 
+    fn reject_did_open(
+        &mut self,
+        uri: Option<&str>,
+        message: String,
+        notifications: &mut Vec<Value>,
+    ) {
+        let existing = match uri {
+            Some(uri) => {
+                let key = document_key(uri);
+                if let Some(document) = self.docs.get_mut(&key) {
+                    document.desynced = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        let line = match uri {
+            Some(uri) => format!("rejected didOpen for {uri}: {message}"),
+            None => format!("rejected didOpen: {message}"),
+        };
+        eprintln!("{line}");
+        push_log_message(notifications, 1, line);
+        if let (true, Some(uri)) = (existing, uri) {
+            notifications.push(self.publish_diagnostics_without_version(uri));
+        }
+    }
+
     fn on_did_open(&mut self, params: Value, notifications: &mut Vec<Value>) {
-        let Some(text_document) = params.get("textDocument") else {
+        let Some(text_document) = params
+            .get("textDocument")
+            .filter(|document| document.is_object())
+        else {
+            self.reject_did_open(
+                None,
+                "textDocument must be an object".to_string(),
+                notifications,
+            );
             return;
         };
         let Some(uri) = text_document.get("uri").and_then(Value::as_str) else {
+            self.reject_did_open(
+                None,
+                "textDocument.uri must be a string".to_string(),
+                notifications,
+            );
             return;
         };
         let Some(text) = text_document.get("text").and_then(Value::as_str) else {
-            let message = format!("rejected didOpen for {uri}: textDocument.text must be a string");
-            eprintln!("{message}");
-            push_log_message(notifications, 1, message);
+            self.reject_did_open(
+                Some(uri),
+                "textDocument.text must be a string".to_string(),
+                notifications,
+            );
             return;
         };
         let Some(version) = text_document.get("version").and_then(Value::as_i64) else {
-            let message =
-                format!("rejected didOpen for {uri}: textDocument.version must be a number");
-            eprintln!("{message}");
-            push_log_message(notifications, 1, message);
+            self.reject_did_open(
+                Some(uri),
+                "textDocument.version must be a number".to_string(),
+                notifications,
+            );
             return;
         };
+        if text.len() > MAX_DOCUMENT_BYTES {
+            self.reject_did_open(
+                Some(uri),
+                format!(
+                    "document is {} bytes, exceeding the {MAX_DOCUMENT_BYTES} byte analysis limit",
+                    text.len()
+                ),
+                notifications,
+            );
+            return;
+        }
+        let key = document_key(uri);
+        if !self.docs.contains_key(&key) && self.docs.len() >= MAX_OPEN_DOCUMENTS {
+            self.reject_did_open(
+                Some(uri),
+                format!("open document limit of {MAX_OPEN_DOCUMENTS} reached"),
+                notifications,
+            );
+            return;
+        }
         let path = uri_to_path(uri);
         self.docs.insert(
-            document_key(uri),
+            key,
             Document {
                 uri: uri.to_string(),
                 text: text.to_string(),
@@ -480,6 +567,22 @@ impl Server {
         notifications.push(self.publish_diagnostics(uri));
     }
 
+    fn reject_did_change(
+        &mut self,
+        key: &str,
+        uri: &str,
+        message: String,
+        notifications: &mut Vec<Value>,
+    ) {
+        if let Some(document) = self.docs.get_mut(key) {
+            document.desynced = true;
+        }
+        let line = format!("rejected didChange for {uri}: {message}");
+        eprintln!("{line}");
+        push_log_message(notifications, 2, line);
+        notifications.push(self.publish_diagnostics_without_version(uri));
+    }
+
     fn on_did_change(&mut self, params: Value, notifications: &mut Vec<Value>) {
         let Some(uri) = params
             .get("textDocument")
@@ -487,70 +590,101 @@ impl Server {
             .and_then(Value::as_str)
             .map(str::to_string)
         else {
+            let line = "rejected didChange: textDocument.uri must be a string".to_string();
+            eprintln!("{line}");
+            push_log_message(notifications, 2, line);
             return;
         };
-        let version = params
+        let key = document_key(&uri);
+        if !self.docs.contains_key(&key) {
+            let line = format!("didChange for a document that is not open: {uri}");
+            eprintln!("{line}");
+            push_log_message(notifications, 2, line);
+            return;
+        }
+        let Some(version) = params
             .get("textDocument")
             .and_then(|doc| doc.get("version"))
-            .and_then(Value::as_i64);
-        let key = document_key(&uri);
+            .and_then(Value::as_i64)
+        else {
+            self.reject_did_change(
+                &key,
+                &uri,
+                "textDocument.version must be a number".to_string(),
+                notifications,
+            );
+            return;
+        };
         let Some(document) = self.docs.get(&key) else {
             return;
         };
+        let current_version = document.version;
         let desynced = document.desynced;
         let mut updated = document.text.clone();
-        let changes = params.get("contentChanges").and_then(Value::as_array);
+        if version <= current_version {
+            self.reject_did_change(
+                &key,
+                &uri,
+                format!(
+                    "textDocument.version {version} must be greater than current version {current_version}"
+                ),
+                notifications,
+            );
+            return;
+        }
+        let Some(changes) = params.get("contentChanges").and_then(Value::as_array) else {
+            self.reject_did_change(
+                &key,
+                &uri,
+                "contentChanges must be an array".to_string(),
+                notifications,
+            );
+            return;
+        };
         if desynced {
             let is_full_replacement = changes
-                .and_then(|changes| changes.first())
+                .first()
                 .is_some_and(|change| matches!(change.get("range"), None | Some(Value::Null)));
             if !is_full_replacement {
-                let message = format!(
-                    "rejected didChange for {uri}: document is desynchronized; a full-text change is required"
+                self.reject_did_change(
+                    &key,
+                    &uri,
+                    "document is desynchronized; a full-text change is required".to_string(),
+                    notifications,
                 );
-                eprintln!("{message}");
-                push_log_message(notifications, 2, message);
-                notifications.push(self.publish_diagnostics(&uri));
                 return;
             }
         }
         let mut rejection: Option<String> = None;
-        if let Some(changes) = changes {
-            for change in changes {
-                let Some(new_text) = change.get("text").and_then(Value::as_str) else {
-                    rejection = Some("content change has no text".to_string());
-                    break;
-                };
-                match change.get("range") {
-                    None | Some(Value::Null) => updated = new_text.to_string(),
-                    Some(range) => match range_to_byte_range(&updated, range) {
-                        Ok((start, end)) => updated.replace_range(start..end, new_text),
-                        Err(message) => {
-                            rejection = Some(message);
-                            break;
-                        }
-                    },
-                }
+        for change in changes {
+            let Some(new_text) = change.get("text").and_then(Value::as_str) else {
+                rejection = Some("content change has no text".to_string());
+                break;
+            };
+            match change.get("range") {
+                None | Some(Value::Null) => updated = new_text.to_string(),
+                Some(range) => match range_to_byte_range(&updated, range) {
+                    Ok((start, end)) => updated.replace_range(start..end, new_text),
+                    Err(message) => {
+                        rejection = Some(message);
+                        break;
+                    }
+                },
             }
         }
+        if rejection.is_none() && updated.len() > MAX_DOCUMENT_BYTES {
+            rejection = Some(format!(
+                "document is {} bytes, exceeding the {MAX_DOCUMENT_BYTES} byte analysis limit",
+                updated.len()
+            ));
+        }
         if let Some(message) = rejection {
-            if let Some(document) = self.docs.get_mut(&key) {
-                document.desynced = true;
-            }
-            eprintln!("rejecting didChange for {uri}: {message}");
-            push_log_message(
-                notifications,
-                2,
-                format!("rejected didChange for {uri}: {message}"),
-            );
-            notifications.push(self.publish_diagnostics(&uri));
+            self.reject_did_change(&key, &uri, message, notifications);
             return;
         }
         if let Some(document) = self.docs.get_mut(&key) {
             document.text = updated;
-            if let Some(version) = version {
-                document.version = version;
-            }
+            document.version = version;
             document.desynced = false;
         }
         notifications.push(self.publish_diagnostics(&uri));
@@ -585,12 +719,44 @@ impl Server {
             .and_then(Value::as_str)
             .map(str::to_string)
         else {
+            let line = "rejected didSave: textDocument.uri must be a string".to_string();
+            eprintln!("{line}");
+            push_log_message(notifications, 2, line);
             return;
         };
+        if self.document_by_uri(&uri).is_none() {
+            let line = format!("didSave for a document that is not open: {uri}");
+            eprintln!("{line}");
+            push_log_message(notifications, 2, line);
+            return;
+        }
         notifications.push(self.publish_diagnostics(&uri));
     }
 
+    fn ensure_no_desynchronized_documents(&self, request: &str) -> Result<(), RpcError> {
+        let mut desynced: Vec<&Document> = self.docs.values().filter(|doc| doc.desynced).collect();
+        desynced.sort_by(|left, right| left.uri.cmp(&right.uri));
+        if let Some(document) = desynced.first() {
+            return Err(RpcError::new(
+                -32602,
+                format!(
+                    "{request}: open document is desynchronized; reopen or resend full text ({})",
+                    document.uri
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn publish_diagnostics(&self, uri: &str) -> Value {
+        self.publish_diagnostics_with_version(uri, true)
+    }
+
+    fn publish_diagnostics_without_version(&self, uri: &str) -> Value {
+        self.publish_diagnostics_with_version(uri, false)
+    }
+
+    fn publish_diagnostics_with_version(&self, uri: &str, include_version: bool) -> Value {
         let document = self.document_by_uri(uri);
         let published_uri = document.map(|doc| doc.uri.as_str()).unwrap_or(uri);
         let diagnostics = match document {
@@ -601,8 +767,10 @@ impl Server {
             "uri": published_uri,
             "diagnostics": diagnostics,
         });
-        if let Some(version) = document.map(|doc| doc.version) {
-            params["version"] = json!(version);
+        if include_version {
+            if let Some(version) = document.map(|doc| doc.version) {
+                params["version"] = json!(version);
+            }
         }
         json!({
             "jsonrpc": "2.0",
@@ -619,12 +787,17 @@ impl Server {
     /// scan never pins the whole workspace in memory. Returns early when the
     /// visitor returns `false` or the byte budget is exhausted.
     fn scan_workspace_sources(&self, mut visit: impl FnMut(&str, &str) -> bool) {
-        let mut open_docs: Vec<&Document> = self.docs.values().collect();
-        open_docs.sort_by(|left, right| left.uri.cmp(&right.uri));
-        let open_paths: HashSet<PathBuf> = open_docs
-            .iter()
+        let open_paths: HashSet<PathBuf> = self
+            .docs
+            .values()
             .filter_map(|document| document.path.as_deref().map(path_key))
             .collect();
+        let mut open_docs: Vec<&Document> = self
+            .docs
+            .values()
+            .filter(|document| !document.desynced)
+            .collect();
+        open_docs.sort_by(|left, right| left.uri.cmp(&right.uri));
         let mut budget = self.limits.max_total_bytes;
         for document in open_docs {
             if document.text.len() > budget {
@@ -664,7 +837,7 @@ impl Server {
     }
 
     fn on_hover(&self, params: Value) -> Result<Option<Value>, RpcError> {
-        let (document, line0, char16) = self.doc_and_position(&params)?;
+        let (document, line0, char16) = self.doc_and_position(&params, "textDocument/hover")?;
         let Some(byte) = utf16_col_to_byte(&document.text, line0, char16) else {
             return Ok(None);
         };
@@ -702,7 +875,8 @@ impl Server {
     }
 
     fn on_definition(&self, params: Value) -> Result<Option<Value>, RpcError> {
-        let (document, line0, char16) = self.doc_and_position(&params)?;
+        let (document, line0, char16) =
+            self.doc_and_position(&params, "textDocument/definition")?;
         let Some((line1, col1)) = lsp_source_position(&document.text, line0, char16) else {
             return Ok(Some(Value::Null));
         };
@@ -725,7 +899,8 @@ impl Server {
     }
 
     fn on_references(&self, params: Value) -> Result<Option<Value>, RpcError> {
-        let (document, line0, char16) = self.doc_and_position(&params)?;
+        let (document, line0, char16) =
+            self.doc_and_position(&params, "textDocument/references")?;
         let Some((line1, col1)) = lsp_source_position(&document.text, line0, char16) else {
             return Ok(Some(json!([])));
         };
@@ -751,7 +926,8 @@ impl Server {
     }
 
     fn on_completion(&self, params: Value) -> Result<Option<Value>, RpcError> {
-        let (document, line0, char16) = self.doc_and_position(&params)?;
+        let (document, line0, char16) =
+            self.doc_and_position(&params, "textDocument/completion")?;
         let Some((line1, col1)) = lsp_source_position(&document.text, line0, char16) else {
             return Ok(Some(json!([])));
         };
@@ -771,7 +947,8 @@ impl Server {
     }
 
     fn on_signature_help(&self, params: Value) -> Result<Option<Value>, RpcError> {
-        let (document, line0, char16) = self.doc_and_position(&params)?;
+        let (document, line0, char16) =
+            self.doc_and_position(&params, "textDocument/signatureHelp")?;
         let Some(byte) = utf16_col_to_byte(&document.text, line0, char16) else {
             return Ok(Some(Value::Null));
         };
@@ -815,11 +992,12 @@ impl Server {
     }
 
     fn on_document_symbol(&self, params: Value) -> Result<Option<Value>, RpcError> {
-        let document = self.document_for_params(&params)?;
+        let document = self.document_for_params(&params, "textDocument/documentSymbol")?;
         Ok(Some(Value::Array(document_symbols(&document.text))))
     }
 
     fn on_workspace_symbol(&self, params: Value) -> Result<Option<Value>, RpcError> {
+        self.ensure_no_desynchronized_documents("workspace/symbol")?;
         let query = params
             .get("query")
             .and_then(Value::as_str)
@@ -852,7 +1030,8 @@ impl Server {
     }
 
     fn on_prepare_rename(&self, params: Value) -> Result<Option<Value>, RpcError> {
-        let (document, line0, char16) = self.doc_and_position(&params)?;
+        let (document, line0, char16) =
+            self.doc_and_position(&params, "textDocument/prepareRename")?;
         let Some(byte) = utf16_col_to_byte(&document.text, line0, char16) else {
             return Ok(Some(Value::Null));
         };
@@ -876,7 +1055,8 @@ impl Server {
     }
 
     fn on_rename(&self, params: Value) -> Result<Option<Value>, RpcError> {
-        let (document, line0, char16) = self.doc_and_position(&params)?;
+        self.ensure_no_desynchronized_documents("textDocument/rename")?;
+        let (document, line0, char16) = self.doc_and_position(&params, "textDocument/rename")?;
         let new_name = params
             .get("newName")
             .and_then(Value::as_str)
@@ -919,10 +1099,7 @@ impl Server {
         }
         let cross_file = matches!(
             definition.kind,
-            DefinitionKind::Function
-                | DefinitionKind::Constant
-                | DefinitionKind::Object
-                | DefinitionKind::Module
+            DefinitionKind::Function | DefinitionKind::Object | DefinitionKind::Module
         );
 
         let mut changes: BTreeMap<String, Vec<Value>> = BTreeMap::new();
@@ -935,19 +1112,10 @@ impl Server {
         let origin_locations = lsp::find_references(&document.text, line1, col1)
             .map_err(|message| RpcError::new(-32602, message))?;
         let mut origin_edits = Vec::new();
-        if origin_locations.is_empty() {
-            if is_identifier(&definition.name) {
-                for (s, e) in cross_file_rename_ranges(&document.text, &definition.name) {
-                    origin_edits.push(text_edit(&document.text, s, e, &new_name));
-                }
-            }
-        } else {
-            for location in origin_locations {
-                let s = char_col_to_byte(&document.text, location.line, location.column);
-                let e =
-                    char_col_to_byte_after(&document.text, location.end_line, location.end_column);
-                origin_edits.push(text_edit(&document.text, s, e, &new_name));
-            }
+        for location in origin_locations {
+            let s = char_col_to_byte(&document.text, location.line, location.column);
+            let e = char_col_to_byte_after(&document.text, location.end_line, location.end_column);
+            origin_edits.push(text_edit(&document.text, s, e, &new_name));
         }
         dedupe_edits(&mut origin_edits);
         if !origin_edits.is_empty() {
@@ -957,6 +1125,8 @@ impl Server {
         if cross_file {
             let origin_uri = document.uri.clone();
             let origin_path = document.path.as_deref().map(path_key);
+            let origin_modules = origin_module_names(&document.uri, &document.text);
+            let target_kind = definition.kind;
             let mut additions: Vec<(String, Vec<Value>)> = Vec::new();
             self.scan_workspace_sources(|uri, text| {
                 if uri == origin_uri.as_str() {
@@ -968,7 +1138,9 @@ impl Server {
                     }
                 }
                 let mut edits = Vec::new();
-                for (s, e) in cross_file_rename_ranges(text, resolved_name) {
+                for (s, e) in
+                    cross_file_rename_ranges(text, resolved_name, target_kind, &origin_modules)
+                {
                     edits.push(text_edit(text, s, e, &new_name));
                 }
                 if !edits.is_empty() {
@@ -988,7 +1160,7 @@ impl Server {
     }
 
     fn on_inlay_hint(&self, params: Value) -> Result<Option<Value>, RpcError> {
-        let document = self.document_for_params(&params)?;
+        let document = self.document_for_params(&params, "textDocument/inlayHint")?;
         let (range_start, range_end) = requested_range(&document.text, &params)?;
         let hints = inlay_hints(&document.text);
         let filtered: Vec<Value> = hints
@@ -1008,14 +1180,14 @@ impl Server {
     }
 
     fn on_semantic_tokens(&self, params: Value) -> Result<Option<Value>, RpcError> {
-        let document = self.document_for_params(&params)?;
+        let document = self.document_for_params(&params, "textDocument/semanticTokens/full")?;
         let tokens = semantic_tokens(&document.text);
         let data: Vec<u32> = tokens.into_iter().flatten().collect();
         Ok(Some(json!({"data": data})))
     }
 
     fn on_code_action(&self, params: Value) -> Result<Option<Value>, RpcError> {
-        let document = self.document_for_params(&params)?;
+        let document = self.document_for_params(&params, "textDocument/codeAction")?;
         let source = &document.text;
         let (requested_start, requested_end) = requested_range(source, &params)?;
         let context_diagnostics = params
@@ -1145,7 +1317,7 @@ impl Server {
     }
 
     fn on_formatting(&self, params: Value) -> Result<Option<Value>, RpcError> {
-        let document = self.document_for_params(&params)?;
+        let document = self.document_for_params(&params, "textDocument/formatting")?;
         let formatted = match formatter::format(&document.text) {
             Ok(formatted) => formatted,
             Err(_) => return Ok(Some(json!([]))),
@@ -1164,7 +1336,8 @@ impl Server {
     }
 
     fn on_prepare_call_hierarchy(&self, params: Value) -> Result<Option<Value>, RpcError> {
-        let (document, line0, char16) = self.doc_and_position(&params)?;
+        let (document, line0, char16) =
+            self.doc_and_position(&params, "textDocument/prepareCallHierarchy")?;
         let Some(byte) = utf16_col_to_byte(&document.text, line0, char16) else {
             return Ok(Some(json!([])));
         };
@@ -1197,7 +1370,13 @@ impl Server {
     }
 
     fn on_incoming_calls(&self, params: Value) -> Result<Option<Value>, RpcError> {
+        self.ensure_no_desynchronized_documents("callHierarchy/incomingCalls")?;
         let item = params.get("item").cloned().unwrap_or(Value::Null);
+        if let Some(uri) = item.get("uri").and_then(Value::as_str) {
+            if let Some(document) = self.document_by_uri(uri) {
+                document.require_synchronized("callHierarchy/incomingCalls")?;
+            }
+        }
         let Some(name) = item.get("name").and_then(Value::as_str).map(str::to_string) else {
             return Ok(Some(json!([])));
         };
@@ -1280,12 +1459,16 @@ impl Server {
     }
 
     fn on_outgoing_calls(&self, params: Value) -> Result<Option<Value>, RpcError> {
+        self.ensure_no_desynchronized_documents("callHierarchy/outgoingCalls")?;
         let item = params.get("item").cloned().unwrap_or(Value::Null);
         let Some(uri) = item.get("uri").and_then(Value::as_str).map(str::to_string) else {
             return Ok(Some(json!([])));
         };
         let text = match self.document_by_uri(&uri) {
-            Some(document) => document.text.clone(),
+            Some(document) => {
+                document.require_synchronized("callHierarchy/outgoingCalls")?;
+                document.text.clone()
+            }
             None => match uri_to_path(&uri).and_then(|path| self.read_workspace_file(&path)) {
                 Some(text) => text,
                 None => return Ok(Some(json!([]))),
@@ -1337,17 +1520,7 @@ impl Server {
         Ok(Some(Value::Array(result)))
     }
 
-    fn document_for_params(&self, params: &Value) -> Result<&Document, RpcError> {
-        let uri = params
-            .get("textDocument")
-            .and_then(|doc| doc.get("uri"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| RpcError::new(-32602, "missing textDocument.uri"))?;
-        self.document_by_uri(uri)
-            .ok_or_else(|| RpcError::new(-32602, format!("document is not open: {uri}")))
-    }
-
-    fn doc_and_position(&self, params: &Value) -> Result<(&Document, usize, usize), RpcError> {
+    fn document_for_params(&self, params: &Value, request: &str) -> Result<&Document, RpcError> {
         let uri = params
             .get("textDocument")
             .and_then(|doc| doc.get("uri"))
@@ -1356,6 +1529,24 @@ impl Server {
         let document = self
             .document_by_uri(uri)
             .ok_or_else(|| RpcError::new(-32602, format!("document is not open: {uri}")))?;
+        document.require_synchronized(request)?;
+        Ok(document)
+    }
+
+    fn doc_and_position(
+        &self,
+        params: &Value,
+        request: &str,
+    ) -> Result<(&Document, usize, usize), RpcError> {
+        let uri = params
+            .get("textDocument")
+            .and_then(|doc| doc.get("uri"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::new(-32602, "missing textDocument.uri"))?;
+        let document = self
+            .document_by_uri(uri)
+            .ok_or_else(|| RpcError::new(-32602, format!("document is not open: {uri}")))?;
+        document.require_synchronized(request)?;
         let position = params
             .get("position")
             .ok_or_else(|| RpcError::new(-32602, "missing position"))?;
@@ -2099,34 +2290,224 @@ fn is_renameable_name(name: &str) -> bool {
     is_identifier(name) && !is_reserved_name(name)
 }
 
-fn cross_file_rename_ranges(text: &str, name: &str) -> Vec<(usize, usize)> {
+fn origin_module_names(uri: &str, text: &str) -> HashSet<String> {
+    let mut names = HashSet::new();
+    if let Some(path) = uri_to_path(uri) {
+        if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+            if !stem.is_empty() {
+                names.insert(stem.to_string());
+            }
+        }
+    }
+    if let Ok(tokens) = Lexer::tokenize(text) {
+        for (index, token) in tokens.iter().enumerate() {
+            if !matches!(token.kind, TokenKind::Module) {
+                continue;
+            }
+            if let Some(next) = next_significant(&tokens, index + 1) {
+                if let TokenKind::Identifier(name) = &tokens[next].kind {
+                    names.insert(name.clone());
+                }
+            }
+        }
+    }
+    names
+}
+
+fn import_statement_indices(tokens: &[Token]) -> HashSet<usize> {
+    let mut indices = HashSet::new();
+    let mut index = 0usize;
+    while index < tokens.len() {
+        if matches!(tokens[index].kind, TokenKind::Import) {
+            while index < tokens.len()
+                && !matches!(tokens[index].kind, TokenKind::Newline | TokenKind::Eof)
+            {
+                indices.insert(index);
+                index += 1;
+            }
+        }
+        index += 1;
+    }
+    indices
+}
+
+fn imported_origin_bindings(
+    tokens: &[Token],
+    origin_modules: &HashSet<String>,
+) -> (bool, HashSet<String>) {
+    let mut imports_origin = false;
+    let mut aliases = HashSet::new();
+    let mut index = 0usize;
+    while index < tokens.len() {
+        if !matches!(tokens[index].kind, TokenKind::Import) {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        while index < tokens.len() {
+            match &tokens[index].kind {
+                TokenKind::Newline | TokenKind::Eof => break,
+                TokenKind::Comma => index += 1,
+                TokenKind::Identifier(source) => {
+                    let source = source.clone();
+                    index += 1;
+                    let mut alias = None;
+                    if matches!(
+                        tokens.get(index).map(|token| &token.kind),
+                        Some(TokenKind::As | TokenKind::To)
+                    ) {
+                        index += 1;
+                        if let Some(TokenKind::Identifier(name)) =
+                            tokens.get(index).map(|token| &token.kind)
+                        {
+                            alias = Some(name.clone());
+                            index += 1;
+                        }
+                    }
+                    if origin_modules.contains(&source) {
+                        imports_origin = true;
+                        aliases.insert(source);
+                        if let Some(alias) = alias {
+                            aliases.insert(alias);
+                        }
+                    }
+                }
+                _ => index += 1,
+            }
+        }
+    }
+    (imports_origin, aliases)
+}
+
+fn file_declares_name(text: &str, tokens: &[Token], name: &str) -> bool {
+    if function_declarations(text, tokens)
+        .iter()
+        .any(|decl| decl.name == name || decl.params.iter().any(|param| param == name))
+    {
+        return true;
+    }
+    for (index, token) in tokens.iter().enumerate() {
+        let after = match token.kind {
+            TokenKind::Set
+            | TokenKind::Constant
+            | TokenKind::Object
+            | TokenKind::Module
+            | TokenKind::Catch => Some(index + 1),
+            TokenKind::For => {
+                if matches!(
+                    tokens.get(index + 1).map(|token| &token.kind),
+                    Some(TokenKind::Each)
+                ) {
+                    Some(index + 2)
+                } else {
+                    Some(index + 1)
+                }
+            }
+            _ => None,
+        };
+        let Some(after) = after else { continue };
+        if let Some(position) = next_significant(tokens, after) {
+            if let TokenKind::Identifier(identifier) = &tokens[position].kind {
+                if identifier == name {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_import_binding_at(
+    tokens: &[Token],
+    index: usize,
+    aliases: &HashSet<String>,
+    kind: Option<Option<DefinitionKind>>,
+) -> bool {
+    let TokenKind::Identifier(name) = &tokens[index].kind else {
+        return false;
+    };
+    if !aliases.contains(name) {
+        return false;
+    }
+    matches!(kind, Some(Some(DefinitionKind::Import)))
+}
+
+fn cross_file_rename_ranges(
+    text: &str,
+    name: &str,
+    target_kind: DefinitionKind,
+    origin_modules: &HashSet<String>,
+) -> Vec<(usize, usize)> {
+    if origin_modules.is_empty() {
+        return Vec::new();
+    }
     let Ok(tokens) = Lexer::tokenize(text) else {
         return Vec::new();
     };
+    let (imports_origin, aliases) = imported_origin_bindings(&tokens, origin_modules);
+    if !imports_origin {
+        return Vec::new();
+    }
     let map = ByteMap::new(text);
+    let import_tokens = import_statement_indices(&tokens);
+    let declares_name = file_declares_name(text, &tokens, name);
+    // Analyze the file at most once, on the first candidate occurrence, so a
+    // large file cannot trigger a full front-end analysis per token.
+    let mut definition_kinds: Option<Result<Vec<Option<DefinitionKind>>, String>> = None;
+    let mut kind_at = |index: usize| -> Option<Option<DefinitionKind>> {
+        match definition_kinds.get_or_insert_with(|| lsp::token_definition_kinds(text)) {
+            Ok(kinds) => Some(kinds.get(index).copied().flatten()),
+            Err(_) => None,
+        }
+    };
     let mut ranges = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         let TokenKind::Identifier(identifier) = &token.kind else {
             continue;
         };
-        if identifier != name {
+        if identifier != name || import_tokens.contains(&index) {
             continue;
         }
-        if previous_significant(&tokens, index)
+        let previous = previous_significant(&tokens, index);
+        let preceded_by_dot = previous
             .map(|prev| matches!(tokens[prev].kind, TokenKind::Dot))
-            .unwrap_or(false)
-        {
+            .unwrap_or(false);
+        if preceded_by_dot {
+            let Some(dot) = previous else { continue };
+            let Some(receiver) = previous_significant(&tokens, dot) else {
+                continue;
+            };
+            if is_import_binding_at(&tokens, receiver, &aliases, kind_at(receiver)) {
+                let start = map.token_start(text, token);
+                let end = map.token_end(text, token);
+                if start < end && end <= text.len() {
+                    ranges.push((start, end));
+                }
+            }
+            continue;
+        }
+        if declares_name {
+            continue;
+        }
+        let allowed = match target_kind {
+            DefinitionKind::Function => call_follows(&tokens, &map, index),
+            DefinitionKind::Object | DefinitionKind::Module => {
+                call_follows(&tokens, &map, index)
+                    || next_significant(&tokens, index + 1)
+                        .is_some_and(|next| matches!(tokens[next].kind, TokenKind::Dot))
+            }
+            _ => false,
+        };
+        if !allowed {
             continue;
         }
         let start = map.token_start(text, token);
         let end = map.token_end(text, token);
-        if start > end || end > text.len() {
+        if start >= end || end > text.len() {
             continue;
         }
-        let (line1, col1) = source_position_of_byte(text, start);
-        match lsp::goto_definition(text, line1, col1) {
-            Ok(None) => ranges.push((start, end)),
-            Ok(Some(_)) | Err(_) => continue,
+        if matches!(kind_at(index), Some(None)) {
+            ranges.push((start, end));
         }
     }
     ranges
@@ -2164,16 +2545,34 @@ fn dedupe_edits(edits: &mut Vec<Value>) {
 // ---------------------------------------------------------------------------
 
 fn document_diagnostics(document: &Document) -> Vec<Value> {
-    let diagnostics = if let Some(path) = &document.path {
+    let mut diagnostics = Vec::new();
+    if document.desynced {
+        diagnostics.push(json!({
+            "range": {
+                "start": {"line": 0, "character": 0},
+                "end": {"line": 0, "character": 0}
+            },
+            "severity": 1,
+            "source": "redblue",
+            "message": "Document is desynchronized after a rejected change; reopen or resend full text to resynchronize."
+        }));
+        return diagnostics;
+    }
+    if document.text.len() > MAX_DOCUMENT_BYTES {
+        return diagnostics;
+    }
+    let semantic = if let Some(path) = &document.path {
         let root = path.parent().unwrap_or_else(|| Path::new("."));
         lsp::diagnostics_in(&document.text, root)
     } else {
         lsp::diagnostics(&document.text)
     };
+    diagnostics.extend(
+        semantic
+            .iter()
+            .map(|diagnostic| diagnostic_json(&document.text, diagnostic)),
+    );
     diagnostics
-        .iter()
-        .map(|diagnostic| diagnostic_json(&document.text, diagnostic))
-        .collect()
 }
 
 fn diagnostic_json(text: &str, diagnostic: &Diagnostic) -> Value {
@@ -2584,28 +2983,40 @@ fn classify_identifier(
     if KEYWORDS.iter().any(|(keyword, _)| *keyword == name) {
         return 0;
     }
-    if is_builtin_name(name) {
-        return 3;
-    }
-    if let Some(prev) = previous_significant(tokens, index) {
-        if matches!(tokens[prev].kind, TokenKind::Dot) {
-            return if call_follows(tokens, map, index) {
-                4
-            } else {
-                5
+    let after_dot = previous_significant(tokens, index)
+        .map(|prev| matches!(tokens[prev].kind, TokenKind::Dot))
+        .unwrap_or(false);
+    if let Some(kind) = definition_kind {
+        if !matches!(kind, DefinitionKind::Builtin) {
+            if after_dot {
+                return if call_follows(tokens, map, index) {
+                    4
+                } else {
+                    5
+                };
+            }
+            return match kind {
+                DefinitionKind::Parameter => 2,
+                DefinitionKind::Function => 3,
+                DefinitionKind::Object | DefinitionKind::Module => 11,
+                _ => 1,
             };
         }
     }
-    if call_follows(tokens, map, index) {
+    if after_dot {
+        return if call_follows(tokens, map, index) {
+            4
+        } else {
+            5
+        };
+    }
+    if is_builtin_name(name)
+        || matches!(definition_kind, Some(DefinitionKind::Builtin))
+        || call_follows(tokens, map, index)
+    {
         return 3;
     }
-    match definition_kind {
-        Some(DefinitionKind::Parameter) => 2,
-        Some(DefinitionKind::Function) => 3,
-        Some(DefinitionKind::Object | DefinitionKind::Module) => 11,
-        Some(DefinitionKind::Builtin) => 3,
-        _ => 1,
-    }
+    1
 }
 
 fn add_semantic_span(
@@ -3358,17 +3769,146 @@ mod tests {
 
     #[test]
     fn edge_rename_fallback_skips_property_and_shadowed_local() {
-        let source = "object Box\n    has value\nend\n\nto helper()\n    set value to 1\n    give back value\nend\n\nto reader(box)\n    give back box.value\nend\n";
+        let origin_modules: HashSet<String> = ["origin".to_string()].into_iter().collect();
+        let source = "import origin\nobject Box\n    has value\nend\n\nto helper()\n    set value to 1\n    give back value\nend\n\nto reader(box)\n    give back box.value\nend\n";
         assert!(
-            cross_file_rename_ranges(source, "value").is_empty(),
+            cross_file_rename_ranges(source, "value", DefinitionKind::Function, &origin_modules)
+                .is_empty(),
             "the rename fallback must skip dot-properties and locally bound names"
         );
         let orphan = "say orphan\n";
-        assert_eq!(
-            cross_file_rename_ranges(orphan, "orphan"),
-            vec![(4, 10)],
-            "a genuinely unbound reference is still renameable"
+        assert!(
+            cross_file_rename_ranges(orphan, "orphan", DefinitionKind::Function, &origin_modules)
+                .is_empty(),
+            "a file that does not import the origin module must not be rewritten"
         );
+        let imported = "import origin\nsay orphan()\n";
+        let ranges = cross_file_rename_ranges(
+            imported,
+            "orphan",
+            DefinitionKind::Function,
+            &origin_modules,
+        );
+        assert_eq!(ranges.len(), 1, "imported module caller: {ranges:?}");
+        assert_eq!(&imported[ranges[0].0..ranges[0].1], "orphan");
+
+        let bare = "import origin\nsay orphan\n";
+        assert!(
+            cross_file_rename_ranges(bare, "orphan", DefinitionKind::Function, &origin_modules)
+                .is_empty(),
+            "a non-call reference must not be renamed as a function caller"
+        );
+
+        let qualified = "import origin as O\nsay O.orphan(1)\n";
+        let ranges = cross_file_rename_ranges(
+            qualified,
+            "orphan",
+            DefinitionKind::Function,
+            &origin_modules,
+        );
+        assert_eq!(ranges.len(), 1, "qualified imported member: {ranges:?}");
+        assert_eq!(&qualified[ranges[0].0..ranges[0].1], "orphan");
+    }
+
+    #[test]
+    fn edge_rename_rejects_reserved_or_invalid_new_name() {
+        let root = temp_workspace("rename_invalid");
+        let mut server = server_with_root(root.clone(), WorkspaceLimits::DEFAULT);
+        let uri = "file:///virtual-rename/invalid.rbl";
+        let mut notifications = Vec::new();
+        server.on_did_open(
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "version": 1,
+                    "text": "to helper()\n    give back 1\nend\nsay helper()\n"
+                }
+            }),
+            &mut notifications,
+        );
+        for new_name in ["end", "not valid", ""] {
+            let error = server
+                .on_rename(json!({
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 0, "character": 3},
+                    "newName": new_name
+                }))
+                .expect_err("reserved or invalid rename names must be refused");
+            assert_eq!(error.code, -32602, "{error:?}");
+            assert!(
+                error.message.contains("cannot rename"),
+                "unexpected error message: {error:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edge_semantic_tokens_classifies_shadowed_builtin_as_variable() {
+        let source = "set round to 1\nsay round\nsay abs(-1)\n";
+        let tokens = Lexer::tokenize(source).expect("source tokenizes");
+        let kinds = lsp::token_definition_kinds(source).expect("source analyzes");
+        let map = ByteMap::new(source);
+        let mut round_indices = Vec::new();
+        let mut abs_index = None;
+        for (index, token) in tokens.iter().enumerate() {
+            if let TokenKind::Identifier(name) = &token.kind {
+                if name == "round" {
+                    round_indices.push(index);
+                } else if name == "abs" {
+                    abs_index = Some(index);
+                }
+            }
+        }
+        assert_eq!(round_indices.len(), 2, "declaration and use of round");
+        for index in round_indices {
+            assert_eq!(
+                classify_identifier(&tokens, &map, index, kinds.get(index).copied().flatten()),
+                1,
+                "a local variable shadowing a builtin must be classified as a variable"
+            );
+        }
+        let abs_index = abs_index.expect("abs token");
+        assert_eq!(
+            classify_identifier(
+                &tokens,
+                &map,
+                abs_index,
+                kinds.get(abs_index).copied().flatten()
+            ),
+            3,
+            "an unshadowed builtin call remains a function"
+        );
+    }
+
+    #[test]
+    fn edge_handle_responds_to_non_object_and_batch_messages() {
+        let root = temp_workspace("jsonrpc_invalid");
+        let mut server = server_with_root(root.clone(), WorkspaceLimits::DEFAULT);
+        for message in [
+            json!("hello"),
+            json!(42),
+            json!([{"jsonrpc": "2.0", "id": 1, "method": "shutdown"}]),
+        ] {
+            let outcome = server.handle(message.clone());
+            let response = outcome
+                .response
+                .unwrap_or_else(|| panic!("missing response for {message}"));
+            assert_eq!(response["id"], Value::Null, "{response}");
+            assert_eq!(response["error"]["code"], -32600, "{response}");
+        }
+        let missing_method = server.handle(json!({"jsonrpc": "2.0"}));
+        let response = missing_method.response.expect("invalid request response");
+        assert_eq!(response["id"], Value::Null, "{response}");
+        assert_eq!(response["error"]["code"], -32600, "{response}");
+
+        let id_missing_method = server.handle(json!({"jsonrpc": "2.0", "id": 7}));
+        let response = id_missing_method
+            .response
+            .expect("invalid request response");
+        assert_eq!(response["id"], 7, "{response}");
+        assert_eq!(response["error"]["code"], -32600, "{response}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3471,6 +4011,961 @@ mod tests {
             message.get("method").and_then(Value::as_str) == Some("window/logMessage")
         }));
         assert!(server.document_by_uri(bad_version_uri).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edge_did_change_rejects_missing_or_non_array_content_changes() {
+        let root = temp_workspace("did_change_malformed");
+        let mut server = server_with_root(root.clone(), WorkspaceLimits::DEFAULT);
+        let uri = "file:///virtual-did-change/malformed.rbl";
+        let mut opened = Vec::new();
+        server.on_did_open(
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "version": 1,
+                    "text": "set value to 1\nsay value\n"
+                }
+            }),
+            &mut opened,
+        );
+        for change in [
+            json!({"textDocument": {"uri": uri, "version": 2}}),
+            json!({"textDocument": {"uri": uri, "version": 3}, "contentChanges": "nope"}),
+            json!({"textDocument": {"uri": uri, "version": 4}, "contentChanges": null}),
+        ] {
+            let mut notifications = Vec::new();
+            server.on_did_change(change, &mut notifications);
+            assert!(
+                notifications.iter().any(|message| {
+                    message.get("method").and_then(Value::as_str) == Some("window/logMessage")
+                        && message["params"]["message"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("contentChanges")
+                }),
+                "malformed didChange must be logged: {notifications:?}"
+            );
+            let diagnostics = notifications
+                .iter()
+                .find(|message| {
+                    message.get("method").and_then(Value::as_str)
+                        == Some("textDocument/publishDiagnostics")
+                })
+                .expect("unchanged diagnostics are published without a version");
+            assert!(
+                diagnostics["params"].get("version").is_none(),
+                "a rejected change must not claim the old document version: {diagnostics}"
+            );
+            let document = server.document_by_uri(uri).expect("document survives");
+            assert_eq!(document.text, "set value to 1\nsay value\n");
+            assert_eq!(document.version, 1, "version must not advance on rejection");
+            assert!(document.desynced);
+        }
+
+        let mut resync = Vec::new();
+        server.on_did_change(
+            json!({
+                "textDocument": {"uri": uri, "version": 5},
+                "contentChanges": [{"range": null, "text": "say 2\n"}]
+            }),
+            &mut resync,
+        );
+        let document = server
+            .document_by_uri(uri)
+            .expect("document survives resync");
+        assert_eq!(document.text, "say 2\n");
+        assert_eq!(document.version, 5);
+        assert!(!document.desynced);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edge_did_change_rejects_missing_or_non_integer_version() {
+        let root = temp_workspace("did_change_version");
+        let mut server = server_with_root(root.clone(), WorkspaceLimits::DEFAULT);
+        let uri = "file:///virtual-did-change/version.rbl";
+        let mut opened = Vec::new();
+        server.on_did_open(
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "version": 1,
+                    "text": "set value to 1\nsay value\n"
+                }
+            }),
+            &mut opened,
+        );
+        for change in [
+            json!({
+                "textDocument": {"uri": uri},
+                "contentChanges": [{"range": null, "text": "say 2\n"}]
+            }),
+            json!({
+                "textDocument": {"uri": uri, "version": "2"},
+                "contentChanges": [{"range": null, "text": "say 2\n"}]
+            }),
+        ] {
+            let mut notifications = Vec::new();
+            server.on_did_change(change, &mut notifications);
+            assert!(
+                notifications.iter().any(|message| {
+                    message.get("method").and_then(Value::as_str) == Some("window/logMessage")
+                        && message["params"]["message"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("version")
+                }),
+                "a didChange without an integer version must be logged: {notifications:?}"
+            );
+            let diagnostics = notifications
+                .iter()
+                .find(|message| {
+                    message.get("method").and_then(Value::as_str)
+                        == Some("textDocument/publishDiagnostics")
+                })
+                .expect("rejected version must publish diagnostics without a version");
+            assert!(diagnostics["params"].get("version").is_none());
+            let document = server.document_by_uri(uri).expect("document survives");
+            assert_eq!(document.text, "set value to 1\nsay value\n");
+            assert_eq!(document.version, 1);
+            assert!(document.desynced);
+        }
+
+        let mut resync = Vec::new();
+        server.on_did_change(
+            json!({
+                "textDocument": {"uri": uri, "version": 3},
+                "contentChanges": [{"range": null, "text": "say 3\n"}]
+            }),
+            &mut resync,
+        );
+        let document = server
+            .document_by_uri(uri)
+            .expect("document survives resync");
+        assert_eq!(document.text, "say 3\n");
+        assert_eq!(document.version, 3);
+        assert!(!document.desynced);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edge_did_open_rejection_marks_existing_document_desynced() {
+        let root = temp_workspace("did_open_existing_reject");
+        let mut server = server_with_root(root.clone(), WorkspaceLimits::DEFAULT);
+        let uri = "file:///virtual-did-open/existing-rejected.rbl";
+        let mut opened = Vec::new();
+        server.on_did_open(
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "version": 1,
+                    "text": "say 1\n"
+                }
+            }),
+            &mut opened,
+        );
+        let oversized = "say 1\n".repeat(MAX_DOCUMENT_BYTES / 6 + 2);
+        assert!(oversized.len() > MAX_DOCUMENT_BYTES);
+        let mut rejected = Vec::new();
+        server.on_did_open(
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "version": 2,
+                    "text": oversized
+                }
+            }),
+            &mut rejected,
+        );
+        assert!(
+            rejected.iter().any(|message| {
+                message.get("method").and_then(Value::as_str) == Some("window/logMessage")
+                    && message["params"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("analysis limit")
+            }),
+            "oversized replacement didOpen must be logged: {rejected:?}"
+        );
+        let diagnostics = rejected
+            .iter()
+            .find(|message| {
+                message.get("method").and_then(Value::as_str)
+                    == Some("textDocument/publishDiagnostics")
+            })
+            .expect("a rejected replacement must publish unversioned diagnostics");
+        assert!(diagnostics["params"].get("version").is_none());
+        let existing = server.document_by_uri(uri).expect("document survives");
+        assert_eq!(existing.text, "say 1\n");
+        assert_eq!(existing.version, 1);
+        assert!(existing.desynced);
+
+        let mut incremental = Vec::new();
+        server.on_did_change(
+            json!({
+                "textDocument": {"uri": uri, "version": 2},
+                "contentChanges": [{
+                    "range": {
+                        "start": {"line": 0, "character": 4},
+                        "end": {"line": 0, "character": 5}
+                    },
+                    "text": "2"
+                }]
+            }),
+            &mut incremental,
+        );
+        assert!(
+            incremental.iter().any(|message| {
+                message.get("method").and_then(Value::as_str) == Some("window/logMessage")
+                    && message["params"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("desynchronized")
+            }),
+            "incremental changes after a rejected didOpen must be refused: {incremental:?}"
+        );
+        let existing = server.document_by_uri(uri).expect("document survives");
+        assert_eq!(existing.text, "say 1\n");
+
+        let mut resync = Vec::new();
+        server.on_did_change(
+            json!({
+                "textDocument": {"uri": uri, "version": 3},
+                "contentChanges": [{"range": null, "text": "say 2\n"}]
+            }),
+            &mut resync,
+        );
+        let existing = server
+            .document_by_uri(uri)
+            .expect("document survives resync");
+        assert_eq!(existing.text, "say 2\n");
+        assert_eq!(existing.version, 3);
+        assert!(!existing.desynced);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edge_did_open_caps_document_size_and_open_document_count() {
+        let root = temp_workspace("did_open_caps");
+        let mut server = server_with_root(root.clone(), WorkspaceLimits::DEFAULT);
+        let oversized = "say 1\n".repeat(MAX_DOCUMENT_BYTES / 6 + 2);
+        assert!(oversized.len() > MAX_DOCUMENT_BYTES);
+        let oversized_uri = "file:///virtual-did-open/oversized.rbl";
+        let mut oversized_notifications = Vec::new();
+        server.on_did_open(
+            json!({
+                "textDocument": {
+                    "uri": oversized_uri,
+                    "version": 1,
+                    "text": oversized
+                }
+            }),
+            &mut oversized_notifications,
+        );
+        assert!(
+            oversized_notifications.iter().any(|message| {
+                message.get("method").and_then(Value::as_str) == Some("window/logMessage")
+                    && message["params"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("analysis limit")
+            }),
+            "oversized didOpen must log the limit: {oversized_notifications:?}"
+        );
+        assert!(server.document_by_uri(oversized_uri).is_none());
+
+        for index in 0..MAX_OPEN_DOCUMENTS {
+            let uri = format!("file:///virtual-did-open/cap-{index}.rbl");
+            server.docs.insert(
+                document_key(&uri),
+                Document {
+                    uri,
+                    text: "say 1\n".to_string(),
+                    version: 1,
+                    path: None,
+                    desynced: false,
+                },
+            );
+        }
+        let extra_uri = "file:///virtual-did-open/extra.rbl";
+        let mut extra_notifications = Vec::new();
+        server.on_did_open(
+            json!({
+                "textDocument": {
+                    "uri": extra_uri,
+                    "version": 1,
+                    "text": "say 1\n"
+                }
+            }),
+            &mut extra_notifications,
+        );
+        assert!(
+            extra_notifications.iter().any(|message| {
+                message.get("method").and_then(Value::as_str) == Some("window/logMessage")
+                    && message["params"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("open document limit")
+            }),
+            "the open document cap must be logged: {extra_notifications:?}"
+        );
+        assert!(server.document_by_uri(extra_uri).is_none());
+
+        let existing_uri = "file:///virtual-did-open/cap-0.rbl";
+        let mut replace_notifications = Vec::new();
+        server.on_did_open(
+            json!({
+                "textDocument": {
+                    "uri": existing_uri,
+                    "version": 2,
+                    "text": "say 2\n"
+                }
+            }),
+            &mut replace_notifications,
+        );
+        let existing = server
+            .document_by_uri(existing_uri)
+            .expect("replacing an existing document at the cap is allowed");
+        assert_eq!(existing.text, "say 2\n");
+        assert_eq!(existing.version, 2);
+
+        let mut change_notifications = Vec::new();
+        server.on_did_change(
+            json!({
+                "textDocument": {"uri": existing_uri, "version": 3},
+                "contentChanges": [{"range": null, "text": oversized}]
+            }),
+            &mut change_notifications,
+        );
+        assert!(
+            change_notifications.iter().any(|message| {
+                message.get("method").and_then(Value::as_str) == Some("window/logMessage")
+                    && message["params"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("analysis limit")
+            }),
+            "oversized didChange growth must be logged: {change_notifications:?}"
+        );
+        let existing = server
+            .document_by_uri(existing_uri)
+            .expect("document survives");
+        assert_eq!(existing.text, "say 2\n");
+        assert_eq!(existing.version, 2);
+        assert!(existing.desynced);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edge_deeply_nested_document_is_diagnosed_without_overflow() {
+        let root = temp_workspace("deeply_nested");
+        let mut server = server_with_root(root.clone(), WorkspaceLimits::DEFAULT);
+        let depth = 500;
+        let source = format!("say {}1{}\n", "(".repeat(depth), ")".repeat(depth));
+        let uri = format!("file://{}", root.join("nested.rbl").display());
+        let mut notifications = Vec::new();
+        server.on_did_open(
+            json!({
+                "textDocument": {
+                    "uri": uri.as_str(),
+                    "version": 1,
+                    "text": source.as_str()
+                }
+            }),
+            &mut notifications,
+        );
+        let document = server
+            .document_by_uri(&uri)
+            .expect("the deeply nested document must open");
+        let diagnostics = document_diagnostics(document);
+        assert!(
+            !diagnostics.is_empty(),
+            "nesting beyond the parser depth guard must return a diagnostic, not overflow"
+        );
+        let published = notifications
+            .iter()
+            .find(|message| {
+                message.get("method").and_then(Value::as_str)
+                    == Some("textDocument/publishDiagnostics")
+            })
+            .expect("didOpen must publish diagnostics for the nested document");
+        assert!(
+            !published["params"]["diagnostics"]
+                .as_array()
+                .expect("diagnostics is an array")
+                .is_empty(),
+            "the server publish path must report the nested document diagnostic"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edge_did_open_rejects_missing_text_document_and_non_string_uri() {
+        let root = temp_workspace("did_open_shapes");
+        let mut server = server_with_root(root.clone(), WorkspaceLimits::DEFAULT);
+        let valid_uri = "file:///virtual-did-open/shapes-valid.rbl";
+        let mut opened = Vec::new();
+        server.on_did_open(
+            json!({
+                "textDocument": {
+                    "uri": valid_uri,
+                    "version": 1,
+                    "text": "say 1\n"
+                }
+            }),
+            &mut opened,
+        );
+        let mut missing = Vec::new();
+        server.on_did_open(json!({}), &mut missing);
+        assert!(
+            missing.iter().any(|message| {
+                message.get("method").and_then(Value::as_str) == Some("window/logMessage")
+                    && message["params"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("textDocument must be an object")
+            }),
+            "a didOpen without textDocument must be logged: {missing:?}"
+        );
+        let mut wrong_type = Vec::new();
+        server.on_did_open(json!({"textDocument": "nope"}), &mut wrong_type);
+        assert!(
+            wrong_type.iter().any(|message| {
+                message.get("method").and_then(Value::as_str) == Some("window/logMessage")
+                    && message["params"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("textDocument must be an object")
+            }),
+            "a non-object textDocument must be logged: {wrong_type:?}"
+        );
+        let mut non_string_uri = Vec::new();
+        server.on_did_open(
+            json!({
+                "textDocument": {
+                    "uri": 42,
+                    "version": 1,
+                    "text": "say 2\n"
+                }
+            }),
+            &mut non_string_uri,
+        );
+        assert!(
+            non_string_uri.iter().any(|message| {
+                message.get("method").and_then(Value::as_str) == Some("window/logMessage")
+                    && message["params"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("textDocument.uri must be a string")
+            }),
+            "a non-string uri must be logged: {non_string_uri:?}"
+        );
+        assert_eq!(
+            server.docs.len(),
+            1,
+            "malformed didOpen shapes must not insert documents"
+        );
+        let existing = server
+            .document_by_uri(valid_uri)
+            .expect("the earlier document survives");
+        assert_eq!(existing.text, "say 1\n");
+        assert!(!existing.desynced);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edge_did_change_rejects_non_increasing_version() {
+        let root = temp_workspace("did_change_version_order");
+        let mut server = server_with_root(root.clone(), WorkspaceLimits::DEFAULT);
+        let uri = "file:///virtual-did-change/version-order.rbl";
+        let mut opened = Vec::new();
+        server.on_did_open(
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "version": 5,
+                    "text": "say 1\n"
+                }
+            }),
+            &mut opened,
+        );
+        for stale_version in [5, 4] {
+            let mut notifications = Vec::new();
+            server.on_did_change(
+                json!({
+                    "textDocument": {"uri": uri, "version": stale_version},
+                    "contentChanges": [{"range": null, "text": "say 2\n"}]
+                }),
+                &mut notifications,
+            );
+            assert!(
+                notifications.iter().any(|message| {
+                    message.get("method").and_then(Value::as_str) == Some("window/logMessage")
+                        && message["params"]["message"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("must be greater than current version")
+                }),
+                "a non-increasing version must be logged: {notifications:?}"
+            );
+            let diagnostics = notifications
+                .iter()
+                .find(|message| {
+                    message.get("method").and_then(Value::as_str)
+                        == Some("textDocument/publishDiagnostics")
+                })
+                .expect("rejected version must publish diagnostics");
+            assert!(diagnostics["params"].get("version").is_none());
+            let document = server.document_by_uri(uri).expect("document survives");
+            assert_eq!(document.text, "say 1\n");
+            assert_eq!(document.version, 5);
+            assert!(document.desynced);
+        }
+        let mut resync = Vec::new();
+        server.on_did_change(
+            json!({
+                "textDocument": {"uri": uri, "version": 6},
+                "contentChanges": [{"range": null, "text": "say 3\n"}]
+            }),
+            &mut resync,
+        );
+        let document = server
+            .document_by_uri(uri)
+            .expect("document survives resync");
+        assert_eq!(document.text, "say 3\n");
+        assert_eq!(document.version, 6);
+        assert!(!document.desynced);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edge_desynced_document_rejects_content_requests_until_resync() {
+        let root = temp_workspace("desync_requests");
+        let mut server = server_with_root(root.clone(), WorkspaceLimits::DEFAULT);
+        let uri = "file:///virtual-desync/requests.rbl";
+        let initialize = server.handle(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        }));
+        assert!(initialize.response.is_some());
+        server.handle(json!({
+            "jsonrpc": "2.0",
+            "method": "initialized",
+            "params": {}
+        }));
+        let opened = server.handle(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "version": 1,
+                    "text": "set value to 1\nsay value\n"
+                }
+            }
+        }));
+        assert!(opened.response.is_none());
+
+        let rejected = server.handle(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {"uri": uri, "version": 2},
+                "contentChanges": [{
+                    "range": {
+                        "start": {"line": 99, "character": 0},
+                        "end": {"line": 99, "character": 1}
+                    },
+                    "text": "corrupted"
+                }]
+            }
+        }));
+        let published = rejected
+            .notifications
+            .iter()
+            .find(|message| {
+                message.get("method").and_then(Value::as_str)
+                    == Some("textDocument/publishDiagnostics")
+            })
+            .expect("rejected change publishes diagnostics");
+        assert!(
+            published["params"]["diagnostics"]
+                .as_array()
+                .expect("diagnostics array")
+                .iter()
+                .any(|diagnostic| diagnostic["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("desynchronized")),
+            "the document itself must carry the desync diagnostic: {published}"
+        );
+
+        let requests = [
+            (
+                "textDocument/hover",
+                json!({
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 0, "character": 4}
+                }),
+            ),
+            (
+                "textDocument/formatting",
+                json!({"textDocument": {"uri": uri}, "options": {"tabSize": 4, "insertSpaces": true}}),
+            ),
+            (
+                "textDocument/documentSymbol",
+                json!({"textDocument": {"uri": uri}}),
+            ),
+            (
+                "textDocument/rename",
+                json!({
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 0, "character": 4},
+                    "newName": "total"
+                }),
+            ),
+            (
+                "textDocument/codeAction",
+                json!({
+                    "textDocument": {"uri": uri},
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 0, "character": 9}
+                    },
+                    "context": {}
+                }),
+            ),
+        ];
+        for (index, (method, params)) in requests.into_iter().enumerate() {
+            let outcome = server.handle(json!({
+                "jsonrpc": "2.0",
+                "id": 10 + index,
+                "method": method,
+                "params": params
+            }));
+            let response = outcome
+                .response
+                .unwrap_or_else(|| panic!("missing response for {method}"));
+            assert_eq!(
+                response["error"]["code"], -32602,
+                "{method} must be rejected while desynchronized: {response}"
+            );
+            let message = response["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains(method) && message.contains("desynchronized"),
+                "the rejection must name the request and state: {response}"
+            );
+            assert!(
+                response.get("result").is_none(),
+                "no stale edits may be returned for {method}: {response}"
+            );
+        }
+
+        let resync = server.handle(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {"uri": uri, "version": 3},
+                "contentChanges": [{"range": null, "text": "set total to 2\nsay total\n"}]
+            }
+        }));
+        let published = resync
+            .notifications
+            .iter()
+            .find(|message| {
+                message.get("method").and_then(Value::as_str)
+                    == Some("textDocument/publishDiagnostics")
+            })
+            .expect("resync publishes diagnostics");
+        assert_eq!(published["params"]["version"], 3);
+        let symbols = server.handle(json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "textDocument/documentSymbol",
+            "params": {"textDocument": {"uri": uri}}
+        }));
+        let response = symbols
+            .response
+            .expect("documentSymbol response after resync");
+        assert!(response.get("error").is_none(), "{response}");
+        let names: Vec<&str> = response["result"]
+            .as_array()
+            .expect("symbols array")
+            .iter()
+            .filter_map(|symbol| symbol["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["total"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edge_did_change_logs_missing_uri_and_unknown_document() {
+        let root = temp_workspace("did_change_unknown");
+        let mut server = server_with_root(root.clone(), WorkspaceLimits::DEFAULT);
+        let uri = "file:///virtual-did-change/known.rbl";
+        let mut opened = Vec::new();
+        server.on_did_open(
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "version": 1,
+                    "text": "say 1\n"
+                }
+            }),
+            &mut opened,
+        );
+
+        let mut missing_uri = Vec::new();
+        server.on_did_change(
+            json!({
+                "textDocument": {"version": 2},
+                "contentChanges": [{"range": null, "text": "say 2\n"}]
+            }),
+            &mut missing_uri,
+        );
+        assert!(
+            missing_uri.iter().any(|message| {
+                message.get("method").and_then(Value::as_str) == Some("window/logMessage")
+                    && message["params"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("textDocument.uri must be a string")
+            }),
+            "a didChange without a uri must be logged: {missing_uri:?}"
+        );
+
+        let mut non_string_uri = Vec::new();
+        server.on_did_change(
+            json!({
+                "textDocument": {"uri": 7, "version": 2},
+                "contentChanges": [{"range": null, "text": "say 2\n"}]
+            }),
+            &mut non_string_uri,
+        );
+        assert!(
+            non_string_uri.iter().any(|message| {
+                message.get("method").and_then(Value::as_str) == Some("window/logMessage")
+                    && message["params"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("textDocument.uri must be a string")
+            }),
+            "a didChange with a non-string uri must be logged: {non_string_uri:?}"
+        );
+
+        let unknown_uri = "file:///virtual-did-change/unknown.rbl";
+        let mut unknown = Vec::new();
+        server.on_did_change(
+            json!({
+                "textDocument": {"uri": unknown_uri, "version": 2},
+                "contentChanges": [{"range": null, "text": "say 2\n"}]
+            }),
+            &mut unknown,
+        );
+        assert!(
+            unknown.iter().any(|message| {
+                message.get("method").and_then(Value::as_str) == Some("window/logMessage")
+                    && message["params"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains(&format!(
+                            "didChange for a document that is not open: {unknown_uri}"
+                        ))
+            }),
+            "a didChange for an unknown uri must be logged: {unknown:?}"
+        );
+        assert!(
+            unknown
+                .iter()
+                .all(|message| message.get("method").and_then(Value::as_str)
+                    != Some("textDocument/publishDiagnostics")),
+            "an unknown URI must not receive diagnostics: {unknown:?}"
+        );
+
+        let document = server
+            .document_by_uri(uri)
+            .expect("known document survives");
+        assert_eq!(document.text, "say 1\n");
+        assert_eq!(document.version, 1);
+        assert!(!document.desynced);
+        assert!(server.document_by_uri(unknown_uri).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edge_did_save_logs_unopened_document_and_republishes_open_document() {
+        let root = temp_workspace("did_save");
+        let mut server = server_with_root(root.clone(), WorkspaceLimits::DEFAULT);
+        let uri = "file:///virtual-did-save/open.rbl";
+        let unopened_uri = "file:///virtual-did-save/closed.rbl";
+        let mut opened = Vec::new();
+        server.on_did_open(
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "version": 4,
+                    "text": "set value to 1\nsay value\n"
+                }
+            }),
+            &mut opened,
+        );
+
+        let mut saved = Vec::new();
+        server.on_did_save(json!({"textDocument": {"uri": uri}}), &mut saved);
+        let published = saved
+            .iter()
+            .find(|message| {
+                message.get("method").and_then(Value::as_str)
+                    == Some("textDocument/publishDiagnostics")
+            })
+            .expect("didSave on an open document publishes diagnostics");
+        assert_eq!(published["params"]["uri"], uri);
+        assert_eq!(published["params"]["version"], 4);
+
+        let mut unopened = Vec::new();
+        server.on_did_save(
+            json!({"textDocument": {"uri": unopened_uri}}),
+            &mut unopened,
+        );
+        assert!(
+            unopened.iter().any(|message| {
+                message.get("method").and_then(Value::as_str) == Some("window/logMessage")
+                    && message["params"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains(&format!(
+                            "didSave for a document that is not open: {unopened_uri}"
+                        ))
+            }),
+            "didSave for an unopened document must be logged: {unopened:?}"
+        );
+        assert!(
+            unopened
+                .iter()
+                .all(|message| message.get("method").and_then(Value::as_str)
+                    != Some("textDocument/publishDiagnostics")),
+            "didSave for an unopened document must not publish diagnostics: {unopened:?}"
+        );
+
+        let mut malformed = Vec::new();
+        server.on_did_save(json!({"textDocument": {"uri": 9}}), &mut malformed);
+        assert!(
+            malformed.iter().any(|message| {
+                message.get("method").and_then(Value::as_str) == Some("window/logMessage")
+                    && message["params"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("textDocument.uri must be a string")
+            }),
+            "malformed didSave must be logged: {malformed:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edge_workspace_scans_reject_when_any_open_document_is_desynchronized() {
+        let root = temp_workspace("desync_scan");
+        let mut server = server_with_root(root.clone(), WorkspaceLimits::DEFAULT);
+        let synced_uri = "file:///virtual-desync-scan/synced.rbl";
+        let desynced_uri = "file:///virtual-desync-scan/desynced.rbl";
+        for (uri, version, text) in [
+            (
+                synced_uri,
+                1,
+                "function work takes value\n    return value\nend\n",
+            ),
+            (
+                desynced_uri,
+                1,
+                "function other takes value\n    return value\nend\n",
+            ),
+        ] {
+            server.on_did_open(
+                json!({
+                    "textDocument": {
+                        "uri": uri,
+                        "version": version,
+                        "text": text
+                    }
+                }),
+                &mut Vec::new(),
+            );
+        }
+        let mut rejected = Vec::new();
+        server.on_did_change(
+            json!({
+                "textDocument": {"uri": desynced_uri, "version": 2},
+                "contentChanges": [{
+                    "range": {
+                        "start": {"line": 99, "character": 0},
+                        "end": {"line": 99, "character": 1}
+                    },
+                    "text": "x"
+                }]
+            }),
+            &mut rejected,
+        );
+        let desynced = server
+            .document_by_uri(desynced_uri)
+            .expect("desynchronized document survives");
+        let diagnostics = document_diagnostics(desynced);
+        assert_eq!(
+            diagnostics.len(),
+            1,
+            "a desynchronized document must publish only the desync marker, not stale analysis: {diagnostics:?}"
+        );
+        assert!(diagnostics[0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("desynchronized"));
+
+        let requests = [
+            ("workspace/symbol", json!({"query": "work"})),
+            (
+                "textDocument/rename",
+                json!({
+                    "textDocument": {"uri": synced_uri},
+                    "position": {"line": 0, "character": 9},
+                    "newName": "task"
+                }),
+            ),
+            (
+                "callHierarchy/incomingCalls",
+                json!({"item": {"name": "work", "uri": synced_uri, "kind": 12}}),
+            ),
+            (
+                "callHierarchy/outgoingCalls",
+                json!({"item": {"name": "work", "uri": synced_uri, "kind": 12}}),
+            ),
+        ];
+        for (index, (method, params)) in requests.into_iter().enumerate() {
+            let outcome = server.handle(json!({
+                "jsonrpc": "2.0",
+                "id": 100 + index,
+                "method": method,
+                "params": params
+            }));
+            let response = outcome
+                .response
+                .unwrap_or_else(|| panic!("missing response for {method}"));
+            assert_eq!(
+                response["error"]["code"], -32602,
+                "{method} must fail while an open document is desynchronized: {response}"
+            );
+            let message = response["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains(method) && message.contains("desynchronized"),
+                "the rejection must name the request and state: {response}"
+            );
+            assert!(
+                response.get("result").is_none(),
+                "no partial workspace result may be returned for {method}: {response}"
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }
