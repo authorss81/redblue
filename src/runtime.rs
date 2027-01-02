@@ -8359,6 +8359,7 @@ fn decode_json_unicode_escape(chars: &[char], at: usize, span: Span) -> Result<(
 /// Rows may be ragged: each row is returned with the cells it actually has, so
 /// a short row is a short row rather than an error.
 fn parse_csv(text: &str, span: Span) -> Result<Value> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let chars: Vec<char> = text.chars().collect();
     let mut rows: Vec<Value> = Vec::new();
     let mut row: Vec<Value> = Vec::new();

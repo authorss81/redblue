@@ -175,6 +175,7 @@ struct CsvReader {
     chars: Vec<char>,
     pos: usize,
     line_number: usize,
+    record_line: usize,
     field: String,
     row: Vec<Value>,
     in_quotes: bool,
@@ -193,6 +194,7 @@ impl CsvReader {
             chars: Vec::new(),
             pos: 0,
             line_number: 0,
+            record_line: 0,
             field: String::new(),
             row: Vec::new(),
             in_quotes: false,
@@ -215,6 +217,11 @@ impl CsvReader {
             match self.reader.next_raw_line_bounded(MAX_RECORD_BYTES) {
                 Ok(Some(line)) => {
                     self.line_number += 1;
+                    let line = if self.line_number == 1 {
+                        line.strip_prefix('\u{feff}').unwrap_or(&line).to_string()
+                    } else {
+                        line
+                    };
                     self.chars = line.chars().collect();
                     self.pos = 0;
                 }
@@ -240,10 +247,14 @@ impl CsvReader {
                     continue;
                 }
             }
+            if self.record_bytes == 0 {
+                self.record_line = self.line_number;
+            }
             self.record_bytes = self.record_bytes.saturating_add(c.len_utf8());
             if self.record_bytes > MAX_RECORD_BYTES {
                 return Err(format!(
-                    "CSV record exceeds the maximum record size of {MAX_RECORD_BYTES} bytes"
+                    "CSV record at line {} exceeds the maximum record size of {MAX_RECORD_BYTES} bytes",
+                    self.record_line
                 ));
             }
             if self.quote_pending {
@@ -311,7 +322,10 @@ impl CsvReader {
             self.quote_closed = true;
         }
         if self.in_quotes {
-            return Err("Invalid CSV: unterminated quoted field".to_string());
+            return Err(format!(
+                "Invalid CSV at line {}: unterminated quoted field",
+                self.record_line
+            ));
         }
         if self.at_field_start && self.row.is_empty() {
             return Ok(None);
@@ -812,7 +826,7 @@ fn json_next_item_in(
                             finish_open_entry(registry, index);
                             return Err(Error::Runtime(
                                 format!(
-                                    "Invalid JSON on line {line_number}: {}",
+                                    "Invalid JSON on line {line_number} of '{label}': {}",
                                     message.trim_start_matches("Invalid JSON: ")
                                 ),
                                 span,
@@ -835,6 +849,7 @@ fn csv_next_row_in(
     match named_for(registry, call, handle, span, StreamType::Csv)? {
         Named::Finished(_) => Ok(Value::Nothing()),
         Named::Open(index) => {
+            let label = registry.open[index].path.clone();
             let step = match &mut registry.open[index].reader {
                 StreamReader::Csv(reader) => reader.next_row(),
                 _ => unreachable!("a csv handle holds a CSV reader"),
@@ -847,7 +862,10 @@ fn csv_next_row_in(
                 }
                 Err(message) => {
                     finish_open_entry(registry, index);
-                    Err(Error::Runtime(format!("{call}: {message}"), span))
+                    Err(Error::Runtime(
+                        format!("{call} on '{label}': {message}"),
+                        span,
+                    ))
                 }
             }
         }

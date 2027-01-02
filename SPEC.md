@@ -2194,7 +2194,7 @@ last two reasons are not cosmetic: `csv.parse` trims a bare field and reads
 empty text as no rows, so without the quotes the reader would not get the value
 back. A row with no cells is refused because CSV has no spelling that
 `csv.parse` reads back as an empty row; an empty list of rows writes the empty
-document.
+document. A leading UTF-8 BOM in `csv.parse` or `csv.open_stream` is stripped.
 
 `json.stringify_lines` writes one JSON value per line and
 `json.parse_lines` reads them back, skipping blank lines. A newline inside a
@@ -2236,7 +2236,7 @@ undefined aliases and alias expansion past the node limit. `yaml.stringify`
 writes block-style YAML with sorted keys. `xml.parse` reads elements, attributes,
 text, comments, CDATA and processing instructions while refusing `DOCTYPE`,
 external entities and unknown entities; `xml.stringify` writes an element record
-`{name, attributes, children}` with sorted attributes and escaped text.
+`{name, attributes, children}` with sorted attributes, escaped text and a refusal for characters XML forbids.
 
 `json.open_lines(path)`, `json.next_item(handle)` and `json.close(handle)` stream
 a JSON Lines file one value at a time, skipping blank lines and closing the

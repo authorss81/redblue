@@ -223,6 +223,22 @@ set doc to yaml.parse("name: O'Brien # note\nquoted: \"a # b\" # tail\nlist: [O'
 }
 
 #[test]
+fn edge_yaml_plain_scalar_with_colon() {
+    let source = r#"
+set url to yaml.parse("http://example.com")
+set clock to yaml.parse("12:30")
+set keyed to yaml.parse("http://example.com: value")
+set flow to yaml.parse("{url: http://example.com}")
+[url, clock, keys(keyed), flow.url]
+"#;
+    assert_eq!(
+        both(source),
+        tree(r#"["http://example.com", "12:30", ["http://example.com"], "http://example.com"]"#),
+        "a colon not followed by whitespace must stay inside a plain scalar"
+    );
+}
+
+#[test]
 fn edge_yaml_refuses_duplicate_mapping_keys_with_line_number() {
     both_refuse("yaml.parse(\"a: 1\\na: 2\")", "line 2: duplicate");
     both_refuse(
@@ -265,6 +281,23 @@ fn edge_xml_disables_doctype_xxe_and_unknown_entities() {
     both_refuse("xml.parse(\"<a>&nbsp;</a>\")", "entity");
     both_refuse("xml.parse(\"<a></b>\")", "xml");
     both_refuse("xml.parse(\"<a>\")", "xml");
+}
+
+#[test]
+fn edge_xml_rejects_numeric_character_references_outside_the_xml_charset() {
+    for source in [
+        r#"xml.parse("<a>&#0;</a>")"#,
+        r#"xml.parse("<a>&#1;</a>")"#,
+        r#"xml.parse("<a>&#xB;</a>")"#,
+        r#"xml.parse("<a x='&#x0;'/>")"#,
+    ] {
+        both_refuse(source, "not allowed in XML");
+    }
+    assert_eq!(
+        both(r#"xml.parse("<a>&#65;&#x42;</a>").children[0]"#),
+        tree("\"AB\""),
+        "valid numeric character references must still decode"
+    );
 }
 
 #[test]
@@ -323,6 +356,30 @@ fn edge_xml_caps_entity_expansion() {
 }
 
 #[test]
+fn edge_xml_parse_refuses_the_depth_limit() {
+    let depth = 130;
+    let document = format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth));
+    let source = format!("xml.parse(\"{document}\")");
+    both_refuse(&source, "nesting exceeds");
+}
+
+#[test]
+fn edge_toml_and_yaml_stringify_refuse_deeply_nested_values() {
+    for call in ["toml.stringify({deep: deep})", "yaml.stringify(deep)"] {
+        let source = format!(
+            "set deep to \"leaf\"\n\
+             set i to 0\n\
+             while i < 101\n\
+                 set deep to [deep]\n\
+                 set i to i + 1\n\
+             end\n\
+             {call}"
+        );
+        both_refuse(&source, "nest");
+    }
+}
+
+#[test]
 fn edge_xml_stringify_refuses_bad_values_and_names() {
     both_refuse(
         "xml.stringify({name: \"\", attributes: {}, children: []})",
@@ -335,6 +392,14 @@ fn edge_xml_stringify_refuses_bad_values_and_names() {
     both_refuse(
         "xml.stringify({name: \"a\", attributes: {x: 1}, children: []})",
         "xml",
+    );
+    both_refuse(
+        r#"xml.stringify({name: "a", attributes: json.parse("{\"bad name\": \"x\"}"), children: []})"#,
+        "attribute name",
+    );
+    both_refuse(
+        r#"xml.stringify({name: "a", attributes: json.parse("{\"1<\": \"y\"}"), children: []})"#,
+        "attribute name",
     );
 }
 
@@ -409,13 +474,14 @@ fn edge_json_stream_error_names_line_and_closes_the_handle() {
              set close_ok to no\n\
          end\n\
          set has_line to contains(message, \"line 2\")\n\
-         [first.ok, has_line, after is nothing, close_ok]",
+         set has_path to contains(message, \"bad.jsonl\")\n\
+         [first.ok, has_line, has_path, after is nothing, close_ok]",
         path = quoted(&path)
     );
     assert_eq!(
         both(&source).to_string(),
-        "[yes, yes, yes, yes]",
-        "a malformed line must name its line and finish the handle"
+        "[yes, yes, yes, yes, yes]",
+        "a malformed line must name its line and file and finish the handle"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -605,13 +671,15 @@ fn edge_csv_stream_error_finishes_the_handle_for_next_and_close() {
          catch error of Runtime e\n\
              set close_ok to no\n\
          end\n\
-         [contains(message, \"unterminated\"), after is nothing, close_ok]",
+         set has_path to contains(message, \"bad.csv\")\n\
+         set has_line to contains(message, \"line 1\")\n\
+         [contains(message, \"unterminated\"), has_path, has_line, after is nothing, close_ok]",
         path = quoted(&path)
     );
     assert_eq!(
         both(&source).to_string(),
-        "[yes, yes, yes]",
-        "a CSV error must finish the handle so next answers nothing and close succeeds"
+        "[yes, yes, yes, yes, yes]",
+        "a CSV error must name its file and line and finish the handle"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -665,4 +733,70 @@ fn edge_csv_stream_processes_100k_rows_and_releases_slots_at_eof() {
 fn edge_stream_readers_reject_non_path_arguments() {
     both_refuse("json.open_lines(1)", "path");
     both_refuse("csv.open_stream(1)", "path");
+}
+
+#[test]
+fn edge_csv_bom_is_stripped_for_parse_and_streaming() {
+    let dir = scratch("csv-bom");
+    let path = dir.join("bom.csv");
+    std::fs::write(&path, "\u{feff}name,note\r\nAda,ok\r\n").expect("fixture written");
+    let source = format!(
+        "set h to csv.open_stream(\"{path}\")\n\
+         set rows to []\n\
+         set row to csv.next_row(h)\n\
+         while row is not nothing\n\
+             append(\"rows\", row)\n\
+             set row to csv.next_row(h)\n\
+         end\n\
+         csv.close(h)\n\
+         set parsed to csv.parse(files.read(\"{path}\"))\n\
+         [rows is parsed, rows[0][0], parsed[0][0]]",
+        path = quoted(&path)
+    );
+    assert_eq!(
+        both(&source),
+        tree(r#"[yes, "name", "name"]"#),
+        "a UTF-8 BOM at the start of a CSV file must not become part of the first cell"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edge_xml_stringify_rejects_control_characters() {
+    let bad_attribute = "xml.stringify({name: \"a\", attributes: {x: \"\\u0001\"}, children: []})";
+    assert!(
+        run_source(bad_attribute).is_err(),
+        "a forbidden XML control character in an attribute must be refused"
+    );
+    both_refuse(bad_attribute, "not allowed in XML");
+    both_refuse(
+        "xml.stringify({name: \"a\", attributes: {}, children: [\"ok\\u000Bbad\"]})",
+        "not allowed in XML",
+    );
+}
+
+#[test]
+fn edge_stream_readers_refuse_handles_of_another_kind() {
+    let dir = scratch("stream-wrong-kind");
+    let json_path = dir.join("one.jsonl");
+    let csv_path = dir.join("one.csv");
+    std::fs::write(&json_path, "1\n").expect("json fixture written");
+    std::fs::write(&csv_path, "a\n").expect("csv fixture written");
+    both_refuse(
+        &format!(
+            "set j to json.open_lines(\"{json}\")\n\
+             csv.next_row(j)",
+            json = quoted(&json_path)
+        ),
+        "csv.next_row",
+    );
+    both_refuse(
+        &format!(
+            "set c to csv.open_stream(\"{csv}\")\n\
+             json.next_item(c)",
+            csv = quoted(&csv_path)
+        ),
+        "json.next_item",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

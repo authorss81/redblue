@@ -1675,11 +1675,7 @@ fn parse_yaml_plain(text: &str) -> Value {
         }
     }
     let bytes = text.as_bytes();
-    if !bytes.is_empty()
-        && (bytes[0].is_ascii_digit()
-            || matches!(bytes[0], b'+' | b'-' | b'.')
-            || (bytes[0].is_ascii_digit() && bytes.len() > 1))
-    {
+    if !bytes.is_empty() && (bytes[0].is_ascii_digit() || matches!(bytes[0], b'+' | b'-' | b'.')) {
         let cleaned = text.replace('_', "");
         if let Ok(number) = cleaned.parse::<f64>() {
             if number.is_finite() {
@@ -2057,7 +2053,7 @@ impl XmlParser {
                     "Invalid XML: unterminated attribute value for '{attribute_name}'"
                 ));
             }
-            let value = self.decode_entities(&raw)?;
+            let value = decode_entity_text(&raw, &mut self.entity_expansions)?;
             if attributes.contains_key(&attribute_name) {
                 return Err(format!(
                     "Invalid XML: duplicate attribute '{attribute_name}' on '<{name}>'"
@@ -2154,28 +2150,6 @@ impl XmlParser {
         }
     }
 
-    fn decode_entities(&mut self, text: &str) -> Result<String, String> {
-        let original = self.chars.clone();
-        let saved = self.at;
-        self.chars = text.chars().collect();
-        self.at = 0;
-        let mut out = String::new();
-        let result = (|| {
-            while let Some(c) = self.peek() {
-                if c == '&' {
-                    out.push(self.parse_entity()?);
-                } else {
-                    out.push(c);
-                    self.at += 1;
-                }
-            }
-            Ok(out)
-        })();
-        self.chars = original;
-        self.at = saved;
-        result
-    }
-
     fn parse_entity(&mut self) -> Result<char, String> {
         if !self.starts_with("&") {
             return Err("Invalid XML: expected an entity".to_string());
@@ -2198,33 +2172,74 @@ impl XmlParser {
         }
         let name: String = self.chars[start..self.at].iter().collect();
         self.at += 1;
-        self.entity_expansions += 1;
-        if self.entity_expansions > MAX_XML_ENTITY_EXPANSIONS {
-            return Err(format!(
-                "Invalid XML: entity expansion exceeds the {MAX_XML_ENTITY_EXPANSIONS}-entity limit"
-            ));
-        }
-        match name.as_str() {
-            "amp" => Ok('&'),
-            "lt" => Ok('<'),
-            "gt" => Ok('>'),
-            "quot" => Ok('"'),
-            "apos" => Ok('\''),
-            _ => {
-                let Some(number) = name.strip_prefix('#') else {
-                    return Err(format!("Invalid XML: unknown entity '&{name};'"));
-                };
-                let code = if let Some(hex) = number.strip_prefix('x') {
-                    u32::from_str_radix(hex, 16)
-                        .map_err(|_| format!("Invalid XML: bad numeric entity '&{name};'"))?
-                } else {
-                    number
-                        .parse::<u32>()
-                        .map_err(|_| format!("Invalid XML: bad numeric entity '&{name};'"))?
-                };
-                char::from_u32(code)
-                    .ok_or_else(|| format!("Invalid XML: bad numeric entity '&{name};'"))
+        resolve_xml_entity(&name, &mut self.entity_expansions)
+    }
+}
+
+fn decode_entity_text(text: &str, entity_expansions: &mut usize) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let mut end = after.len();
+        let mut terminated = false;
+        for (index, c) in after.char_indices() {
+            if c == ';' {
+                end = index;
+                terminated = true;
+                break;
             }
+            if c.is_whitespace() || matches!(c, '<' | '&') {
+                end = index;
+                break;
+            }
+        }
+        if !terminated {
+            return Err("Invalid XML: unterminated entity reference".to_string());
+        }
+        let name = &after[..end];
+        out.push(resolve_xml_entity(name, entity_expansions)?);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn resolve_xml_entity(name: &str, entity_expansions: &mut usize) -> Result<char, String> {
+    *entity_expansions += 1;
+    if *entity_expansions > MAX_XML_ENTITY_EXPANSIONS {
+        return Err(format!(
+            "Invalid XML: entity expansion exceeds the {MAX_XML_ENTITY_EXPANSIONS}-entity limit"
+        ));
+    }
+    match name {
+        "amp" => Ok('&'),
+        "lt" => Ok('<'),
+        "gt" => Ok('>'),
+        "quot" => Ok('"'),
+        "apos" => Ok('\''),
+        _ => {
+            let Some(number) = name.strip_prefix('#') else {
+                return Err(format!("Invalid XML: unknown entity '&{name};'"));
+            };
+            let code = if let Some(hex) = number.strip_prefix('x') {
+                u32::from_str_radix(hex, 16)
+                    .map_err(|_| format!("Invalid XML: bad numeric entity '&{name};'"))?
+            } else {
+                number
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid XML: bad numeric entity '&{name};'"))?
+            };
+            let Some(c) = char::from_u32(code) else {
+                return Err(format!("Invalid XML: bad numeric entity '&{name};'"));
+            };
+            if !is_xml_char(c) {
+                return Err(format!(
+                    "Invalid XML: character reference '&{name};' is not allowed in XML"
+                ));
+            }
+            Ok(c)
         }
     }
 }
@@ -2291,7 +2306,7 @@ fn write_xml_element(out: &mut String, value: &Value, depth: usize) -> Result<()
         out.push(' ');
         out.push_str(attribute_name);
         out.push_str("=\"");
-        write_xml_escaped(out, text.as_str(), true);
+        write_xml_escaped(out, text.as_str(), true)?;
         out.push('"');
     }
 
@@ -2308,7 +2323,7 @@ fn write_xml_element(out: &mut String, value: &Value, depth: usize) -> Result<()
     out.push('>');
     for child in children.iter() {
         match child.kind() {
-            ValueKind::Text(text) => write_xml_escaped(out, text.as_str(), false),
+            ValueKind::Text(text) => write_xml_escaped(out, text.as_str(), false)?,
             ValueKind::Record(_) => write_xml_element(out, child, depth + 1)?,
             other => {
                 return Err(format!(
@@ -2335,8 +2350,24 @@ fn is_xml_name(name: &str) -> bool {
     chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
 }
 
-fn write_xml_escaped(out: &mut String, text: &str, attribute: bool) {
+fn is_xml_char(c: char) -> bool {
+    let code = c as u32;
+    code == 0x9
+        || code == 0xA
+        || code == 0xD
+        || (0x20..=0xD7FF).contains(&code)
+        || (0xE000..=0xFFFD).contains(&code)
+        || (0x10000..=0x10FFFF).contains(&code)
+}
+
+fn write_xml_escaped(out: &mut String, text: &str, attribute: bool) -> Result<(), String> {
     for c in text.chars() {
+        if !is_xml_char(c) {
+            return Err(format!(
+                "xml.stringify: character U+{:04X} is not allowed in XML",
+                c as u32
+            ));
+        }
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -2349,6 +2380,7 @@ fn write_xml_escaped(out: &mut String, text: &str, attribute: bool) {
             c => out.push(c),
         }
     }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ archives
@@ -3226,6 +3258,73 @@ mod tests {
         assert!(
             error.contains("a.txt") && error.contains("local header"),
             "an out-of-range local offset must be refused by entry: {error}"
+        );
+    }
+
+    #[test]
+    fn edge_toml_stringify_refuses_non_finite_and_deep_values() {
+        for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut fields = Fields::new();
+            fields.insert("n".to_string(), Value::Number(number));
+            let error = toml_stringify(&Value::record(fields)).expect_err("non-finite is refused");
+            assert!(
+                error.contains("non-finite"),
+                "toml.stringify must refuse {number}: {error}"
+            );
+        }
+
+        let mut deep = Value::Text("leaf".to_string());
+        for _ in 0..=TOML_MAX_NESTING {
+            deep = Value::list(vec![deep]);
+        }
+        let mut fields = Fields::new();
+        fields.insert("deep".to_string(), deep);
+        let error = toml_stringify(&Value::record(fields)).expect_err("deep values are refused");
+        assert!(
+            error.contains("nest") && error.contains("maximum"),
+            "toml.stringify must name the nesting bound: {error}"
+        );
+    }
+
+    #[test]
+    fn edge_yaml_stringify_refuses_non_finite_and_deep_values() {
+        for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let error = yaml_stringify(&Value::Number(number)).expect_err("non-finite is refused");
+            assert!(
+                error.contains("non-finite"),
+                "yaml.stringify must refuse {number}: {error}"
+            );
+        }
+
+        let mut deep = Value::Text("leaf".to_string());
+        for _ in 0..=MAX_YAML_DEPTH {
+            deep = Value::list(vec![deep]);
+        }
+        let error = yaml_stringify(&deep).expect_err("deep values are refused");
+        assert!(
+            error.contains("nest") && error.contains("maximum"),
+            "yaml.stringify must name the nesting bound: {error}"
+        );
+    }
+
+    #[test]
+    fn edge_xml_refuses_depth_over_the_limit() {
+        let depth = MAX_XML_DEPTH + 2;
+        let document = format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth));
+        let error = xml_parse(&document).expect_err("deep XML is refused");
+        assert!(
+            error.contains("nesting exceeds") && error.contains("128"),
+            "xml.parse must name the nesting bound: {error}"
+        );
+
+        let mut node = xml_element("a".to_string(), Fields::new(), Vec::new());
+        for _ in 0..=MAX_XML_DEPTH {
+            node = xml_element("a".to_string(), Fields::new(), vec![node]);
+        }
+        let error = xml_stringify(&node).expect_err("deep XML is refused");
+        assert!(
+            error.contains("nest") && error.contains("maximum"),
+            "xml.stringify must name the nesting bound: {error}"
         );
     }
 }
