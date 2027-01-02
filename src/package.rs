@@ -20,11 +20,12 @@ use crate::manifest::{
     MANIFEST_FILE,
 };
 use crate::project::find_project_root;
-use crate::registry::{RemoteRegistry, TrustedKeys};
+use crate::registry::{self, RemoteRegistry, TrustedKeys};
+use crate::value::{Fields, Value, ValueKind};
 
 /// The commands this module owns, in the order the package help lists them.
 pub const COMMANDS: &[&str] = &[
-    "install", "add", "remove", "update", "search", "tree", "publish", "audit",
+    "install", "add", "remove", "update", "search", "list", "info", "tree", "publish", "audit",
 ];
 
 /// The package lifecycle help text, shared by `rb pkg --help` and the direct
@@ -39,6 +40,11 @@ pub fn help_text() -> String {
     out.push_str("  rb remove <name>             Remove a dependency and re-resolve the lock\n");
     out.push_str("  rb update                    Re-resolve dependencies against the registry\n");
     out.push_str("  rb search <term>             Search the local registry directory\n");
+    out.push_str(
+        "  rb search --category <domain> List packages in a domain (data, web, net, crypto, math, sys, cli, ai, media)\n",
+    );
+    out.push_str("  rb pkg list --kind <domain>  Alias for category discovery\n");
+    out.push_str("  rb pkg info <name> [--version V] Show versions, dependencies and provenance\n");
     out.push_str("  rb tree                      Print the dependency tree\n");
     out.push_str("  rb publish                   Publish this project to the local registry\n");
     out.push_str(
@@ -63,6 +69,11 @@ pub fn help_text() -> String {
         "  --allow-unofficial            Allow a package name close to a verified package\n",
     );
     out.push_str("  --advisories <path>           Advisory index file/directory for `rb audit`\n");
+    out.push_str("  --category <domain>           Filter package discovery by domain\n");
+    out.push_str("  --kind <domain>               Domain filter for `rb pkg list`\n");
+    out.push_str("  --limit <n>                   Limit package discovery results\n");
+    out.push_str("  --version <v>                 Select a package version for `rb pkg info`\n");
+    out.push_str("  --json                        Emit deterministic machine-readable JSON\n");
     out.push_str(
         "  --trusted-key <key|file>      Pin an Ed25519 provenance public key (repeatable; also RB_TRUSTED_KEYS or redblue.trust)\n",
     );
@@ -79,6 +90,10 @@ struct Options {
     allow_unofficial: bool,
     advisories: Option<PathBuf>,
     trusted_keys: Vec<String>,
+    category: Option<String>,
+    json: bool,
+    limit: Option<usize>,
+    version: Option<String>,
     help: bool,
     positionals: Vec<String>,
 }
@@ -89,8 +104,8 @@ struct Options {
 pub fn run(args: &[String]) -> std::result::Result<String, String> {
     let Some((command, rest)) = args.split_first() else {
         return Err(
-            "`rb pkg` needs a command: install, add, remove, update, search, tree, publish or \
-             audit"
+            "`rb pkg` needs a command: install, add, remove, update, search, list, info, tree, \
+             publish or audit"
                 .to_string(),
         );
     };
@@ -113,6 +128,8 @@ pub fn run(args: &[String]) -> std::result::Result<String, String> {
         "remove" => cmd_remove(&options),
         "update" => cmd_update(&options),
         "search" => cmd_search(&options),
+        "list" => cmd_list(&options),
+        "info" => cmd_info(&options),
         "tree" => cmd_tree(&options),
         "publish" => cmd_publish(&options),
         "audit" => cmd_audit(&options),
@@ -149,6 +166,93 @@ fn parse_options(command: &str, rest: &[String]) -> Result<Options> {
         }
         if token == "--allow-unofficial" {
             options.allow_unofficial = true;
+            index += 1;
+            continue;
+        }
+        if token == "--json" {
+            options.json = true;
+            index += 1;
+            continue;
+        }
+        if matches!(token.as_str(), "--category" | "--kind") {
+            let value = rest.get(index + 1).ok_or_else(|| {
+                Error::Runtime(
+                    format!("rb {command} {token} needs a package domain"),
+                    Span::unknown(),
+                )
+            })?;
+            if value.is_empty() || value.starts_with('-') {
+                return Err(Error::Runtime(
+                    format!("rb {command} {token} needs a non-empty package domain"),
+                    Span::unknown(),
+                ));
+            }
+            options.category = Some(value.to_ascii_lowercase());
+            index += 2;
+            continue;
+        }
+        if let Some(value) = token
+            .strip_prefix("--category=")
+            .or_else(|| token.strip_prefix("--kind="))
+        {
+            if value.is_empty() || value.starts_with('-') {
+                return Err(Error::Runtime(
+                    format!("rb {command} {token} needs a non-empty package domain"),
+                    Span::unknown(),
+                ));
+            }
+            options.category = Some(value.to_ascii_lowercase());
+            index += 1;
+            continue;
+        }
+        if token == "--limit" || token.starts_with("--limit=") {
+            let value = if let Some(value) = token.strip_prefix("--limit=") {
+                value.to_string()
+            } else {
+                let value = rest.get(index + 1).ok_or_else(|| {
+                    Error::Runtime(
+                        format!("rb {command} --limit needs a non-negative number"),
+                        Span::unknown(),
+                    )
+                })?;
+                index += 1;
+                value.clone()
+            };
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(Error::Runtime(
+                    format!("rb {command} --limit '{value}' is not a non-negative number"),
+                    Span::unknown(),
+                ));
+            }
+            options.limit = Some(value.parse::<usize>().map_err(|_| {
+                Error::Runtime(
+                    format!("rb {command} --limit '{value}' is out of range"),
+                    Span::unknown(),
+                )
+            })?);
+            index += 1;
+            continue;
+        }
+        if token == "--version" || token.starts_with("--version=") {
+            let value = if let Some(value) = token.strip_prefix("--version=") {
+                value.to_string()
+            } else {
+                let value = rest.get(index + 1).ok_or_else(|| {
+                    Error::Runtime(
+                        format!("rb {command} --version needs a version such as 1.0.0"),
+                        Span::unknown(),
+                    )
+                })?;
+                index += 1;
+                value.clone()
+            };
+            if value.is_empty() || value.starts_with('-') {
+                return Err(Error::Runtime(
+                    format!("rb {command} --version needs a non-empty version"),
+                    Span::unknown(),
+                ));
+            }
+            options.version = Some(value);
             index += 1;
             continue;
         }
@@ -2204,15 +2308,1599 @@ fn cmd_update(options: &Options) -> Result<String> {
     }
 }
 
+/// The nine standard package domains published by the global registry.
+pub const STANDARD_DOMAINS: &[&str] = &[
+    "data", "web", "net", "crypto", "math", "sys", "cli", "ai", "media",
+];
+
+fn domain_taxonomy_hint(domain: &str) -> Option<&'static str> {
+    match domain {
+        "sys" => Some("posix"),
+        "web" => Some("http"),
+        "net" => Some("protocols"),
+        "data" => Some("formats"),
+        "math" => Some("linear_algebra"),
+        "ai" => Some("inference"),
+        "crypto" => Some("primitives"),
+        "media" => Some("graphics"),
+        "cli" => Some("terminal"),
+        _ => None,
+    }
+}
+
+fn validate_domain(domain: &str) -> Result<()> {
+    if STANDARD_DOMAINS.contains(&domain) {
+        return Ok(());
+    }
+    Err(Error::Runtime(
+        format!(
+            "'{domain}' is not a package domain; expected one of: {}",
+            STANDARD_DOMAINS.join(", ")
+        ),
+        Span::unknown(),
+    ))
+}
+
+fn validate_discovery_relative(relative: &str) -> Result<()> {
+    if relative.is_empty()
+        || relative.starts_with('/')
+        || relative.contains('\\')
+        || relative
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        || relative.contains("://")
+    {
+        return Err(Error::Runtime(
+            format!("Registry document path '{relative}' is not a safe relative path"),
+            Span::unknown(),
+        ));
+    }
+    Ok(())
+}
+
+enum DiscoverySource {
+    Directory(PathBuf),
+    Remote(Box<RemoteRegistry>),
+}
+
+impl DiscoverySource {
+    fn open(project: Option<&Path>, cache_base: &Path, options: &Options) -> Result<Self> {
+        match registry_location(project, options)? {
+            RegistryLocation::Directory(root) => Ok(DiscoverySource::Directory(root)),
+            RegistryLocation::Remote(url) => {
+                let cache = cache_root(cache_base, options)?;
+                let offline = options.offline || options.frozen;
+                Ok(DiscoverySource::Remote(Box::new(RemoteRegistry::new(
+                    url, cache, offline,
+                )?)))
+            }
+        }
+    }
+
+    fn directory_root(&self) -> Option<&Path> {
+        match self {
+            DiscoverySource::Directory(root) => Some(root),
+            DiscoverySource::Remote(_) => None,
+        }
+    }
+
+    fn is_remote_offline(&self) -> bool {
+        match self {
+            DiscoverySource::Directory(_) => false,
+            DiscoverySource::Remote(registry) => registry.is_offline(),
+        }
+    }
+
+    fn read_document(&self, relative: &str) -> Result<Option<String>> {
+        validate_discovery_relative(relative)?;
+        match self {
+            DiscoverySource::Directory(root) => {
+                let path = root.join(relative);
+                match fs::read_to_string(&path) {
+                    Ok(text) => Ok(Some(text)),
+                    Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+                    Err(error) => Err(Error::Io(format!(
+                        "Cannot read registry document '{}': {error}",
+                        path.display()
+                    ))),
+                }
+            }
+            DiscoverySource::Remote(registry) => registry.document_optional(relative),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ConceptHint {
+    id: Option<String>,
+    name: Option<String>,
+    title: Option<String>,
+    category: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CapabilityDetails {
+    packages: Vec<String>,
+    capabilities: Vec<String>,
+    verified: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DiscoveryContext {
+    domain: Option<String>,
+    categories: Vec<String>,
+    summary: Option<String>,
+    capabilities: Vec<String>,
+    concept_id: Option<String>,
+    verified: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RawProvenance {
+    publisher: String,
+    public_key: Option<String>,
+    signature: Option<String>,
+    manifest: Option<String>,
+    manifest_sha256: Option<String>,
+    manifest_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct VersionRecord {
+    version: Option<Version>,
+    sha256: Option<String>,
+    url: Option<String>,
+    dependencies: Vec<String>,
+    capabilities: Vec<String>,
+    license: Option<String>,
+    summary: Option<String>,
+    domain: Option<String>,
+    categories: Vec<String>,
+    provenance: Option<RawProvenance>,
+    explicit_verified: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DiscoveryPackage {
+    name: String,
+    domain: Option<String>,
+    categories: Vec<String>,
+    summary: Option<String>,
+    license: Option<String>,
+    dependencies: Vec<String>,
+    capabilities: Vec<String>,
+    concept_id: Option<String>,
+    explicit_verified: Option<bool>,
+    provenance: Option<RawProvenance>,
+    versions: Vec<VersionRecord>,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedPackage {
+    name: String,
+    latest_version: Version,
+    version: Version,
+    versions: Vec<Version>,
+    license: Option<String>,
+    summary: Option<String>,
+    domain: Option<String>,
+    categories: Vec<String>,
+    verified: bool,
+    provenance: String,
+    publisher: Option<String>,
+    sha256: Option<String>,
+    dependencies: Vec<String>,
+    capabilities: Vec<String>,
+}
+
+fn value_as_text(value: &Value) -> Option<String> {
+    match value.kind() {
+        ValueKind::Text(text) => {
+            let trimmed = text.as_str().trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn fields_text(fields: &Fields, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(value) = fields.get(*key) {
+            if let Some(text) = value_as_text(value) {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+fn fields_bool(fields: &Fields, keys: &[&str]) -> Option<bool> {
+    for key in keys {
+        if let Some(value) = fields.get(*key) {
+            match value.kind() {
+                ValueKind::YesNo(flag) => return Some(flag),
+                ValueKind::Text(text) => {
+                    let lower = text.as_str().to_ascii_lowercase();
+                    if matches!(lower.as_str(), "true" | "yes" | "verified") {
+                        return Some(true);
+                    }
+                    if matches!(lower.as_str(), "false" | "no" | "unverified") {
+                        return Some(false);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn normalize_string_list(values: &mut Vec<String>) {
+    values.retain(|value| !value.trim().is_empty());
+    for value in values.iter_mut() {
+        *value = value.trim().to_string();
+    }
+    values.sort();
+    values.dedup();
+}
+
+fn collect_dependency_names(value: &Value, out: &mut Vec<String>) {
+    match value.kind() {
+        ValueKind::Text(text) => {
+            let trimmed = text.as_str().trim();
+            if let Some(name) = trimmed.split_whitespace().next() {
+                if !name.is_empty() {
+                    out.push(name.to_string());
+                }
+            }
+        }
+        ValueKind::List(items) => {
+            for item in items.as_slice() {
+                collect_dependency_names(item, out);
+            }
+        }
+        ValueKind::Record(fields) => {
+            if let Some(name) = fields_text(&fields, &["name", "package", "module", "id"]) {
+                out.push(name);
+            } else {
+                for (key, _) in fields.iter() {
+                    if !key.trim().is_empty() {
+                        out.push(key.clone());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_named_strings(value: &Value, out: &mut Vec<String>) {
+    match value.kind() {
+        ValueKind::Text(text) => {
+            let trimmed = text.as_str().trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+        ValueKind::List(items) => {
+            for item in items.as_slice() {
+                collect_named_strings(item, out);
+            }
+        }
+        ValueKind::Record(fields) => {
+            let mut found = false;
+            for key in [
+                "id",
+                "concept_id",
+                "conceptId",
+                "capability",
+                "capabilities",
+                "name",
+                "package",
+                "package_name",
+                "canonical_name",
+                "title",
+            ] {
+                if let Some(value) = fields.get(key) {
+                    if let Some(text) = value_as_text(value) {
+                        out.push(text);
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                for (key, value) in fields.iter() {
+                    if let Some(text) = value_as_text(value) {
+                        out.push(text);
+                    } else if let ValueKind::YesNo(true) = value.kind() {
+                        out.push(key.clone());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_field_strings(fields: &Fields, keys: &[&str], out: &mut Vec<String>) {
+    for key in keys {
+        if let Some(value) = fields.get(*key) {
+            collect_named_strings(value, out);
+        }
+    }
+}
+
+fn parse_discovery_sha(text: &str, name: &str, version: Version) -> Result<String> {
+    let raw = text.strip_prefix("sha256:").unwrap_or(text);
+    if raw.len() != 64 || !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(Error::Runtime(
+            format!(
+                "Package index for '{name}' version {version} has malformed SHA-256 '{text}': \
+                 expected 64 hexadecimal characters, optionally prefixed with 'sha256:'"
+            ),
+            Span::unknown(),
+        ));
+    }
+    Ok(format!("sha256:{}", raw.to_ascii_lowercase()))
+}
+
+fn parse_raw_provenance(fields: &Fields) -> Option<RawProvenance> {
+    let mut object: &Fields = fields;
+    let mut present = false;
+    if let Some(value) = fields.get("provenance") {
+        if let Some(ValueKind::Record(inner)) = value.kind_ref() {
+            object = inner;
+            present = true;
+        } else if !matches!(value.kind(), ValueKind::Nothing) {
+            present = true;
+        }
+    }
+    let signature = fields_text(object, &["signature", "sig", "value"])
+        .or_else(|| fields_text(fields, &["signature", "sig"]));
+    let public_key = fields_text(
+        object,
+        &["public_key", "publicKey", "verification_key", "key"],
+    )
+    .or_else(|| fields_text(fields, &["public_key", "publicKey", "key"]));
+    let publisher = fields_text(object, &["publisher", "signed_by", "signer"])
+        .or_else(|| fields_text(fields, &["publisher", "signed_by", "signer"]))
+        .unwrap_or_default();
+    if signature.is_some() || public_key.is_some() || !publisher.is_empty() {
+        present = true;
+    }
+    if !present {
+        return None;
+    }
+    Some(RawProvenance {
+        publisher,
+        public_key,
+        signature,
+        manifest: fields_text(fields, &["manifest"]),
+        manifest_sha256: fields_text(fields, &["manifest_sha256"]),
+        manifest_url: fields_text(fields, &["manifest_url"]),
+    })
+}
+
+fn parse_version_record(
+    default_version: Option<&str>,
+    value: &Value,
+    name: &str,
+) -> Result<VersionRecord> {
+    let ValueKind::Record(fields) = value.kind() else {
+        return Err(Error::Runtime(
+            format!("Package index for '{name}' holds a version entry that is not a JSON object"),
+            Span::unknown(),
+        ));
+    };
+    let version_text = fields_text(&fields, &["version"])
+        .or_else(|| default_version.map(str::to_string))
+        .ok_or_else(|| {
+            Error::Runtime(
+                format!("Package index for '{name}' has a version entry without a 'version'"),
+                Span::unknown(),
+            )
+        })?;
+    let version = Version::parse(&version_text).map_err(|error| {
+        Error::Runtime(
+            format!(
+                "Package index for '{name}' has an invalid version '{version_text}': {}",
+                error.message()
+            ),
+            Span::unknown(),
+        )
+    })?;
+    let sha256 = match fields_text(&fields, &["sha256", "checksum", "digest"]) {
+        Some(text) => Some(parse_discovery_sha(&text, name, version)?),
+        None => None,
+    };
+    let mut dependencies = Vec::new();
+    for key in ["dependencies", "deps", "requires"] {
+        if let Some(value) = fields.get(key) {
+            collect_dependency_names(value, &mut dependencies);
+        }
+    }
+    normalize_string_list(&mut dependencies);
+    let mut capabilities = Vec::new();
+    collect_field_strings(
+        &fields,
+        &[
+            "capabilities",
+            "capability",
+            "concepts",
+            "concept_id",
+            "conceptId",
+        ],
+        &mut capabilities,
+    );
+    normalize_string_list(&mut capabilities);
+    let domain = fields_text(&fields, &["domain", "kind", "category", "sector"])
+        .map(|text| text.to_ascii_lowercase());
+    let mut categories = Vec::new();
+    collect_field_strings(
+        &fields,
+        &["category", "categories", "tags", "topics"],
+        &mut categories,
+    );
+    for category in categories.iter_mut() {
+        *category = category.to_ascii_lowercase();
+    }
+    if let Some(domain) = &domain {
+        categories.push(domain.clone());
+    }
+    normalize_string_list(&mut categories);
+    Ok(VersionRecord {
+        version: Some(version),
+        sha256,
+        url: fields_text(&fields, &["url", "download", "download_url"]),
+        dependencies,
+        capabilities,
+        license: fields_text(&fields, &["license", "license_id", "spdx"]),
+        summary: fields_text(&fields, &["summary", "description", "title"]),
+        domain,
+        categories,
+        provenance: parse_raw_provenance(&fields),
+        explicit_verified: fields_bool(&fields, &["verified", "is_verified", "trusted"]),
+    })
+}
+
+fn fill_package_metadata(fields: &Fields, pkg: &mut DiscoveryPackage) {
+    if let Some(name) = fields_text(fields, &["name", "package", "module", "canonical_name"])
+        .filter(|name| manifest::is_module_name(name))
+    {
+        pkg.name = name;
+    }
+    pkg.domain = fields_text(fields, &["domain", "kind", "category", "sector"])
+        .map(|text| text.to_ascii_lowercase())
+        .or(pkg.domain.take());
+    let mut categories = Vec::new();
+    collect_field_strings(
+        fields,
+        &["category", "categories", "tags", "topics"],
+        &mut categories,
+    );
+    for category in categories.iter_mut() {
+        *category = category.to_ascii_lowercase();
+    }
+    if let Some(domain) = &pkg.domain {
+        categories.push(domain.clone());
+    }
+    pkg.categories.extend(categories);
+    normalize_string_list(&mut pkg.categories);
+    if pkg.summary.is_none() {
+        pkg.summary = fields_text(fields, &["summary", "description", "title"]);
+    }
+    if pkg.license.is_none() {
+        pkg.license = fields_text(fields, &["license", "license_id", "spdx"]);
+    }
+    for key in ["dependencies", "deps", "requires"] {
+        if let Some(value) = fields.get(key) {
+            collect_dependency_names(value, &mut pkg.dependencies);
+        }
+    }
+    normalize_string_list(&mut pkg.dependencies);
+    collect_field_strings(
+        fields,
+        &[
+            "capabilities",
+            "capability",
+            "concepts",
+            "concept_id",
+            "conceptId",
+        ],
+        &mut pkg.capabilities,
+    );
+    if pkg.concept_id.is_none() {
+        pkg.concept_id = fields_text(fields, &["concept_id", "conceptId"]);
+    }
+    if let Some(id) = &pkg.concept_id {
+        pkg.capabilities.push(id.clone());
+    }
+    normalize_string_list(&mut pkg.capabilities);
+    if pkg.explicit_verified.is_none() {
+        pkg.explicit_verified = fields_bool(fields, &["verified", "is_verified", "trusted"]);
+    }
+    if pkg.provenance.is_none() {
+        pkg.provenance = parse_raw_provenance(fields);
+    }
+}
+
+fn parse_package_document(fallback_name: &str, text: &str) -> Result<DiscoveryPackage> {
+    let document = crate::runtime::parse_json_document(text).map_err(|message| {
+        Error::Runtime(
+            format!("Package index for '{fallback_name}' is not valid JSON: {message}"),
+            Span::unknown(),
+        )
+    })?;
+    let mut pkg = DiscoveryPackage {
+        name: fallback_name.to_string(),
+        ..DiscoveryPackage::default()
+    };
+    match document.kind() {
+        ValueKind::Record(fields) => {
+            fill_package_metadata(&fields, &mut pkg);
+            if let Some(versions) = fields.get("versions") {
+                match versions.kind() {
+                    ValueKind::List(items) => {
+                        for item in items.as_slice() {
+                            pkg.versions
+                                .push(parse_version_record(None, item, &pkg.name)?);
+                        }
+                    }
+                    ValueKind::Record(map) => {
+                        for (version_text, item) in map.iter() {
+                            pkg.versions.push(parse_version_record(
+                                Some(version_text),
+                                item,
+                                &pkg.name,
+                            )?);
+                        }
+                    }
+                    _ => {
+                        return Err(Error::Runtime(
+                            format!(
+                                "Package index for '{}' has a 'versions' field that is not a \
+                                 JSON array or object",
+                                pkg.name
+                            ),
+                            Span::unknown(),
+                        ))
+                    }
+                }
+            } else if fields.contains_key("version") {
+                let record = parse_version_record(None, &document, &pkg.name)?;
+                pkg.versions.push(record);
+            }
+        }
+        ValueKind::List(items) => {
+            for item in items.as_slice() {
+                pkg.versions
+                    .push(parse_version_record(None, item, &pkg.name)?);
+            }
+        }
+        _ => {
+            return Err(Error::Runtime(
+                format!("Package index for '{fallback_name}' must be a JSON object"),
+                Span::unknown(),
+            ))
+        }
+    }
+    pkg.versions.sort_by(|left, right| {
+        left.version
+            .cmp(&right.version)
+            .then_with(|| left.sha256.cmp(&right.sha256))
+    });
+    Ok(pkg)
+}
+
+fn parse_capability_document(text: &str) -> Result<CapabilityDetails> {
+    let document = crate::runtime::parse_json_document(text).map_err(|message| {
+        Error::Runtime(
+            format!("Registry capability document is not valid JSON: {message}"),
+            Span::unknown(),
+        )
+    })?;
+    let mut details = CapabilityDetails::default();
+    match document.kind() {
+        ValueKind::Record(fields) => {
+            collect_field_strings(
+                &fields,
+                &[
+                    "package",
+                    "package_name",
+                    "provided_by",
+                    "implemented_by",
+                    "owner_package",
+                    "canonical_name",
+                    "providers",
+                    "packages",
+                ],
+                &mut details.packages,
+            );
+            if let Some(name) = fields_text(&fields, &["name"]) {
+                if manifest::is_module_name(&name) && !name.contains('.') {
+                    details.packages.push(name);
+                }
+            }
+            collect_field_strings(
+                &fields,
+                &[
+                    "capabilities",
+                    "capability",
+                    "concept_id",
+                    "conceptId",
+                    "id",
+                ],
+                &mut details.capabilities,
+            );
+            details.verified = fields_bool(&fields, &["verified", "trusted"]);
+        }
+        ValueKind::List(items) => {
+            for item in items.as_slice() {
+                collect_named_strings(item, &mut details.capabilities);
+            }
+        }
+        _ => {}
+    }
+    normalize_string_list(&mut details.packages);
+    normalize_string_list(&mut details.capabilities);
+    Ok(details)
+}
+
+fn fetch_capability_document(source: &DiscoverySource, concept_id: &str) -> Result<Option<String>> {
+    if concept_id.is_empty()
+        || !concept_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Ok(None);
+    }
+    source.read_document(&format!("capabilities/{concept_id}.json"))
+}
+
+fn collect_concepts(
+    value: &Value,
+    doc_domain: Option<&str>,
+    doc_category: Option<&str>,
+    out: &mut Vec<ConceptHint>,
+) -> Result<()> {
+    match value.kind() {
+        ValueKind::List(items) => {
+            for item in items.as_slice() {
+                collect_concepts(item, doc_domain, doc_category, out)?;
+            }
+        }
+        ValueKind::Record(fields) => {
+            if let Some(nested) = fields.get("concepts") {
+                let nested_domain = fields_text(&fields, &["domain", "kind"])
+                    .or_else(|| doc_domain.map(str::to_string));
+                let nested_category = fields_text(&fields, &["category"])
+                    .or_else(|| doc_category.map(str::to_string));
+                return collect_concepts(
+                    nested,
+                    nested_domain.as_deref(),
+                    nested_category.as_deref(),
+                    out,
+                );
+            }
+            let id = fields_text(&fields, &["id", "concept_id", "conceptId"]);
+            let name = fields_text(&fields, &["canonical_name", "package", "module", "name"]);
+            if id.is_some() || name.is_some() {
+                let title = fields_text(&fields, &["title", "summary", "description"]);
+                let category = fields_text(&fields, &["category"])
+                    .or_else(|| doc_category.map(str::to_string));
+                out.push(ConceptHint {
+                    id,
+                    name,
+                    title,
+                    category,
+                });
+                return Ok(());
+            }
+            for (key, nested) in fields.iter() {
+                match nested.kind() {
+                    ValueKind::Record(inner) => {
+                        let name =
+                            fields_text(&inner, &["canonical_name", "package", "module", "name"]);
+                        let title = fields_text(&inner, &["title", "summary", "description"]);
+                        let category = fields_text(&inner, &["category"])
+                            .or_else(|| doc_category.map(str::to_string));
+                        if name.is_some() || title.is_some() {
+                            out.push(ConceptHint {
+                                id: Some(key.clone()),
+                                name,
+                                title,
+                                category,
+                            });
+                        }
+                    }
+                    ValueKind::Text(text) => {
+                        out.push(ConceptHint {
+                            id: Some(key.clone()),
+                            name: Some(text.as_str().to_string()),
+                            title: None,
+                            category: doc_category.map(str::to_string),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ValueKind::Text(text) => {
+            out.push(ConceptHint {
+                id: Some(text.as_str().to_string()),
+                name: None,
+                title: None,
+                category: doc_category.map(str::to_string),
+            });
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn parse_taxonomy_document(
+    text: &str,
+    expected_domain: &str,
+    label: &str,
+    inferred_domain: Option<&str>,
+) -> Result<(bool, Vec<ConceptHint>)> {
+    let document = crate::runtime::parse_json_document(text).map_err(|message| {
+        Error::Runtime(
+            format!("Registry taxonomy '{label}' is not valid JSON: {message}"),
+            Span::unknown(),
+        )
+    })?;
+    let mut hints = Vec::new();
+    match document.kind() {
+        ValueKind::Record(fields) => {
+            if let Some(concepts) = fields.get("concepts") {
+                let doc_domain = fields_text(&fields, &["domain", "kind"])
+                    .or_else(|| inferred_domain.map(str::to_string))
+                    .map(|text| text.to_ascii_lowercase());
+                if let Some(domain) = &doc_domain {
+                    if domain != expected_domain {
+                        return Ok((false, hints));
+                    }
+                }
+                let doc_category =
+                    fields_text(&fields, &["category"]).or_else(|| inferred_domain.and(None));
+                collect_concepts(
+                    concepts,
+                    doc_domain.as_deref().or(Some(expected_domain)),
+                    doc_category.as_deref(),
+                    &mut hints,
+                )?;
+                return Ok((true, hints));
+            }
+            if let Some(packages) = fields.get("packages") {
+                let doc_domain = fields_text(&fields, &["domain", "kind"])
+                    .or_else(|| inferred_domain.map(str::to_string))
+                    .map(|text| text.to_ascii_lowercase());
+                if let Some(domain) = &doc_domain {
+                    if domain != expected_domain {
+                        return Ok((false, hints));
+                    }
+                }
+                let category = fields_text(&fields, &["category"]);
+                collect_concepts(
+                    packages,
+                    doc_domain.as_deref().or(Some(expected_domain)),
+                    category.as_deref(),
+                    &mut hints,
+                )?;
+                return Ok((true, hints));
+            }
+            if fields.contains_key("canonical_name")
+                || fields.contains_key("name")
+                || fields.contains_key("package")
+                || fields.contains_key("id")
+                || fields.contains_key("concept_id")
+            {
+                let doc_domain = fields_text(&fields, &["domain", "kind"])
+                    .or_else(|| inferred_domain.map(str::to_string))
+                    .map(|text| text.to_ascii_lowercase());
+                if let Some(domain) = &doc_domain {
+                    if domain != expected_domain {
+                        return Ok((false, hints));
+                    }
+                }
+                let category = fields_text(&fields, &["category"]);
+                collect_concepts(
+                    &document,
+                    doc_domain.as_deref().or(Some(expected_domain)),
+                    category.as_deref(),
+                    &mut hints,
+                )?;
+                return Ok((true, hints));
+            }
+            if let Some(entry) = fields.get(expected_domain) {
+                let category = match entry.kind() {
+                    ValueKind::Record(inner) => fields_text(&inner, &["category"]),
+                    _ => None,
+                };
+                collect_concepts(
+                    entry,
+                    Some(expected_domain),
+                    category.as_deref(),
+                    &mut hints,
+                )?;
+                if !hints.is_empty() {
+                    return Ok((true, hints));
+                }
+            }
+            if let Some(domains) = fields.get("domains") {
+                match domains.kind() {
+                    ValueKind::List(items) => {
+                        for item in items.as_slice() {
+                            if let ValueKind::Record(inner) = item.kind() {
+                                let domain = fields_text(&inner, &["domain", "kind", "name"])
+                                    .map(|text| text.to_ascii_lowercase());
+                                if domain.as_deref() == Some(expected_domain) {
+                                    let category = fields_text(&inner, &["category"]);
+                                    if let Some(concepts) = inner.get("concepts") {
+                                        collect_concepts(
+                                            concepts,
+                                            Some(expected_domain),
+                                            category.as_deref(),
+                                            &mut hints,
+                                        )?;
+                                        return Ok((true, hints));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ValueKind::Record(map) => {
+                        if let Some(entry) = map.get(expected_domain) {
+                            collect_concepts(entry, Some(expected_domain), None, &mut hints)?;
+                            return Ok((true, hints));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok((false, hints))
+        }
+        ValueKind::List(_) => {
+            collect_concepts(&document, Some(expected_domain), None, &mut hints)?;
+            Ok((true, hints))
+        }
+        _ => Ok((false, hints)),
+    }
+}
+
+fn collect_json_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(Error::Io(format!(
+                "Cannot read taxonomy directory '{}': {error}",
+                dir.display()
+            )))
+        }
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+    for path in paths {
+        let metadata = fs::symlink_metadata(&path).map_err(|error| {
+            Error::Io(format!(
+                "Cannot inspect registry file '{}': {error}",
+                path.display()
+            ))
+        })?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_json_files(&path, out)?;
+        } else if metadata.is_file()
+            && path.extension().and_then(|extension| extension.to_str()) == Some("json")
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn local_taxonomy_domain(taxonomy_root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(taxonomy_root).ok()?;
+    let components: Vec<String> = relative
+        .components()
+        .filter_map(|component| component.as_os_str().to_str().map(str::to_string))
+        .collect();
+    if components.len() >= 2 {
+        return Some(components[0].to_ascii_lowercase());
+    }
+    if components.len() == 1 {
+        return path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(|stem| stem.to_ascii_lowercase());
+    }
+    None
+}
+
+fn load_taxonomy_hints(source: &DiscoverySource, domain: &str) -> Result<(Vec<ConceptHint>, bool)> {
+    let mut hints = Vec::new();
+    let mut found_document = false;
+    match source {
+        DiscoverySource::Directory(root) => {
+            let taxonomy_root = root.join("taxonomy");
+            let mut files = Vec::new();
+            collect_json_files(&taxonomy_root, &mut files)?;
+            for path in files {
+                let label = path.display().to_string();
+                let text = fs::read_to_string(&path).map_err(|error| {
+                    Error::Io(format!(
+                        "Cannot read registry taxonomy '{}': {error}",
+                        path.display()
+                    ))
+                })?;
+                let inferred = local_taxonomy_domain(&taxonomy_root, &path);
+                let (applies, mut parsed) =
+                    parse_taxonomy_document(&text, domain, &label, inferred.as_deref())?;
+                if applies {
+                    found_document = true;
+                    hints.append(&mut parsed);
+                }
+            }
+            let root_taxonomy = root.join("domain_taxonomy.json");
+            if root_taxonomy.is_file() {
+                let label = root_taxonomy.display().to_string();
+                let text = fs::read_to_string(&root_taxonomy).map_err(|error| {
+                    Error::Io(format!(
+                        "Cannot read registry taxonomy '{}': {error}",
+                        root_taxonomy.display()
+                    ))
+                })?;
+                let (applies, mut parsed) = parse_taxonomy_document(&text, domain, &label, None)?;
+                if applies {
+                    found_document = true;
+                    hints.append(&mut parsed);
+                }
+            }
+        }
+        DiscoverySource::Remote(registry) => {
+            let mut candidates = vec![
+                format!("taxonomy/{domain}.json"),
+                "domain_taxonomy.json".to_string(),
+                format!("taxonomy/{domain}/{domain}.json"),
+            ];
+            if let Some(category) = domain_taxonomy_hint(domain) {
+                candidates.push(format!("taxonomy/{domain}/{category}.json"));
+            }
+            let mut seen = BTreeSet::new();
+            for relative in candidates {
+                if !seen.insert(relative.clone()) {
+                    continue;
+                }
+                let Some(text) = registry.document_optional(&relative)? else {
+                    continue;
+                };
+                let inferred = if relative.starts_with(&format!("taxonomy/{domain}/"))
+                    || relative == format!("taxonomy/{domain}.json")
+                {
+                    Some(domain.to_string())
+                } else {
+                    None
+                };
+                let (applies, mut parsed) =
+                    parse_taxonomy_document(&text, domain, &relative, inferred.as_deref())?;
+                if applies {
+                    found_document = true;
+                    hints.append(&mut parsed);
+                }
+            }
+        }
+    }
+    hints.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    hints.dedup_by(|left, right| left.name == right.name && left.id == right.id);
+    Ok((hints, found_document))
+}
+
+fn apply_context(pkg: &mut DiscoveryPackage, context: &DiscoveryContext) {
+    if pkg.domain.is_none() {
+        pkg.domain = context.domain.clone();
+    }
+    pkg.categories.extend(context.categories.iter().cloned());
+    if let Some(domain) = &context.domain {
+        pkg.categories.push(domain.clone());
+    }
+    normalize_string_list(&mut pkg.categories);
+    if pkg.summary.is_none() {
+        pkg.summary = context.summary.clone();
+    }
+    pkg.capabilities
+        .extend(context.capabilities.iter().cloned());
+    normalize_string_list(&mut pkg.capabilities);
+    if pkg.concept_id.is_none() {
+        pkg.concept_id = context.concept_id.clone();
+    }
+    if pkg.explicit_verified.is_none() {
+        pkg.explicit_verified = context.verified;
+    }
+}
+
+fn local_module_package(root: &Path, name: &str) -> Option<DiscoveryPackage> {
+    let registry = DirRegistry::new(root);
+    let versions = registry.versions(name);
+    if versions.is_empty() {
+        return None;
+    }
+    let mut pkg = DiscoveryPackage {
+        name: name.to_string(),
+        ..DiscoveryPackage::default()
+    };
+    for version in versions {
+        let sha256 = registry
+            .module_contents(name, &version)
+            .map(|bytes| manifest::content_digest(&bytes));
+        pkg.versions.push(VersionRecord {
+            version: Some(version),
+            sha256,
+            url: registry.module_path(name, &version),
+            ..VersionRecord::default()
+        });
+    }
+    pkg.versions.sort_by_key(|left| left.version);
+    Some(pkg)
+}
+
+fn package_matches_domain(pkg: &DiscoveryPackage, domain: &str) -> bool {
+    let lower_domain = domain.to_ascii_lowercase();
+    let prefix = format!("{lower_domain}_");
+    pkg.domain.as_deref() == Some(lower_domain.as_str())
+        || pkg
+            .categories
+            .iter()
+            .any(|category| category.eq_ignore_ascii_case(&lower_domain))
+        || pkg.versions.iter().any(|version| {
+            version.domain.as_deref() == Some(lower_domain.as_str())
+                || version
+                    .categories
+                    .iter()
+                    .any(|category| category.eq_ignore_ascii_case(&lower_domain))
+        })
+        || pkg.name.to_ascii_lowercase().starts_with(&prefix)
+}
+
+fn evaluate_provenance(
+    raw: Option<&RawProvenance>,
+    explicit: Option<bool>,
+    name: &str,
+    version: Version,
+    sha256: Option<&str>,
+    url: &str,
+    trusted: &TrustedKeys,
+) -> (String, bool, Option<String>) {
+    if let Some(raw) = raw {
+        let publisher = (!raw.publisher.is_empty()).then(|| raw.publisher.clone());
+        if let (Some(public_key), Some(signature)) = (&raw.public_key, &raw.signature) {
+            let check = registry::PackageProvenance {
+                publisher: &raw.publisher,
+                public_key,
+                signature,
+                manifest: raw.manifest.as_deref(),
+                manifest_sha256: raw.manifest_sha256.as_deref(),
+                manifest_url: raw.manifest_url.as_deref(),
+            };
+            match registry::verify_package_provenance(
+                name,
+                &version,
+                sha256.unwrap_or(""),
+                url,
+                check,
+                trusted,
+            ) {
+                Ok(()) => ("verified".to_string(), true, publisher),
+                Err(_) => ("unverified".to_string(), false, publisher),
+            }
+        } else {
+            ("invalid".to_string(), false, publisher)
+        }
+    } else if explicit == Some(true) {
+        ("verified".to_string(), true, None)
+    } else if explicit == Some(false) {
+        ("unverified".to_string(), false, None)
+    } else {
+        ("unsigned".to_string(), false, None)
+    }
+}
+
+fn resolve_package(
+    pkg: &DiscoveryPackage,
+    requested: Option<Version>,
+    trusted: &TrustedKeys,
+) -> Result<ResolvedPackage> {
+    let mut versions: Vec<Version> = pkg
+        .versions
+        .iter()
+        .filter_map(|record| record.version)
+        .collect();
+    versions.sort();
+    versions.dedup();
+    let latest_version = *versions.iter().max().ok_or_else(|| {
+        Error::Runtime(
+            format!("Package '{}' has no published versions", pkg.name),
+            Span::unknown(),
+        )
+    })?;
+    let version = requested.unwrap_or(latest_version);
+    if !versions.contains(&version) {
+        return Err(Error::Runtime(
+            format!(
+                "Version {version} is not published for package '{}'; available versions: {}",
+                pkg.name,
+                versions
+                    .iter()
+                    .map(Version::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Span::unknown(),
+        ));
+    }
+    let record = pkg
+        .versions
+        .iter()
+        .find(|record| record.version == Some(version))
+        .ok_or_else(|| {
+            Error::Runtime(
+                format!(
+                    "Package '{}' has no index record for version {version}",
+                    pkg.name
+                ),
+                Span::unknown(),
+            )
+        })?;
+    let mut dependencies = pkg.dependencies.clone();
+    dependencies.extend(record.dependencies.iter().cloned());
+    normalize_string_list(&mut dependencies);
+    let mut capabilities = pkg.capabilities.clone();
+    capabilities.extend(record.capabilities.iter().cloned());
+    if let Some(id) = &pkg.concept_id {
+        capabilities.push(id.clone());
+    }
+    normalize_string_list(&mut capabilities);
+    let domain = record.domain.clone().or_else(|| pkg.domain.clone());
+    let mut categories = pkg.categories.clone();
+    categories.extend(record.categories.iter().cloned());
+    if let Some(domain) = &domain {
+        categories.push(domain.clone());
+    }
+    normalize_string_list(&mut categories);
+    let license = record.license.clone().or_else(|| pkg.license.clone());
+    let summary = record.summary.clone().or_else(|| pkg.summary.clone());
+    let raw_provenance = record.provenance.as_ref().or(pkg.provenance.as_ref());
+    let explicit = record.explicit_verified.or(pkg.explicit_verified);
+    let url = record.url.clone().unwrap_or_default();
+    let (provenance, verified, publisher) = evaluate_provenance(
+        raw_provenance,
+        explicit,
+        &pkg.name,
+        version,
+        record.sha256.as_deref(),
+        &url,
+        trusted,
+    );
+    Ok(ResolvedPackage {
+        name: pkg.name.clone(),
+        latest_version,
+        version,
+        versions,
+        license,
+        summary,
+        domain,
+        categories,
+        verified,
+        provenance,
+        publisher,
+        sha256: record.sha256.clone(),
+        dependencies,
+        capabilities,
+    })
+}
+
+fn discovery_candidates(
+    project: Option<&Path>,
+    options: &Options,
+    domain: &str,
+) -> Result<Vec<ResolvedPackage>> {
+    validate_domain(domain)?;
+    let cwd = env::current_dir()
+        .map_err(|error| Error::Io(format!("Cannot read the working directory: {error}")))?;
+    let cache_base = project.map(Path::to_path_buf).unwrap_or(cwd);
+    let source = DiscoverySource::open(project, &cache_base, options)?;
+    let trusted = load_trusted_keys(project, options)?;
+    let (hints, found_taxonomy) = load_taxonomy_hints(&source, domain)?;
+    if !found_taxonomy && source.directory_root().is_none() && source.is_remote_offline() {
+        return Err(Error::Runtime(
+            format!(
+                "Offline registry cache miss for the taxonomy of package domain '{domain}': \
+                 run the command online first to populate the cache"
+            ),
+            Span::unknown(),
+        ));
+    }
+    let mut contexts: BTreeMap<String, (String, DiscoveryContext)> = BTreeMap::new();
+    let mut insert_candidate = |name: String, context: DiscoveryContext| {
+        if !manifest::is_module_name(&name) {
+            return;
+        }
+        let key = name.to_ascii_lowercase();
+        if let Some((_, existing)) = contexts.get_mut(&key) {
+            existing.domain = existing.domain.take().or(context.domain.clone());
+            existing
+                .categories
+                .extend(context.categories.iter().cloned());
+            normalize_string_list(&mut existing.categories);
+            if existing.summary.is_none() {
+                existing.summary = context.summary.clone();
+            }
+            existing
+                .capabilities
+                .extend(context.capabilities.iter().cloned());
+            normalize_string_list(&mut existing.capabilities);
+            if existing.concept_id.is_none() {
+                existing.concept_id = context.concept_id.clone();
+            }
+            if existing.verified.is_none() {
+                existing.verified = context.verified;
+            }
+        } else {
+            contexts.insert(key, (name, context));
+        }
+    };
+    for hint in &hints {
+        let mut context = DiscoveryContext {
+            domain: Some(domain.to_string()),
+            categories: hint.category.iter().cloned().collect(),
+            summary: hint.title.clone(),
+            capabilities: Vec::new(),
+            concept_id: hint.id.clone(),
+            verified: None,
+        };
+        if !context.categories.iter().any(|category| category == domain) {
+            context.categories.push(domain.to_string());
+        }
+        normalized_lowercase(&mut context.categories);
+        if let Some(id) = &hint.id {
+            context.capabilities.push(id.clone());
+            if let Some(text) = fetch_capability_document(&source, id)? {
+                let details = parse_capability_document(&text)?;
+                context.capabilities.extend(details.capabilities);
+                normalize_string_list(&mut context.capabilities);
+                if details.verified.is_some() {
+                    context.verified = details.verified;
+                }
+                for package in details.packages {
+                    insert_candidate(package, context.clone());
+                }
+            }
+        }
+        if let Some(name) = &hint.name {
+            insert_candidate(name.clone(), context);
+        }
+    }
+    if let Some(root) = source.directory_root() {
+        let modules_dir = root.join("modules");
+        if let Ok(entries) = fs::read_dir(&modules_dir) {
+            let mut local_names = Vec::new();
+            for entry in entries.flatten() {
+                if !entry.path().is_dir() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if manifest::is_module_name(&name) {
+                    local_names.push(name);
+                }
+            }
+            local_names.sort();
+            for name in local_names {
+                let lower = name.to_ascii_lowercase();
+                let prefix = format!("{domain}_");
+                if lower.starts_with(&prefix) {
+                    insert_candidate(
+                        name,
+                        DiscoveryContext {
+                            domain: Some(domain.to_string()),
+                            categories: vec![domain.to_string()],
+                            ..DiscoveryContext::default()
+                        },
+                    );
+                }
+            }
+        }
+    }
+    let mut preloaded: BTreeMap<String, DiscoveryPackage> = BTreeMap::new();
+    if let Some(root) = source.directory_root() {
+        let mut files = Vec::new();
+        collect_json_files(&root.join("index"), &mut files)?;
+        for file in files {
+            let stem = file
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let text = fs::read_to_string(&file).map_err(|error| {
+                Error::Io(format!(
+                    "Cannot read registry index '{}': {error}",
+                    file.display()
+                ))
+            })?;
+            let pkg = parse_package_document(&stem, &text)?;
+            preloaded.insert(pkg.name.to_ascii_lowercase(), pkg);
+        }
+    }
+    let mut packages: BTreeMap<String, DiscoveryPackage> = BTreeMap::new();
+    for (key, (name, context)) in contexts {
+        let mut pkg = if let Some(pkg) = preloaded.remove(&key) {
+            pkg
+        } else if let Some(text) = source.read_document(&registry::index_relative_path(&name))? {
+            parse_package_document(&name, &text)?
+        } else if let Some(root) = source.directory_root() {
+            match local_module_package(root, &name) {
+                Some(pkg) => pkg,
+                None => continue,
+            }
+        } else if source.is_remote_offline() {
+            return Err(Error::Runtime(
+                format!(
+                    "Offline registry cache miss for the index of package '{name}': run the \
+                     command online first to populate the cache"
+                ),
+                Span::unknown(),
+            ));
+        } else {
+            continue;
+        };
+        apply_context(&mut pkg, &context);
+        packages.insert(key, pkg);
+    }
+    for (key, pkg) in preloaded {
+        if package_matches_domain(&pkg, domain) {
+            packages.insert(key, pkg);
+        }
+    }
+    let mut resolved = Vec::new();
+    for (_key, pkg) in packages {
+        resolved.push(resolve_package(&pkg, None, &trusted)?);
+    }
+    Ok(resolved)
+}
+
+fn normalized_lowercase(values: &mut Vec<String>) {
+    for value in values.iter_mut() {
+        *value = value.to_ascii_lowercase();
+    }
+    normalize_string_list(values);
+}
+
+fn discovered_packages(
+    project: Option<&Path>,
+    options: &Options,
+    domain: &str,
+    query: Option<&str>,
+) -> Result<Vec<ResolvedPackage>> {
+    let mut packages = discovery_candidates(project, options, domain)?;
+    if let Some(query) = query {
+        let trimmed = query.trim();
+        if !trimmed.is_empty() {
+            packages.retain(|pkg| {
+                let needle = trimmed.to_lowercase();
+                pkg.name.to_lowercase().contains(&needle)
+                    || pkg
+                        .summary
+                        .as_deref()
+                        .is_some_and(|summary| summary.to_lowercase().contains(&needle))
+                    || pkg
+                        .capabilities
+                        .iter()
+                        .any(|capability| capability.to_lowercase().contains(&needle))
+                    || pkg
+                        .categories
+                        .iter()
+                        .any(|category| category.to_lowercase().contains(&needle))
+            });
+        }
+    }
+    packages.sort_by(|left, right| {
+        left.name
+            .to_ascii_lowercase()
+            .cmp(&right.name.to_ascii_lowercase())
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    if let Some(limit) = options.limit {
+        packages.truncate(limit);
+    }
+    Ok(packages)
+}
+
+fn option_text_value(value: &Option<String>) -> Value {
+    value
+        .as_ref()
+        .map(|text| Value::Text(text.clone()))
+        .unwrap_or_else(Value::Nothing)
+}
+
+fn string_list_value(values: &[String]) -> Value {
+    Value::list(
+        values
+            .iter()
+            .map(|value| Value::Text(value.clone()))
+            .collect(),
+    )
+}
+
+fn version_list_value(versions: &[Version]) -> Value {
+    Value::list(
+        versions
+            .iter()
+            .map(|version| Value::Text(version.to_string()))
+            .collect(),
+    )
+}
+
+fn resolved_package_value(pkg: &ResolvedPackage) -> Value {
+    let mut fields = Fields::new();
+    fields.insert("name".to_string(), Value::Text(pkg.name.clone()));
+    fields.insert("version".to_string(), Value::Text(pkg.version.to_string()));
+    fields.insert(
+        "latest".to_string(),
+        Value::Text(pkg.latest_version.to_string()),
+    );
+    fields.insert("versions".to_string(), version_list_value(&pkg.versions));
+    fields.insert("license".to_string(), option_text_value(&pkg.license));
+    fields.insert("summary".to_string(), option_text_value(&pkg.summary));
+    fields.insert("description".to_string(), option_text_value(&pkg.summary));
+    fields.insert("domain".to_string(), option_text_value(&pkg.domain));
+    fields.insert("kind".to_string(), option_text_value(&pkg.domain));
+    fields.insert("categories".to_string(), string_list_value(&pkg.categories));
+    fields.insert("verified".to_string(), Value::YesNo(pkg.verified));
+    fields.insert(
+        "provenance".to_string(),
+        Value::Text(pkg.provenance.clone()),
+    );
+    fields.insert("publisher".to_string(), option_text_value(&pkg.publisher));
+    fields.insert("sha256".to_string(), option_text_value(&pkg.sha256));
+    fields.insert("checksum".to_string(), option_text_value(&pkg.sha256));
+    fields.insert(
+        "dependencies".to_string(),
+        string_list_value(&pkg.dependencies),
+    );
+    fields.insert(
+        "capabilities".to_string(),
+        string_list_value(&pkg.capabilities),
+    );
+    Value::record(fields)
+}
+
+fn render_package_list(packages: &[ResolvedPackage], json: bool, empty: &str) -> Result<String> {
+    if json {
+        let items: Vec<Value> = packages.iter().map(resolved_package_value).collect();
+        let rendered = crate::runtime::json_stringify(&Value::list(items))
+            .map_err(|message| Error::Runtime(message, Span::unknown()))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    if packages.is_empty() {
+        return Ok(format!("{empty}\n"));
+    }
+    let mut out = String::new();
+    for pkg in packages {
+        let license = pkg.license.as_deref().unwrap_or("unknown");
+        let summary = pkg.summary.as_deref().unwrap_or("(no summary)");
+        out.push_str(&format!(
+            "{} {} | license: {} | verified: {} | summary: {}\n",
+            pkg.name,
+            pkg.version,
+            license,
+            if pkg.verified { "yes" } else { "no" },
+            summary
+        ));
+    }
+    Ok(out)
+}
+
+fn render_package_info(pkg: &ResolvedPackage, json: bool) -> Result<String> {
+    if json {
+        let rendered = crate::runtime::json_stringify(&resolved_package_value(pkg))
+            .map_err(|message| Error::Runtime(message, Span::unknown()))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    let versions = pkg
+        .versions
+        .iter()
+        .map(Version::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let dependencies = if pkg.dependencies.is_empty() {
+        "(none)".to_string()
+    } else {
+        pkg.dependencies.join(", ")
+    };
+    let capabilities = if pkg.capabilities.is_empty() {
+        "(none)".to_string()
+    } else {
+        pkg.capabilities.join(", ")
+    };
+    let mut out = String::new();
+    out.push_str(&format!("name: {}\n", pkg.name));
+    out.push_str(&format!("latest: {}\n", pkg.latest_version));
+    out.push_str(&format!("version: {}\n", pkg.version));
+    out.push_str(&format!("versions: {}\n", versions));
+    out.push_str(&format!(
+        "license: {}\n",
+        pkg.license.as_deref().unwrap_or("(none)")
+    ));
+    out.push_str(&format!(
+        "summary: {}\n",
+        pkg.summary.as_deref().unwrap_or("(none)")
+    ));
+    out.push_str(&format!(
+        "domain: {}\n",
+        pkg.domain.as_deref().unwrap_or("(none)")
+    ));
+    out.push_str(&format!(
+        "verified: {}\n",
+        if pkg.verified { "yes" } else { "no" }
+    ));
+    out.push_str(&format!("provenance: {}\n", pkg.provenance));
+    if let Some(publisher) = &pkg.publisher {
+        out.push_str(&format!("publisher: {publisher}\n"));
+    }
+    out.push_str(&format!(
+        "sha256: {}\n",
+        pkg.sha256.as_deref().unwrap_or("(none)")
+    ));
+    out.push_str(&format!("dependencies: {dependencies}\n"));
+    out.push_str(&format!("capabilities: {capabilities}\n"));
+    Ok(out)
+}
+
 fn cmd_search(options: &Options) -> Result<String> {
+    let project = optional_project_root();
+    if let Some(category) = &options.category {
+        if options.positionals.len() > 1 {
+            return Err(Error::Runtime(
+                "rb search takes at most one search term with --category, as in `rb search json \
+                 --category data`"
+                    .to_string(),
+                Span::unknown(),
+            ));
+        }
+        let query = options.positionals.first().map(String::as_str);
+        let packages = discovered_packages(project.as_deref(), options, category, query)?;
+        let empty = match query {
+            Some(term) => format!("No packages matching '{term}' in category '{category}'"),
+            None => format!("No packages found in category '{category}'"),
+        };
+        return render_package_list(&packages, options.json, &empty);
+    }
     if options.positionals.len() != 1 {
         return Err(Error::Runtime(
-            "rb search needs exactly one search term, as in `rb search json`".to_string(),
+            "rb search needs exactly one search term, as in `rb search json` (or pass \
+             --category <domain>)"
+                .to_string(),
+            Span::unknown(),
+        ));
+    }
+    if options.version.is_some() || options.limit.is_some() || options.json {
+        return Err(Error::Runtime(
+            "rb search --json/--limit/--version needs --category <domain>".to_string(),
             Span::unknown(),
         ));
     }
     let term = &options.positionals[0];
-    let project = optional_project_root();
     let root = registry_root(project.as_deref(), options)?;
     let modules_dir = root.join("modules");
     let registry = DirRegistry::new(&root);
@@ -2262,6 +3950,112 @@ fn cmd_search(options: &Options) -> Result<String> {
         }
     }
     Ok(out)
+}
+
+fn cmd_list(options: &Options) -> Result<String> {
+    if !options.positionals.is_empty() {
+        return Err(Error::Runtime(
+            "rb pkg list takes no package names; pass --kind <domain>".to_string(),
+            Span::unknown(),
+        ));
+    }
+    let Some(category) = &options.category else {
+        return Err(Error::Runtime(
+            format!(
+                "rb pkg list needs --kind <domain>; expected one of: {}",
+                STANDARD_DOMAINS.join(", ")
+            ),
+            Span::unknown(),
+        ));
+    };
+    let project = optional_project_root();
+    let packages = discovered_packages(project.as_deref(), options, category, None)?;
+    let empty = format!("No packages found in domain '{category}'");
+    render_package_list(&packages, options.json, &empty)
+}
+
+fn enrich_package_capabilities(source: &DiscoverySource, pkg: &mut DiscoveryPackage) -> Result<()> {
+    let mut ids = Vec::new();
+    if let Some(id) = &pkg.concept_id {
+        ids.push(id.clone());
+    }
+    ids.extend(pkg.capabilities.iter().cloned());
+    for version in &pkg.versions {
+        ids.extend(version.capabilities.iter().cloned());
+    }
+    normalize_string_list(&mut ids);
+    for id in ids {
+        if let Some(text) = fetch_capability_document(source, &id)? {
+            let details = parse_capability_document(&text)?;
+            pkg.capabilities.extend(details.capabilities);
+            if pkg.explicit_verified.is_none() {
+                pkg.explicit_verified = details.verified;
+            }
+        }
+    }
+    normalize_string_list(&mut pkg.capabilities);
+    Ok(())
+}
+
+fn cmd_info(options: &Options) -> Result<String> {
+    if options.positionals.len() != 1 {
+        return Err(Error::Runtime(
+            "rb pkg info needs exactly one package name, as in `rb pkg info Foo`".to_string(),
+            Span::unknown(),
+        ));
+    }
+    let name = &options.positionals[0];
+    check_package_name(name)?;
+    let requested = match &options.version {
+        Some(text) => Some(Version::parse(text)?),
+        None => None,
+    };
+    let project = optional_project_root();
+    let cwd = env::current_dir()
+        .map_err(|error| Error::Io(format!("Cannot read the working directory: {error}")))?;
+    let cache_base = project.clone().unwrap_or(cwd);
+    let source = DiscoverySource::open(project.as_deref(), &cache_base, options)?;
+    let trusted = load_trusted_keys(project.as_deref(), options)?;
+    let mut document = source.read_document(&registry::index_relative_path(name))?;
+    if document.is_none() {
+        let lowercase = name.to_ascii_lowercase();
+        let flat = format!("index/{lowercase}.json");
+        if flat != registry::index_relative_path(name) {
+            document = source.read_document(&flat)?;
+        }
+    }
+    let mut pkg = match document {
+        Some(text) => parse_package_document(name, &text)?,
+        None => {
+            if let Some(root) = source.directory_root() {
+                match local_module_package(root, name) {
+                    Some(pkg) => pkg,
+                    None => {
+                        return Err(Error::Runtime(
+                            format!("Package '{name}' was not found in the package registry"),
+                            Span::unknown(),
+                        ))
+                    }
+                }
+            } else if source.is_remote_offline() {
+                return Err(Error::Runtime(
+                    format!(
+                        "Offline registry cache miss for package '{name}': run the command \
+                         online first to populate the cache"
+                    ),
+                    Span::unknown(),
+                ));
+            } else {
+                return Err(Error::Runtime(
+                    format!("Package '{name}' was not found in the package registry"),
+                    Span::unknown(),
+                ));
+            }
+        }
+    };
+    enrich_package_capabilities(&source, &mut pkg)?;
+    let resolved = resolve_package(&pkg, requested, &trusted)?;
+    render_package_info(&resolved, options.json)
 }
 
 fn render_dependencies(
@@ -2683,9 +4477,7 @@ mod tests {
             frozen: false,
             allow_unofficial: false,
             advisories: None,
-            trusted_keys: Vec::new(),
-            help: false,
-            positionals: Vec::new(),
+            ..Options::default()
         };
         let known = vec!["Foo".to_string()];
         for target in ["Foo", "foo", "FOO", "fOo"] {
