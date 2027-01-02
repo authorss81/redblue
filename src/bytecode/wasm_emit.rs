@@ -976,20 +976,35 @@ impl Emitter {
             ("main".to_string(), 0x00, main_wrapper_idx),
             ("_start".to_string(), 0x00, start_wrapper_idx),
         ];
+        // Redblue does not reserve `main`, `memory`, or `_start` as function
+        // names, so a valid Redblue program must still build for WebAssembly.
+        // Claim every non-colliding user name first so a mangled collision
+        // never steals another function's plain export, then mangle the
+        // remaining names deterministically with the `rb_` prefix.
         let mut export_names: HashSet<String> =
             exports.iter().map(|(name, _, _)| name.clone()).collect();
+        let plain_names: Vec<Option<String>> = user_blocks
+            .iter()
+            .map(|block| {
+                if export_names.insert(block.name.clone()) {
+                    Some(block.name.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
         for (ordinal, block) in user_blocks.iter().enumerate() {
-            if !export_names.insert(block.name.clone()) {
-                return Err(WasmEmitError::new(format!(
-                    "function name '{}' collides with a reserved WebAssembly export",
-                    block.name
-                )));
-            }
-            exports.push((
-                block.name.clone(),
-                0x00,
-                user_wasm_index(import_count, ordinal),
-            ));
+            let export_name = match &plain_names[ordinal] {
+                Some(name) => name.clone(),
+                None => {
+                    let mut candidate = format!("rb_{}", block.name);
+                    while !export_names.insert(candidate.clone()) {
+                        candidate.push('_');
+                    }
+                    candidate
+                }
+            };
+            exports.push((export_name, 0x00, user_wasm_index(import_count, ordinal)));
         }
 
         let emitter = Emitter {

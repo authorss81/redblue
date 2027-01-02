@@ -70,6 +70,15 @@ fn read_uleb(bytes: &[u8], cursor: &mut usize) -> u64 {
     result
 }
 
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 fn parse_sections(wasm: &[u8]) -> Vec<(u8, &[u8])> {
     assert!(wasm.len() >= 8, "module is shorter than its header");
     assert_eq!(&wasm[0..4], b"\0asm", "magic must be \\0asm");
@@ -107,6 +116,45 @@ fn parse_sections(wasm: &[u8]) -> Vec<(u8, &[u8])> {
         cursor = end;
     }
     sections
+}
+
+fn export_names(wasm: &[u8]) -> Vec<String> {
+    let sections = parse_sections(wasm);
+    let exports = sections
+        .iter()
+        .find(|(id, _)| *id == 7)
+        .map(|(_, body)| *body)
+        .expect("module must carry an export section");
+    let mut cursor = 0usize;
+    let count = read_uleb(exports, &mut cursor) as usize;
+    let mut names = Vec::with_capacity(count);
+    for _ in 0..count {
+        let length = read_uleb(exports, &mut cursor) as usize;
+        let end = cursor
+            .checked_add(length)
+            .expect("export name length overflows");
+        let bytes = exports
+            .get(cursor..end)
+            .expect("export name must not be truncated");
+        names.push(
+            std::str::from_utf8(bytes)
+                .expect("export name must be valid UTF-8")
+                .to_string(),
+        );
+        cursor = end;
+        let kind = *exports
+            .get(cursor)
+            .expect("export kind byte must be present");
+        cursor += 1;
+        assert!(kind <= 0x04, "export kind {kind:#x} is not valid");
+        let _index = read_uleb(exports, &mut cursor);
+    }
+    assert_eq!(
+        cursor,
+        exports.len(),
+        "export section must end exactly after its last entry"
+    );
+    names
 }
 
 fn node_available() -> bool {
@@ -592,6 +640,119 @@ process.stdout.write(String(view.getFloat64(ptr + 8, true)));
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "7");
+}
+
+#[test]
+fn edge_wasm_emitter_user_functions_named_like_wasm_exports_build_and_run() {
+    let source = "to main()\n    give back 1\nend\n\
+                  to memory()\n    give back 2\nend\n\
+                  to _start()\n    give back 3\nend\n\
+                  say main() + memory() + _start()\n";
+    let chunk = compile_source(source).expect("reserved-name functions must compile");
+    let mut vm = BytecodeVm::new();
+    vm.set_echo(false);
+    vm.run(&chunk)
+        .expect("bytecode VM must run functions named main/memory/_start");
+    assert_eq!(vm.take_output(), vec!["6".to_string()]);
+
+    for target in [WasmTarget::UnknownUnknown, WasmTarget::Wasip1] {
+        let wasm = emit(&chunk, target)
+            .expect("valid Redblue functions named main/memory/_start must build for wasm");
+        let mut names = export_names(&wasm);
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "_start",
+                "main",
+                "memory",
+                "rb__start",
+                "rb_main",
+                "rb_memory"
+            ],
+            "{target:?} must export the exact mangled name set"
+        );
+        require_node();
+        let (out, code) = match target {
+            WasmTarget::UnknownUnknown => run_unknown(&wasm),
+            WasmTarget::Wasip1 => run_wasip1(&wasm),
+        };
+        assert_eq!(
+            (out.as_str(), code),
+            ("6\n", 0),
+            "{target:?} reserved-name program output mismatch"
+        );
+    }
+
+    let dir = PathBuf::from("target/tmp/wasm_emitter_test");
+    fs::create_dir_all(&dir).expect("scratch dir must be writable");
+    let serial = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let source_path = dir.join(format!("reserved-{}-{serial}.rbl", std::process::id()));
+    fs::write(&source_path, source).expect("scratch source must be writable");
+    let out_path = dir.join(format!("reserved-{}-{serial}.wasm", std::process::id()));
+    let built = Command::new(env!("CARGO_BIN_EXE_rb"))
+        .arg("build")
+        .arg("--target")
+        .arg("wasm32-wasip1")
+        .arg(&source_path)
+        .arg("-o")
+        .arg(&out_path)
+        .output()
+        .expect("rb must be runnable");
+    assert!(
+        built.status.success(),
+        "rb build must accept functions named main/memory/_start: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let wasm = fs::read(&out_path).expect("wasm artifact must exist");
+    parse_sections(&wasm);
+}
+
+#[test]
+fn edge_wasm_emitter_mangled_export_names_avoid_plain_user_names() {
+    let source = "to main()\n    give back 1\nend\n\
+                  to rb_main()\n    give back 2\nend\n\
+                  to memory()\n    give back 3\nend\n\
+                  to rb_memory()\n    give back 4\nend\n\
+                  say main() + rb_main() + memory() + rb_memory()\n";
+    let chunk = compile_source(source).expect("source must compile to bytecode");
+    for target in [WasmTarget::UnknownUnknown, WasmTarget::Wasip1] {
+        let wasm = emit(&chunk, target)
+            .expect("colliding mangled exports must pick fresh deterministic names");
+        let mut names = export_names(&wasm);
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "_start",
+                "main",
+                "memory",
+                "rb_main",
+                "rb_main_",
+                "rb_memory",
+                "rb_memory_"
+            ],
+            "{target:?} must export the exact deterministic mangled name set"
+        );
+        require_node();
+        let (out, code) = match target {
+            WasmTarget::UnknownUnknown => run_unknown(&wasm),
+            WasmTarget::Wasip1 => run_wasip1(&wasm),
+        };
+        assert_eq!((out.as_str(), code), ("10\n", 0));
+    }
+}
+
+#[test]
+fn edge_wasm_emitter_reserved_name_functions_still_refuse_unsupported_features() {
+    let source = "to main()\n    give back [1, 2]\nend\nsay main()\n";
+    let chunk = compile_source(source).expect("source must compile to bytecode");
+    let error = emit(&chunk, WasmTarget::UnknownUnknown)
+        .expect_err("dynamic features inside a function named main must still be refused");
+    assert!(
+        error.message().contains("BUILD_LIST") && error.message().contains("list construction"),
+        "diagnostic must name the opcode and feature: {error}"
+    );
 }
 
 #[test]
@@ -1448,6 +1609,14 @@ fn edge_rb_build_wasm_targets_emit_modules_and_keep_aliases_refused() {
         )
         .unwrap();
         assert_eq!(wasm, expected, "CLI artifact must match the emitter bytes");
+        assert!(
+            stdout.contains(&format!("Artifact bytes: {}", wasm.len())),
+            "reported artifact size must match the written wasm: {stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("Digest: fnv1a64:{:016x}", fnv1a64(&wasm))),
+            "reported digest must cover the written wasm artifact: {stdout}"
+        );
     }
 
     for alias in ["wasm32", "wasm32-wasi", "wasm32-wasip2"] {

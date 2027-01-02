@@ -1044,7 +1044,7 @@ pub fn build_command(rest: &[String]) -> Result<(), String> {
     }
 
     let root = source_root(&source)?;
-    let digest = fnv1a64(&payload);
+    let payload_digest = fnv1a64(&payload);
 
     // For `--native`, emit machine code at build time and embed it with the
     // relocations needed to execute it in a fresh process. A program outside
@@ -1070,14 +1070,6 @@ pub fn build_command(rest: &[String]) -> Result<(), String> {
         }
     }
 
-    let mut metadata = artifact_metadata(
-        target.format_label(),
-        target.canonical(),
-        &source,
-        &root,
-        payload.len(),
-        digest,
-    );
     let output = parsed
         .output
         .unwrap_or_else(|| default_output_path(&source, &target));
@@ -1086,6 +1078,14 @@ pub fn build_command(rest: &[String]) -> Result<(), String> {
         BuildTarget::Wasm(wasm_target) => wasm_emit::emit(&chunk, *wasm_target)
             .map_err(|error| format!("Cannot emit WebAssembly for '{source}': {error}"))?,
         BuildTarget::Host(_) => {
+            let mut metadata = artifact_metadata(
+                target.format_label(),
+                target.canonical(),
+                &source,
+                &root,
+                payload.len(),
+                payload_digest,
+            );
             // Deliberate invariant: every Host artifact (including plain
             // `--target host`) embeds the full escaped source so VM and AOT
             // runtime failures render the same source line and caret as
@@ -1104,6 +1104,10 @@ pub fn build_command(rest: &[String]) -> Result<(), String> {
             }
             encode_host_artifact(&metadata, &artifact_payload)?
         }
+    };
+    let digest = match &target {
+        BuildTarget::Wasm(_) => fnv1a64(&artifact),
+        BuildTarget::Bytecode | BuildTarget::Host(_) => payload_digest,
     };
     if matches!(target, BuildTarget::Host(_)) {
         let range = embedded_payload_range(&artifact)
