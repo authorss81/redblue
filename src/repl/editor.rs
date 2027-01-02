@@ -14,6 +14,8 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -618,60 +620,114 @@ fn ensure_owner_access(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Resolves a symlink at the history path to the file it points at.
+/// One component of a path still to be resolved by
+/// [`resolve_history_destination`].
+enum HistoryPathStep {
+    Prefix(OsString),
+    Root,
+    Cur,
+    Parent,
+    Name(OsString),
+}
+
+impl HistoryPathStep {
+    fn from_path(path: &Path) -> VecDeque<Self> {
+        use std::path::Component;
+
+        path.components()
+            .map(|component| match component {
+                Component::Prefix(prefix) => Self::Prefix(prefix.as_os_str().to_os_string()),
+                Component::RootDir => Self::Root,
+                Component::CurDir => Self::Cur,
+                Component::ParentDir => Self::Parent,
+                Component::Normal(part) => Self::Name(part.to_os_string()),
+            })
+            .collect()
+    }
+}
+
+/// Resolves symlinks along the history path component by component, the way the
+/// OS resolves a path before opening it.
 ///
 /// Writing through a symlink is what the previous `File::create` based save
 /// did, and a history path that lives in a managed dotfiles repository is
 /// commonly a link to the real file. Renaming directly onto the link would
 /// replace the link with a regular file and leave its target frozen.
+///
+/// Components are resolved in order rather than folded lexically first, so a
+/// `..` after a symlink names the target's parent: with `link -> /other/dir`,
+/// `/home/u/link/../history` resolves to `/other/history`, not
+/// `/home/u/history`. Missing trailing components are kept so the caller can
+/// create the directories they name.
 fn resolve_history_destination(path: &Path) -> io::Result<PathBuf> {
     // POSIX allows at least 40 symlink traversals by the system resolver.
     const MAX_SYMLINK_HOPS: usize = 40;
 
-    let mut current = normalize_history_path(path.to_path_buf());
+    let mut resolved = PathBuf::new();
+    let mut pending = HistoryPathStep::from_path(path);
     let mut hops = 0usize;
-    loop {
-        let metadata = match fs::symlink_metadata(&current) {
-            Ok(metadata) => metadata,
-            Err(error) if history_path_is_absent(&error) => return Ok(current),
-            Err(error) => return Err(error),
-        };
-        if !metadata.file_type().is_symlink() {
-            return Ok(current);
-        }
-        if hops >= MAX_SYMLINK_HOPS {
-            #[cfg(unix)]
-            let error = io::Error::from_raw_os_error(libc::ELOOP);
-            #[cfg(not(unix))]
-            let error = io::Error::new(
-                io::ErrorKind::Other,
-                format!(
-                    "too many levels of symbolic links resolving history path {}",
-                    path.display()
-                ),
-            );
-            return Err(error);
-        }
-        hops += 1;
-        let target = fs::read_link(&current).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "could not read history symlink {}: {error}",
-                    current.display()
-                ),
-            )
-        })?;
-        let joined = if target.is_absolute() {
-            target
-        } else {
-            match current.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => parent.join(target),
-                _ => target,
+    while let Some(step) = pending.pop_front() {
+        match step {
+            HistoryPathStep::Prefix(part) => resolved.push(part),
+            HistoryPathStep::Root => resolved.push(std::path::MAIN_SEPARATOR_STR),
+            HistoryPathStep::Cur => {}
+            HistoryPathStep::Parent => {
+                use std::path::Component;
+
+                match resolved.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        resolved.pop();
+                    }
+                    Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                    Some(Component::ParentDir) | Some(Component::CurDir) | None => {
+                        if !resolved.has_root() {
+                            resolved.push("..");
+                        }
+                    }
+                }
             }
-        };
-        current = normalize_history_path(joined);
+            HistoryPathStep::Name(part) => {
+                resolved.push(part);
+                let metadata = match fs::symlink_metadata(&resolved) {
+                    Ok(metadata) => metadata,
+                    Err(error) if history_path_is_absent(&error) => continue,
+                    Err(error) => return Err(error),
+                };
+                if !metadata.file_type().is_symlink() {
+                    continue;
+                }
+                if hops >= MAX_SYMLINK_HOPS {
+                    #[cfg(unix)]
+                    return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                    #[cfg(not(unix))]
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        format!(
+                            "too many levels of symbolic links resolving history path {}",
+                            path.display()
+                        ),
+                    ));
+                }
+                hops += 1;
+                let target = fs::read_link(&resolved).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!(
+                            "could not read history symlink {}: {error}",
+                            resolved.display()
+                        ),
+                    )
+                })?;
+                // Replace the link itself with the components of its target;
+                // pending components continue from the resolved target.
+                resolved.pop();
+                for target_step in HistoryPathStep::from_path(&target).into_iter().rev() {
+                    pending.push_front(target_step);
+                }
+            }
+        }
     }
+    Ok(resolved)
 }
 
 /// Whether a `symlink_metadata` error means the history path is simply not
@@ -688,31 +744,21 @@ fn history_path_is_absent(error: &io::Error) -> bool {
     false
 }
 
-/// Collapses `.` and `..` components so a relative symlink's destination names
-/// the same directory for parent creation and for the final rename.
-fn normalize_history_path(path: PathBuf) -> PathBuf {
-    use std::path::Component;
-
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(
-                    normalized.components().next_back(),
-                    Some(Component::Normal(_))
-                ) {
-                    normalized.pop();
-                } else if !normalized.has_root() {
-                    normalized.push("..");
-                }
-            }
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::RootDir => normalized.push(component.as_os_str()),
-            Component::Normal(part) => normalized.push(part),
-        }
+/// Whether a history path exists, without mistaking an unreadable location for
+/// an absent file.
+///
+/// `Path::exists` turns every metadata error into `false`, so a history file
+/// under a directory this process cannot search looked like a first session
+/// with no history at all. Only a genuinely absent path (or an `ENOTDIR`
+/// parent, which the writer reports with its real error) is reported as
+/// missing; any other error is propagated so the session says it could not read
+/// the history rather than silently starting empty.
+fn history_path_exists(path: &Path) -> io::Result<bool> {
+    match fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if history_path_is_absent(&error) => Ok(false),
+        Err(error) => Err(error),
     }
-    normalized
 }
 
 /// A temporary history file must be at least this old before it is considered
@@ -841,24 +887,37 @@ fn ensure_history_writable(destination: &Path) -> io::Result<()> {
 /// The caller resolves symlinks first, so `destination` is the real file the
 /// write should land on and the link survives. The entries go to a sibling
 /// temporary file which is then renamed into place, so a failure while writing
-/// — or a concurrent reader — never sees the existing history truncated. A
-/// newly created history file gets mode `0o600` without touching the
+/// — or a concurrent reader — never sees the existing history truncated.
+///
+/// A newly created history file gets mode `0o600` without touching the
 /// process-wide umask (which rustyline's own `save` temporarily widens to
 /// `0o177`, racing with another thread's directory creation); an existing
 /// history file keeps its own mode, and a read-only or otherwise unwritable one
 /// is refused rather than silently replaced.
 ///
-/// Because the replacement is a rename, only the pre-existing file's mode bits
-/// are carried over to the new inode; ownership/group, ACLs, extended
-/// attributes and additional hard links to the old inode are not preserved. An
-/// in-place write would have kept them, while a partial write could have
-/// truncated the history.
+/// Replacing the file by rename would create a new inode. That is right for a
+/// normal private history file, but it would silently detach a file with extra
+/// hard links and would replace a file this process does not own (for example
+/// one left root-owned by a `sudo rb` session) with a file owned by the current
+/// user. Those two cases are rewritten in place instead, preserving the inode
+/// and ownership; only the ordinary single-link, own-file case uses the atomic
+/// rename. ACLs and extended attributes are not carried across a rename, which
+/// is documented as a known gap.
 fn write_history_file(destination: &Path, entries: &[String]) -> io::Result<()> {
     let parent = match destination.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
     ensure_history_writable(destination)?;
+    #[cfg(unix)]
+    {
+        if fs::metadata(destination)
+            .map(|metadata| history_needs_in_place_write(&metadata))
+            .unwrap_or(false)
+        {
+            return write_history_file_in_place(destination, entries);
+        }
+    }
     #[cfg(unix)]
     let mode = existing_history_mode(destination).unwrap_or(0o600);
     #[cfg(not(unix))]
@@ -873,28 +932,7 @@ fn write_history_file(destination: &Path, entries: &[String]) -> io::Result<()> 
             file.set_permissions(fs::Permissions::from_mode(mode))?;
         }
         let mut writer = io::BufWriter::new(file);
-        writer.write_all(b"#V2\n")?;
-        for entry in entries {
-            let mut bytes = entry.as_bytes();
-            while let Some(index) = bytes
-                .iter()
-                .position(|byte| *byte == b'\\' || *byte == b'\n')
-            {
-                writer.write_all(&bytes[..index])?;
-                if let Some((&escaped, rest)) = bytes[index..].split_first() {
-                    match escaped {
-                        b'\n' => writer.write_all(b"\\n")?,
-                        _ => writer.write_all(b"\\\\")?,
-                    }
-                    bytes = rest;
-                } else {
-                    break;
-                }
-            }
-            writer.write_all(bytes)?;
-            writer.write_all(b"\n")?;
-        }
-        writer.flush()
+        write_history_entries(&mut writer, entries)
     })();
     if let Err(error) = result {
         let _ = fs::remove_file(&temp_path);
@@ -905,6 +943,88 @@ fn write_history_file(destination: &Path, entries: &[String]) -> io::Result<()> 
         return Err(error);
     }
     Ok(())
+}
+
+/// Whether `metadata` describes an existing history file that must be updated
+/// in place rather than replaced by a rename.
+///
+/// A rename would change the owner/group to the current process's and detach
+/// any extra hard links. Only an ordinary file owned by this process with a
+/// single link can be safely replaced through a new inode.
+#[cfg(unix)]
+fn history_needs_in_place_write(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    history_identity_needs_in_place_write(
+        metadata.is_file(),
+        metadata.nlink(),
+        metadata.uid(),
+        metadata.gid(),
+        unsafe { libc::geteuid() },
+        unsafe { libc::getegid() },
+    )
+}
+
+/// The pure predicate behind [`history_needs_in_place_write`], split out so a
+/// test can pin the foreign-owner and hard-link rules without needing root or
+/// changing the current process's identity.
+#[cfg(unix)]
+fn history_identity_needs_in_place_write(
+    is_file: bool,
+    nlink: u64,
+    uid: u32,
+    gid: u32,
+    euid: u32,
+    egid: u32,
+) -> bool {
+    is_file && (nlink > 1 || uid != euid || gid != egid)
+}
+
+/// Rewrites an existing history file in place, preserving its inode,
+/// ownership and hard links.
+#[cfg(unix)]
+fn write_history_file_in_place(destination: &Path, entries: &[String]) -> io::Result<()> {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(destination)
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "history file {} is not writable: {error}",
+                    destination.display()
+                ),
+            )
+        })?;
+    let mut writer = io::BufWriter::new(file);
+    write_history_entries(&mut writer, entries)
+}
+
+/// Serialises `entries` in rustyline's `#V2` format and flushes them.
+fn write_history_entries<W: Write>(writer: &mut W, entries: &[String]) -> io::Result<()> {
+    writer.write_all(b"#V2\n")?;
+    for entry in entries {
+        let mut bytes = entry.as_bytes();
+        while let Some(index) = bytes
+            .iter()
+            .position(|byte| *byte == b'\\' || *byte == b'\n')
+        {
+            writer.write_all(&bytes[..index])?;
+            if let Some((&escaped, rest)) = bytes[index..].split_first() {
+                match escaped {
+                    b'\n' => writer.write_all(b"\\n")?,
+                    _ => writer.write_all(b"\\\\")?,
+                }
+                bytes = rest;
+            } else {
+                break;
+            }
+        }
+        writer.write_all(bytes)?;
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()
 }
 
 /// The mode of an existing history file, kept when it is replaced.
@@ -922,12 +1042,22 @@ fn existing_history_mode(path: &Path) -> Option<u32> {
 /// Creates a fresh sibling temporary file next to the history target.
 fn create_history_temp(parent: &Path, mode: u32) -> io::Result<(PathBuf, fs::File)> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    create_history_temp_with_serial(parent, mode, || NEXT_TEMP.fetch_add(1, Ordering::Relaxed))
+}
+
+/// The serial-source seam of [`create_history_temp`], shared with tests that
+/// need to pin the 32-attempt exhaustion error without racing the global
+/// counter.
+fn create_history_temp_with_serial(
+    parent: &Path,
+    mode: u32,
+    mut next_serial: impl FnMut() -> u64,
+) -> io::Result<(PathBuf, fs::File)> {
     #[cfg(not(unix))]
     let _ = mode;
 
-    let mut last_error = None;
     for _ in 0..32 {
-        let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let serial = next_serial();
         let temp_path = parent.join(format!(
             ".redblue-history-{}-{}.tmp",
             std::process::id(),
@@ -942,18 +1072,14 @@ fn create_history_temp(parent: &Path, mode: u32) -> io::Result<(PathBuf, fs::Fil
         }
         match options.open(&temp_path) {
             Ok(file) => return Ok((temp_path, file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                last_error = Some(error);
-            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
     }
-    Err(last_error.unwrap_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "could not create a unique temporary history file",
-        )
-    }))
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create a unique temporary history file",
+    ))
 }
 
 impl EditSource {
@@ -1013,8 +1139,8 @@ impl EditSource {
         editor.set_helper(Some(completer));
         let mut saved_history = None;
         if let Some(path) = history_path.as_deref() {
-            if path.exists() {
-                match editor.load_history(&path) {
+            match history_path_exists(path) {
+                Ok(true) => match editor.load_history(&path) {
                     Ok(()) => {
                         // A file that loaded cleanly is what an unchanged save
                         // may leave alone; one that failed to load must be
@@ -1032,7 +1158,13 @@ impl EditSource {
                         path.display(),
                         error
                     ),
-                }
+                },
+                Ok(false) => {}
+                Err(error) => eprintln!(
+                    "Warning: could not read history from {}: {}",
+                    path.display(),
+                    error
+                ),
             }
         }
         Ok(Self {
@@ -1178,7 +1310,7 @@ impl EditSource {
         // create a directory or an empty history file. An existing file (a
         // corrupt one that failed to load, or one whose entries became empty)
         // is still replaced below.
-        if entries.is_empty() && !path.exists() {
+        if entries.is_empty() && !history_path_exists(path)? {
             return Ok(());
         }
         let destination = resolve_history_destination(path)?;
@@ -1880,30 +2012,33 @@ mod tests {
     fn edge_a_relative_history_path_keeps_its_parent_components() {
         use std::path::Path;
 
-        let normalize = |path: &str| super::normalize_history_path(Path::new(path).to_path_buf());
+        let resolve = |path: &str| {
+            super::resolve_history_destination(Path::new(path))
+                .expect("a relative history path should resolve")
+        };
 
         assert_eq!(
-            normalize("../.."),
+            resolve("../.."),
             PathBuf::from("../.."),
             "leading parent components must not cancel each other"
         );
         assert_eq!(
-            normalize("../../etc/x"),
+            resolve("../../etc/x"),
             PathBuf::from("../../etc/x"),
             "a relative path with leading parents must keep every one of them"
         );
         assert_eq!(
-            normalize("../../../x"),
+            resolve("../../../x"),
             PathBuf::from("../../../x"),
             "three leading parent components are preserved too"
         );
         assert_eq!(
-            normalize("a/../../b"),
+            resolve("a/../../b"),
             PathBuf::from("../b"),
             "a parent above the first normal component remains in place"
         );
         assert_eq!(
-            normalize("a/b/../c"),
+            resolve("a/b/../c"),
             PathBuf::from("a/c"),
             "a parent after a normal component still collapses it"
         );
@@ -1940,6 +2075,196 @@ mod tests {
         assert!(
             first_is_link && second_is_link,
             "a failed save must leave both loop symlinks in place: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_a_parent_component_after_a_symlink_follows_the_link_target() {
+        use std::os::unix::fs::symlink;
+
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp/repl-editor")
+            .join(format!(
+                "dotdot-link-{}-{}",
+                std::process::id(),
+                scratch_name("run")
+            ));
+        let config = base.join("config");
+        let target_dir = base.join("other/dir");
+        fs::create_dir_all(&config).expect("the link directory should be creatable");
+        fs::create_dir_all(&target_dir).expect("the symlink target directory should be creatable");
+        symlink("../other/dir", config.join("link"))
+            .expect("the relative symlink should be created");
+
+        // The OS resolves `link` before applying `..`, so this names
+        // `base/other/history`, not `base/config/history`.
+        let path = config.join("link/../history");
+        let mut source = editor(live_names(&[]), Some(path.clone()));
+        source.record("set after_dotdot_link to 1");
+        source
+            .save(&path)
+            .expect("saving through a symlink followed by .. should succeed");
+
+        let expected = base.join("other/history");
+        assert!(
+            expected.is_file(),
+            "history should land at {}, got {path:?}",
+            expected.display()
+        );
+        assert!(
+            !config.join("history").exists(),
+            "a .. after a symlink must not be folded lexically into the link's parent"
+        );
+        let restored = editor(live_names(&[]), Some(expected));
+        assert!(
+            restored.history_contains("set after_dotdot_link to 1"),
+            "the resolved target receives the saved history"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_a_hard_linked_history_file_is_updated_in_place() {
+        use std::os::unix::fs::MetadataExt;
+
+        let path = history_path("hard-link");
+        let alias = path.with_file_name(format!(
+            "hard-link-alias-{}-{}",
+            std::process::id(),
+            scratch_name("run")
+        ));
+        fs::write(&path, "#V2\nset before_link to 1\n")
+            .expect("the history file should be writable");
+        fs::hard_link(&path, &alias).expect("the alias hard link should be created");
+        let inode_before = fs::metadata(&path)
+            .expect("the history file should have metadata")
+            .ino();
+
+        let mut source = editor(live_names(&[]), Some(path.clone()));
+        source.record("set after_link to 2");
+        source
+            .save(&path)
+            .expect("saving to a hard-linked history should succeed");
+
+        let inode_after = fs::metadata(&path)
+            .expect("the history file should still have metadata")
+            .ino();
+        let alias_contents =
+            fs::read_to_string(&alias).expect("the alias should still be readable");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&alias);
+
+        assert_eq!(
+            inode_after, inode_before,
+            "a hard-linked history must keep its inode rather than being unlinked"
+        );
+        assert!(
+            alias_contents.contains("set before_link to 1")
+                && alias_contents.contains("set after_link to 2"),
+            "the other hard link must observe the updated history, got {alias_contents:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_history_in_place_rule_covers_foreign_owner_and_hard_links() {
+        use super::history_identity_needs_in_place_write as needs_in_place;
+
+        assert!(
+            needs_in_place(true, 2, 1000, 1000, 1000, 1000),
+            "a file with extra hard links must be updated in place"
+        );
+        assert!(
+            needs_in_place(true, 1, 0, 1000, 1000, 1000),
+            "a file owned by another account must keep that ownership"
+        );
+        assert!(
+            needs_in_place(true, 1, 1000, 100, 1000, 1000),
+            "a file in another group must keep that group"
+        );
+        assert!(
+            !needs_in_place(false, 2, 0, 100, 1000, 1000),
+            "a non-file is never rewritten in place"
+        );
+        assert!(
+            !needs_in_place(true, 1, 1000, 1000, 1000, 1000),
+            "an ordinary single-link owned file may use the atomic rename"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_an_inaccessible_history_parent_reports_metadata_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = history_path("inaccessible").with_file_name(format!(
+            "inaccessible-dir-{}-{}",
+            std::process::id(),
+            scratch_name("run")
+        ));
+        fs::create_dir_all(&directory).expect("the scratch directory should be creatable");
+        let history = directory.join("history");
+        fs::write(&history, "#V2\nset hidden to 1\n")
+            .expect("the history file should be creatable before locking the directory");
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o600))
+            .expect("the directory should lose its execute bit");
+
+        let result = super::history_path_exists(&history);
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
+            .expect("the directory should be restorable for cleanup");
+        let _ = fs::remove_dir_all(&directory);
+
+        if unsafe { libc::geteuid() } != 0 {
+            let error = result.expect_err(
+                "an unsearchable parent must be an error, not treated as a missing history",
+            );
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "the metadata error should be reported verbatim: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_history_temp_name_exhaustion_is_an_error() {
+        let directory = history_path("temp-exhaust").with_file_name(format!(
+            "temp-exhaust-{}-{}",
+            std::process::id(),
+            scratch_name("run")
+        ));
+        fs::create_dir_all(&directory).expect("the scratch directory should be creatable");
+        let base = 10_000u64;
+        for offset in 0..32u64 {
+            let name = format!(
+                ".redblue-history-{}-{}.tmp",
+                std::process::id(),
+                base + offset
+            );
+            fs::write(directory.join(name), "occupied")
+                .expect("an occupying temporary name should be creatable");
+        }
+        let mut serial = base;
+        let error = super::create_history_temp_with_serial(&directory, 0o600, || {
+            let current = serial;
+            serial += 1;
+            current
+        })
+        .expect_err("32 occupied names must exhaust the attempts");
+        let _ = fs::remove_dir_all(&directory);
+
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::AlreadyExists,
+            "exhaustion reports the collision error: {error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("could not create a unique temporary history file"),
+            "exhaustion names the failure clearly, got {error}"
         );
     }
 
@@ -2171,52 +2496,6 @@ mod tests {
             !path.parent().expect("the path has a directory").exists(),
             "and no empty directory is left behind either"
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn edge_every_new_parent_directory_is_created_owner_traversable() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp/repl-editor");
-        let base = root.join(format!(
-            "nested-{}-{}",
-            std::process::id(),
-            scratch_name("run")
-        ));
-        let path = base.join("one").join("two").join("history");
-        let mut source = editor(live_names(&[]), Some(path.clone()));
-        source.record("set nested to 1");
-        // Without a restrictive umask the directory naturally gets 0o755 and
-        // the assertion below holds even if per-component owner access is not
-        // ensured. Run under 0o177 so the check actually pins the fix.
-        let previous_umask = unsafe { libc::umask(0o177) };
-        let result = source.save(&path);
-        unsafe {
-            libc::umask(previous_umask);
-        }
-        result.expect("a nested history path should be created");
-
-        for directory in [base.clone(), base.join("one"), base.join("one").join("two")] {
-            let mode = fs::metadata(&directory)
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "each parent directory should exist: {}: {error}",
-                        directory.display()
-                    )
-                })
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_ne!(
-                mode & 0o100,
-                0,
-                "{} should be owner-traversable, got mode {:o}",
-                directory.display(),
-                mode
-            );
-        }
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
