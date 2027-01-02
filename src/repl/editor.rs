@@ -18,6 +18,8 @@ use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use rustyline::completion::Completer;
 use rustyline::config::Config;
@@ -478,6 +480,480 @@ impl Helper for SessionCompleter {}
 pub struct EditSource {
     editor: Editor<SessionCompleter, FileHistory>,
     history_path: Option<PathBuf>,
+    /// The contents and file identity last loaded from or written to disk, so
+    /// an unchanged history is not rewritten — and only a genuinely unchanged
+    /// file at the same path is skipped.
+    saved_history: Option<SavedHistory>,
+}
+
+/// What was last known to be on disk, at which path, with that file's identity.
+struct SavedHistory {
+    path: PathBuf,
+    entries: Vec<String>,
+    stamp: FileStamp,
+}
+
+/// Enough of a file's metadata to notice that it was deleted, replaced, or
+/// changed behind this session's back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let metadata = fs::metadata(path).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            })
+        }
+    }
+}
+
+/// The entries currently held by the editor, oldest first.
+fn history_entries(editor: &Editor<SessionCompleter, FileHistory>) -> Vec<String> {
+    editor.history().into_iter().map(String::clone).collect()
+}
+
+/// Creates any missing directory for a history file, one component at a time.
+///
+/// Only a directory this call actually created is given owner access: a
+/// pre-existing directory keeps its existing permissions, and a read-only one
+/// must fail the save rather than be silently widened.
+fn create_history_parent_dirs(parent: &Path) -> io::Result<()> {
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+
+    // Walk up to the first component that already exists. `metadata` is used
+    // directly rather than `Path::exists` because an untraversable ancestor
+    // fails with `PermissionDenied` (or a related OS error), which must be
+    // propagated verbatim instead of being mistaken for a missing directory.
+    let mut missing = Vec::new();
+    let mut cursor = Some(parent);
+    while let Some(directory) = cursor {
+        if directory.as_os_str().is_empty() {
+            break;
+        }
+        match fs::metadata(directory) {
+            Ok(metadata) if metadata.is_dir() => break,
+            Ok(_) => {
+                // A regular file where the directory has to be: report the
+                // same `AlreadyExists` that `create_dir_all` did.
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} exists and is not a directory", directory.display()),
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(directory.to_path_buf());
+                cursor = directory.parent();
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    for directory in missing.into_iter().rev() {
+        match fs::create_dir(&directory) {
+            Ok(()) => {
+                #[cfg(unix)]
+                ensure_owner_access(&directory)?;
+            }
+            // Another session made this component first. It is not ours to
+            // change, so use it as it is — unless it is not a directory at
+            // all, or cannot be inspected.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                match fs::metadata(&directory) {
+                    Ok(metadata) if metadata.is_dir() => {}
+                    Ok(_) => return Err(error),
+                    Err(metadata_error) if metadata_error.kind() == io::ErrorKind::NotFound => {
+                        return Err(error);
+                    }
+                    Err(metadata_error) => return Err(metadata_error),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Gives a directory this process just created owner read/write/execute.
+///
+/// `umask` can remove the owner execute bit from a fresh directory (and rustyline
+/// used to widen its own umask to `0o177` around history creation), which makes
+/// the directory impossible to enter and the history file impossible to create.
+/// This is only called for directories created here, never for existing ones.
+#[cfg(unix)]
+fn ensure_owner_access(directory: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = fs::metadata(directory)?;
+    let mode = metadata.permissions().mode() & 0o777;
+    let wanted = mode | 0o700;
+    if wanted != mode {
+        fs::set_permissions(directory, fs::Permissions::from_mode(wanted))?;
+    }
+    Ok(())
+}
+
+/// Resolves a symlink at the history path to the file it points at.
+///
+/// Writing through a symlink is what the previous `File::create` based save
+/// did, and a history path that lives in a managed dotfiles repository is
+/// commonly a link to the real file. Renaming directly onto the link would
+/// replace the link with a regular file and leave its target frozen.
+fn resolve_history_destination(path: &Path) -> io::Result<PathBuf> {
+    // POSIX allows at least 40 symlink traversals by the system resolver.
+    const MAX_SYMLINK_HOPS: usize = 40;
+
+    let mut current = normalize_history_path(path.to_path_buf());
+    let mut hops = 0usize;
+    loop {
+        let metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if history_path_is_absent(&error) => return Ok(current),
+            Err(error) => return Err(error),
+        };
+        if !metadata.file_type().is_symlink() {
+            return Ok(current);
+        }
+        if hops >= MAX_SYMLINK_HOPS {
+            #[cfg(unix)]
+            let error = io::Error::from_raw_os_error(libc::ELOOP);
+            #[cfg(not(unix))]
+            let error = io::Error::new(
+                io::ErrorKind::Other,
+                format!(
+                    "too many levels of symbolic links resolving history path {}",
+                    path.display()
+                ),
+            );
+            return Err(error);
+        }
+        hops += 1;
+        let target = fs::read_link(&current).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "could not read history symlink {}: {error}",
+                    current.display()
+                ),
+            )
+        })?;
+        let joined = if target.is_absolute() {
+            target
+        } else {
+            match current.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.join(target),
+                _ => target,
+            }
+        };
+        current = normalize_history_path(joined);
+    }
+}
+
+/// Whether a `symlink_metadata` error means the history path is simply not
+/// there yet. `ENOTDIR` is included so a regular file standing in for a parent
+/// directory reaches [`create_history_parent_dirs`] and is reported there.
+fn history_path_is_absent(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::NotFound {
+        return true;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ENOTDIR) {
+        return true;
+    }
+    false
+}
+
+/// Collapses `.` and `..` components so a relative symlink's destination names
+/// the same directory for parent creation and for the final rename.
+fn normalize_history_path(path: PathBuf) -> PathBuf {
+    use std::path::Component;
+
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else if !normalized.has_root() {
+                    normalized.push("..");
+                }
+            }
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+/// A temporary history file must be at least this old before it is considered
+/// stale. The age guard keeps an in-flight save safe even when its pid cannot
+/// be observed in this process's PID namespace — for example another container
+/// sharing the same home directory, where `kill(pid, 0)` returns `ESRCH`.
+const STALE_HISTORY_TEMP_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// Removes leftover temporary history files owned by processes that are gone.
+///
+/// A process killed between creating its temporary file and renaming it into
+/// place leaves a `.redblue-history-<pid>-<serial>.tmp` file behind; sweeping
+/// those belonging to dead pids at save time keeps them from accumulating in
+/// the user's history directory. A live process's temporary file is never
+/// touched, and a recent file is kept regardless of pid visibility.
+fn sweep_stale_history_temps(parent: &Path) {
+    sweep_stale_history_temps_older_than(parent, STALE_HISTORY_TEMP_MAX_AGE);
+}
+
+/// The age-thresholded form of [`sweep_stale_history_temps`], split out so a
+/// test can pin both the live-pid and age guards without waiting ten minutes.
+fn sweep_stale_history_temps_older_than(parent: &Path, max_age: Duration) {
+    let now = SystemTime::now();
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix(".redblue-history-") else {
+            continue;
+        };
+        let Some(rest) = rest.strip_suffix(".tmp") else {
+            continue;
+        };
+        let Some((pid, _)) = rest.split_once('-') else {
+            continue;
+        };
+        let Ok(pid) = pid.parse::<u32>() else {
+            continue;
+        };
+        if pid == std::process::id() || !process_is_dead(pid) {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age < max_age {
+            continue;
+        }
+        let _ = fs::remove_file(entry.path());
+    }
+}
+
+/// Whether `pid` refers to a process that no longer exists.
+#[cfg(unix)]
+fn process_is_dead(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return false;
+    }
+    io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+fn process_is_dead(_pid: u32) -> bool {
+    false
+}
+
+/// Refuses to replace a pre-existing history file this process could not write
+/// in place.
+///
+/// The atomic rename below only needs write permission on the parent
+/// directory, so without this probe a file owned by another account (with a
+/// mode carrying a write bit for that account) would be silently replaced
+/// where an in-place write would have failed with `PermissionDenied`.
+fn ensure_history_writable(destination: &Path) -> io::Result<()> {
+    let metadata = match fs::metadata(destination) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() {
+        return Ok(());
+    }
+    if metadata.permissions().readonly() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("history file {} is read-only", destination.display()),
+        ));
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .open(destination)
+        .map(|_| ())
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "history file {} is not writable: {error}",
+                    destination.display()
+                ),
+            )
+        })
+}
+
+/// Writes `entries` in rustyline's `#V2` history format to `destination`.
+///
+/// The caller resolves symlinks first, so `destination` is the real file the
+/// write should land on and the link survives. The entries go to a sibling
+/// temporary file which is then renamed into place, so a failure while writing
+/// — or a concurrent reader — never sees the existing history truncated. A
+/// newly created history file gets mode `0o600` without touching the
+/// process-wide umask (which rustyline's own `save` temporarily widens to
+/// `0o177`, racing with another thread's directory creation); an existing
+/// history file keeps its own mode, and a read-only or otherwise unwritable one
+/// is refused rather than silently replaced.
+///
+/// Because the replacement is a rename, only the pre-existing file's mode bits
+/// are carried over to the new inode; ownership/group, ACLs, extended
+/// attributes and additional hard links to the old inode are not preserved. An
+/// in-place write would have kept them, while a partial write could have
+/// truncated the history.
+fn write_history_file(destination: &Path, entries: &[String]) -> io::Result<()> {
+    let parent = match destination.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    ensure_history_writable(destination)?;
+    #[cfg(unix)]
+    let mode = existing_history_mode(destination).unwrap_or(0o600);
+    #[cfg(not(unix))]
+    let mode = 0o600;
+
+    sweep_stale_history_temps(parent);
+    let (temp_path, file) = create_history_temp(parent, mode)?;
+    let result = (|| -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        let mut writer = io::BufWriter::new(file);
+        writer.write_all(b"#V2\n")?;
+        for entry in entries {
+            let mut bytes = entry.as_bytes();
+            while let Some(index) = bytes
+                .iter()
+                .position(|byte| *byte == b'\\' || *byte == b'\n')
+            {
+                writer.write_all(&bytes[..index])?;
+                if let Some((&escaped, rest)) = bytes[index..].split_first() {
+                    match escaped {
+                        b'\n' => writer.write_all(b"\\n")?,
+                        _ => writer.write_all(b"\\\\")?,
+                    }
+                    bytes = rest;
+                } else {
+                    break;
+                }
+            }
+            writer.write_all(bytes)?;
+            writer.write_all(b"\n")?;
+        }
+        writer.flush()
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&temp_path, destination) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// The mode of an existing history file, kept when it is replaced.
+#[cfg(unix)]
+fn existing_history_mode(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    Some(metadata.permissions().mode() & 0o777)
+}
+
+/// Creates a fresh sibling temporary file next to the history target.
+fn create_history_temp(parent: &Path, mode: u32) -> io::Result<(PathBuf, fs::File)> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    let mut last_error = None;
+    for _ in 0..32 {
+        let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temp_path = parent.join(format!(
+            ".redblue-history-{}-{}.tmp",
+            std::process::id(),
+            serial
+        ));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        match options.open(&temp_path) {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not create a unique temporary history file",
+        )
+    }))
 }
 
 impl EditSource {
@@ -535,20 +1011,34 @@ impl EditSource {
         // editor's own helper, so there is no second palette that can drift
         // from the one the terminal actually paints with.
         editor.set_helper(Some(completer));
+        let mut saved_history = None;
         if let Some(path) = history_path.as_deref() {
             if path.exists() {
-                if let Err(error) = editor.load_history(&path) {
-                    eprintln!(
+                match editor.load_history(&path) {
+                    Ok(()) => {
+                        // A file that loaded cleanly is what an unchanged save
+                        // may leave alone; one that failed to load must be
+                        // rewritten rather than skipped over.
+                        if let Some(stamp) = FileStamp::read(path) {
+                            saved_history = Some(SavedHistory {
+                                path: path.to_path_buf(),
+                                entries: history_entries(&editor),
+                                stamp,
+                            });
+                        }
+                    }
+                    Err(error) => eprintln!(
                         "Warning: could not read history from {}: {}",
                         path.display(),
                         error
-                    );
+                    ),
                 }
             }
         }
         Ok(Self {
             editor,
             history_path,
+            saved_history,
         })
     }
 
@@ -668,13 +1158,42 @@ impl EditSource {
     /// A history that cannot be written is an error the caller is given rather
     /// than dropped: a session whose history silently stops recording is worse
     /// than one that says it could not save.
+    ///
+    /// The write is skipped only when this exact path still holds the exact
+    /// entries this session last loaded or wrote and the file itself is still
+    /// the same one. Saving unchanged entries to a different path, after the
+    /// file was deleted or replaced, or over a file whose load failed, still
+    /// writes it.
     pub fn save(&mut self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
+        let entries = history_entries(&self.editor);
+        let unchanged = self.saved_history.as_ref().is_some_and(|saved| {
+            saved.path == path
+                && saved.entries == entries
+                && FileStamp::read(path).as_ref() == Some(&saved.stamp)
+        });
+        if unchanged {
+            return Ok(());
+        }
+        // Nothing has ever been written and there is nothing to write: do not
+        // create a directory or an empty history file. An existing file (a
+        // corrupt one that failed to load, or one whose entries became empty)
+        // is still replaced below.
+        if entries.is_empty() && !path.exists() {
+            return Ok(());
+        }
+        let destination = resolve_history_destination(path)?;
+        if let Some(parent) = destination.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
+                create_history_parent_dirs(parent)?;
             }
         }
-        self.editor.save_history(&path).map_err(io_error)
+        write_history_file(&destination, &entries)?;
+        self.saved_history = FileStamp::read(path).map(|stamp| SavedHistory {
+            path: path.to_path_buf(),
+            entries,
+            stamp,
+        });
+        Ok(())
     }
 }
 
@@ -987,6 +1506,717 @@ mod tests {
             restored.history_contains("set first_run to 1"),
             "and what it wrote is there for the next session"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_a_pre_existing_read_only_history_directory_is_not_widened() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = history_path("read-only").with_file_name(format!(
+            "read-only-dir-{}-{}",
+            std::process::id(),
+            scratch_name("run")
+        ));
+        fs::create_dir_all(&directory).expect("the scratch directory should be creatable");
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o500))
+            .expect("the directory should become read-only");
+        let path = directory.join("history");
+        let mut source = editor(live_names(&[]), Some(path.clone()));
+        source.record("set read_only to 1");
+
+        let result = source.save(&path);
+        let mode_after = fs::metadata(&directory)
+            .expect("the directory should still exist")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
+            .expect("the directory should be restorable for cleanup");
+
+        // Mode preservation is asserted for every user, including root, which
+        // bypasses directory permission checks. Root therefore cannot pin the
+        // failure itself; that channel is pinned root-independently by the
+        // `0o400` history-file refusal in
+        // `edge_a_read_only_history_file_is_not_silently_replaced`.
+        assert_eq!(
+            mode_after, 0o500,
+            "saving must not widen a pre-existing directory's mode"
+        );
+        if unsafe { libc::geteuid() } != 0 {
+            let error = result.expect_err("a read-only history directory must refuse the save");
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "the refusal is the OS permission error: {error}"
+            );
+        }
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn edge_a_directory_at_the_history_path_is_an_error() {
+        let path = history_path("directory-at-path").with_file_name(format!(
+            "directory-at-path-{}-{}",
+            std::process::id(),
+            scratch_name("run")
+        ));
+        fs::create_dir_all(&path).expect("a directory at the history path should be creatable");
+        let mut source = editor(live_names(&[]), Some(path.clone()));
+        source.record("set never_saved to 1");
+
+        let error = source
+            .save(&path)
+            .expect_err("a directory at the history path cannot be written as a file");
+        assert!(
+            !error.to_string().is_empty(),
+            "the refusal should carry the OS reason"
+        );
+        assert!(
+            path.is_dir(),
+            "the existing directory should be left as it was"
+        );
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn edge_history_entries_with_newlines_backslashes_and_unicode_round_trip() {
+        let path = history_path("escaped");
+        let entries = vec![
+            "say \"first line\nsecond line\"".to_string(),
+            "set path to \"C:\\Users\\reader\"".to_string(),
+            "say \"héllo 世界 🌍\"".to_string(),
+            "say \"line\\n\"".to_string(),
+            r"C:\new".to_string(),
+        ];
+        let mut source = editor(live_names(&[]), Some(path.clone()));
+        for entry in &entries {
+            source.record(entry);
+        }
+        source
+            .save(&path)
+            .expect("multi-line history should save without corrupting the file");
+
+        let raw = fs::read_to_string(&path).expect("the history file should be readable");
+        assert!(
+            raw.starts_with("#V2\n"),
+            "the file keeps rustyline's version header, got {raw:?}"
+        );
+        assert!(
+            raw.contains("\\n"),
+            "a newline inside an entry is escaped rather than splitting the record"
+        );
+
+        let restored = editor(live_names(&[]), Some(path.clone()));
+        assert_eq!(
+            LineSource::history(&restored),
+            entries,
+            "every entry survives escaping and unescaping byte-for-byte"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn edge_a_second_save_keeps_earlier_entries_and_adds_the_new_one() {
+        let path = history_path("resave");
+        let mut first = editor(live_names(&[]), Some(path.clone()));
+        first.record("set first to 1");
+        first.save(&path).expect("the first save should succeed");
+        drop(first);
+
+        let mut second = editor(live_names(&[]), Some(path.clone()));
+        assert!(
+            second.history_contains("set first to 1"),
+            "the second session starts from what the first saved"
+        );
+        second.record("set second to 2");
+        second.save(&path).expect("the second save should succeed");
+        drop(second);
+
+        let restored = editor(live_names(&[]), Some(path.clone()));
+        assert_eq!(
+            LineSource::history(&restored),
+            vec!["set first to 1".to_string(), "set second to 2".to_string()],
+            "the rewritten file carries both sessions' lines, once each"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn edge_an_unchanged_history_is_not_rewritten() {
+        let path = history_path("unchanged");
+        let mut first = editor(live_names(&[]), Some(path.clone()));
+        first.record("set unchanged to 1");
+        first.save(&path).expect("the initial save should succeed");
+        drop(first);
+
+        let before = fs::read(&path).expect("the history file should be readable");
+        #[cfg(unix)]
+        let inode_before = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&path)
+                .expect("the history file should have metadata")
+                .ino()
+        };
+
+        let mut second = editor(live_names(&[]), Some(path.clone()));
+        assert_eq!(
+            LineSource::history(&second),
+            vec!["set unchanged to 1".to_string()],
+            "the second session loads what the first saved"
+        );
+        second
+            .save(&path)
+            .expect("saving unchanged history should still succeed");
+
+        let after = fs::read(&path).expect("the history file should still be readable");
+        assert_eq!(
+            after, before,
+            "saving unchanged entries must leave the history bytes untouched"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                fs::metadata(&path)
+                    .expect("the history file should still have metadata")
+                    .ino(),
+                inode_before,
+                "an unchanged history must not be replaced at all"
+            );
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn edge_saving_unchanged_entries_to_a_second_path_still_writes_it() {
+        let first_path = history_path("second-path-first");
+        let mut first = editor(live_names(&[]), Some(first_path.clone()));
+        first.record("set carried to 1");
+        first
+            .save(&first_path)
+            .expect("the first save should succeed");
+        drop(first);
+
+        let second_dir = history_path("second-path-second").with_file_name(format!(
+            "second-path-dir-{}-{}",
+            std::process::id(),
+            scratch_name("run")
+        ));
+        let second_path = second_dir.join("history");
+
+        let mut second = editor(live_names(&[]), Some(first_path.clone()));
+        assert_eq!(
+            LineSource::history(&second),
+            vec!["set carried to 1".to_string()],
+            "the second session starts from the first path's entries"
+        );
+        second
+            .save(&second_path)
+            .expect("saving unchanged entries to a second path must create that file");
+
+        let restored = editor(live_names(&[]), Some(second_path.clone()));
+        assert_eq!(
+            LineSource::history(&restored),
+            vec!["set carried to 1".to_string()],
+            "the second path receives the unchanged entries"
+        );
+        let _ = fs::remove_file(&first_path);
+        let _ = fs::remove_dir_all(&second_dir);
+    }
+
+    #[test]
+    fn edge_a_deleted_history_file_is_recreated_even_when_entries_are_unchanged() {
+        let path = history_path("recreated");
+        let mut first = editor(live_names(&[]), Some(path.clone()));
+        first.record("set recreated to 1");
+        first.save(&path).expect("the first save should succeed");
+        drop(first);
+
+        let mut second = editor(live_names(&[]), Some(path.clone()));
+        fs::remove_file(&path)
+            .expect("the history file should be removable between load and flush");
+        second
+            .save(&path)
+            .expect("a deleted history file must be recreated even with unchanged entries");
+
+        let restored = editor(live_names(&[]), Some(path.clone()));
+        assert_eq!(
+            LineSource::history(&restored),
+            vec!["set recreated to 1".to_string()],
+            "the recreated file carries the unchanged entries"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn edge_a_corrupt_history_file_is_replaced_when_the_session_saves() {
+        let path = history_path("corrupt");
+        fs::write(&path, [0xff, 0xfe, b'\n']).expect("a corrupt history file should be creatable");
+
+        let mut source = editor(live_names(&[]), Some(path.clone()));
+        assert_eq!(
+            source.history_len(),
+            0,
+            "a corrupt history file leaves the session with an empty history"
+        );
+        source
+            .save(&path)
+            .expect("saving over a history file that failed to load should succeed");
+
+        let raw = fs::read_to_string(&path)
+            .expect("the replaced history file should contain valid UTF-8");
+        assert_eq!(
+            raw, "#V2\n",
+            "a corrupt file that failed to load is replaced with a clean empty history"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_an_existing_history_file_keeps_its_permissions_when_rewritten() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = history_path("keeps-mode");
+        fs::write(&path, "#V2\nset kept_mode to 1\n")
+            .expect("the pre-existing history file should be writable");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640))
+            .expect("the pre-existing history file should take mode 0640");
+
+        let mut source = editor(live_names(&[]), Some(path.clone()));
+        source.record("set added to 2");
+        source
+            .save(&path)
+            .expect("rewriting an existing history file should succeed");
+
+        let mode = fs::metadata(&path)
+            .expect("the history file should still exist")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o640,
+            "rewriting an existing history file must keep its pre-existing mode"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_a_history_symlink_is_written_through_and_preserved() {
+        use std::os::unix::fs::symlink;
+
+        let target = history_path("symlink-target");
+        let link = history_path("symlink-link");
+        fs::write(&target, "#V2\nset before to 1\n")
+            .expect("the symlink target should be writable");
+
+        symlink(&target, &link).expect("the history symlink should be creatable");
+
+        let mut source = editor(live_names(&[]), Some(link.clone()));
+        source.record("set after to 2");
+        source
+            .save(&link)
+            .expect("saving through a symlinked history path should succeed");
+
+        let metadata =
+            fs::symlink_metadata(&link).expect("the history path should still have metadata");
+        assert!(
+            metadata.file_type().is_symlink(),
+            "saving must keep the history symlink rather than replacing it"
+        );
+
+        let restored = editor(live_names(&[]), Some(target.clone()));
+        assert_eq!(
+            LineSource::history(&restored),
+            vec!["set before to 1".to_string(), "set after to 2".to_string()],
+            "the symlink target receives the saved history"
+        );
+
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_file(&target);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_a_relative_history_symlink_creates_its_missing_target_directory() {
+        use std::os::unix::fs::symlink;
+
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp/repl-editor")
+            .join(format!(
+                "relative-symlink-{}-{}",
+                std::process::id(),
+                scratch_name("run")
+            ));
+        let link_dir = base.join("config");
+        fs::create_dir_all(&link_dir).expect("the link directory should be creatable");
+        let link = link_dir.join("history");
+        let relative_target = std::path::Path::new("../dotfiles/history");
+        symlink(relative_target, &link).expect("the relative symlink should be creatable");
+
+        let mut source = editor(live_names(&[]), Some(link.clone()));
+        source.record("set through_relative_link to 1");
+        source
+            .save(&link)
+            .expect("saving through a relative symlink creates its missing target directory");
+
+        let target = base.join("dotfiles").join("history");
+        assert!(
+            target.is_file(),
+            "the resolved relative target should have been created at {}",
+            target.display()
+        );
+        let restored = editor(live_names(&[]), Some(target));
+        assert!(
+            restored.history_contains("set through_relative_link to 1"),
+            "the resolved relative target receives the saved history"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn edge_a_relative_history_path_keeps_its_parent_components() {
+        use std::path::Path;
+
+        let normalize = |path: &str| super::normalize_history_path(Path::new(path).to_path_buf());
+
+        assert_eq!(
+            normalize("../.."),
+            PathBuf::from("../.."),
+            "leading parent components must not cancel each other"
+        );
+        assert_eq!(
+            normalize("../../etc/x"),
+            PathBuf::from("../../etc/x"),
+            "a relative path with leading parents must keep every one of them"
+        );
+        assert_eq!(
+            normalize("../../../x"),
+            PathBuf::from("../../../x"),
+            "three leading parent components are preserved too"
+        );
+        assert_eq!(
+            normalize("a/../../b"),
+            PathBuf::from("../b"),
+            "a parent above the first normal component remains in place"
+        );
+        assert_eq!(
+            normalize("a/b/../c"),
+            PathBuf::from("a/c"),
+            "a parent after a normal component still collapses it"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_a_symlink_loop_at_the_history_path_is_an_error() {
+        use std::os::unix::fs::symlink;
+
+        let first = history_path("loop-first");
+        let second = history_path("loop-second");
+        let _ = fs::remove_file(&first);
+        let _ = fs::remove_file(&second);
+        symlink(&second, &first).expect("the first loop link should be creatable");
+        symlink(&first, &second).expect("the second loop link should be creatable");
+
+        let mut source = editor(live_names(&[]), Some(first.clone()));
+        source.record("set through_loop to 1");
+        let result = source.save(&first);
+
+        let first_is_link = fs::symlink_metadata(&first)
+            .expect("the first loop link should still exist")
+            .file_type()
+            .is_symlink();
+        let second_is_link = fs::symlink_metadata(&second)
+            .expect("the second loop link should still exist")
+            .file_type()
+            .is_symlink();
+        let _ = fs::remove_file(&first);
+        let _ = fs::remove_file(&second);
+
+        let error = result.expect_err("a symlink loop at the history path must fail the save");
+        assert!(
+            first_is_link && second_is_link,
+            "a failed save must leave both loop symlinks in place: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_a_long_symlink_chain_is_followed_or_refused() {
+        use std::os::unix::fs::symlink;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp/repl-editor");
+        let base = root.join(format!(
+            "chain-{}-{}",
+            std::process::id(),
+            scratch_name("run")
+        ));
+        let chain_dir = base.join("links");
+        fs::create_dir_all(&chain_dir).expect("the chain directory should be creatable");
+
+        // Twenty hops is beyond the old 16-hop limit and within POSIX's 40.
+        let target = base.join("history");
+        let mut previous = target.clone();
+        for hop in 0..20 {
+            let link = chain_dir.join(format!("hop-{hop}"));
+            symlink(&previous, &link).expect("a chain symlink should be creatable");
+            previous = link;
+        }
+        let mut source = editor(live_names(&[]), Some(previous.clone()));
+        source.record("set through_long_chain to 1");
+        let result = source.save(&previous);
+        let top_is_link = fs::symlink_metadata(&previous)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false);
+        let linked = result.is_ok()
+            && fs::read_to_string(&target)
+                .map(|contents| contents.contains("set through_long_chain to 1"))
+                .unwrap_or(false);
+
+        // A chain past the traversal cap must fail cleanly, keeping the link.
+        let over_dir = base.join("over");
+        fs::create_dir_all(&over_dir).expect("the over-limit directory should be creatable");
+        let mut deep = base.join("deep-history");
+        for hop in 0..45 {
+            let link = over_dir.join(format!("hop-{hop}"));
+            symlink(&deep, &link).expect("a deep chain symlink should be creatable");
+            deep = link;
+        }
+        let mut much = editor(live_names(&[]), Some(deep.clone()));
+        much.record("set past the cap to 1");
+        let deep_result = much.save(&deep);
+        let deep_still_link = fs::symlink_metadata(&deep)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false);
+
+        let _ = fs::remove_dir_all(&base);
+
+        assert!(
+            result.is_ok() && top_is_link && linked,
+            "a 20-hop symlink chain should be followed through its links: {result:?}"
+        );
+        assert!(
+            deep_result.is_err() && deep_still_link,
+            "a chain past the traversal cap must be refused without replacing the link"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_a_read_only_history_file_is_not_silently_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = history_path("read-only-file");
+        fs::write(&path, "#V2\nset locked to 1\n")
+            .expect("the history file should be writable before it is locked");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400))
+            .expect("the history file should become read-only");
+
+        let mut source = editor(live_names(&[]), Some(path.clone()));
+        source.record("set should_not_land to 2");
+
+        let result = source.save(&path);
+        let mode_after = fs::metadata(&path)
+            .expect("the read-only history file should still exist")
+            .permissions()
+            .mode()
+            & 0o777;
+        let contents_after =
+            fs::read_to_string(&path).expect("the read-only history file should be readable");
+        let _ = fs::remove_file(&path);
+
+        let error = result.expect_err("a read-only history file must refuse the save");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "the refusal is a permission error: {error}"
+        );
+        assert_eq!(
+            mode_after, 0o400,
+            "the read-only history file must keep its mode"
+        );
+        assert!(
+            !contents_after.contains("should_not_land"),
+            "a read-only history file must not be silently replaced"
+        );
+    }
+
+    #[cfg(unix)]
+    fn age_file(path: &std::path::Path, age: std::time::Duration) {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("the temporary file should be writable to age it");
+        file.set_modified(std::time::SystemTime::now() - age)
+            .expect("the temporary file should take an older modification time");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_stale_history_temp_files_from_dead_processes_are_swept() {
+        let path = history_path("stale-temp");
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .expect("a short-lived child process should start");
+        let dead_pid = child.id();
+        let status = child.wait().expect("the child process should be reaped");
+        assert!(status.success(), "the child process should exit cleanly");
+
+        let stale = path
+            .parent()
+            .expect("the history path has a parent")
+            .join(format!(".redblue-history-{dead_pid}-999999.tmp"));
+        fs::write(&stale, "leftover").expect("the stale temporary file should be creatable");
+        age_file(&stale, std::time::Duration::from_secs(11 * 60));
+
+        let mut source = editor(live_names(&[]), Some(path.clone()));
+        source.record("set swept to 1");
+        source.save(&path).expect("the save should succeed");
+
+        assert!(
+            !stale.exists(),
+            "an old temporary file left by a dead process must be swept at save time"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_recent_history_temp_files_are_not_swept() {
+        let path = history_path("recent-temp");
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .expect("a short-lived child process should start");
+        let dead_pid = child.id();
+        let status = child.wait().expect("the child process should be reaped");
+        assert!(status.success(), "the child process should exit cleanly");
+
+        let recent = path
+            .parent()
+            .expect("the history path has a parent")
+            .join(format!(".redblue-history-{dead_pid}-999998.tmp"));
+        fs::write(&recent, "in flight").expect("the recent temporary file should be creatable");
+
+        let mut source = editor(live_names(&[]), Some(path.clone()));
+        source.record("set kept to 1");
+        source.save(&path).expect("the save should succeed");
+
+        assert!(
+            recent.exists(),
+            "a recent temporary file must be kept even when its pid is not visible locally"
+        );
+        let _ = fs::remove_file(&recent);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_stale_history_temp_files_from_live_processes_are_kept() {
+        let path = history_path("live-temp");
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .spawn()
+            .expect("a live child process should start");
+        let live_pid = child.id();
+        let live_temp = path
+            .parent()
+            .expect("the history path has a parent")
+            .join(format!(".redblue-history-{live_pid}-999999.tmp"));
+        fs::write(&live_temp, "in flight").expect("the live temporary file should be creatable");
+        age_file(&live_temp, std::time::Duration::from_secs(11 * 60));
+
+        let mut source = editor(live_names(&[]), Some(path.clone()));
+        source.record("set kept to 1");
+        let result = source.save(&path);
+        let survived = live_temp.exists();
+        let _ = child.kill();
+        let _ = child.wait();
+
+        result.expect("the save should succeed");
+        assert!(
+            survived,
+            "an old temporary file belonging to a live process must never be swept"
+        );
+        let _ = fs::remove_file(&live_temp);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn edge_an_empty_history_creates_neither_directory_nor_file() {
+        let path = history_path("empty-save")
+            .with_file_name(format!(
+                "empty-dir-{}-{}",
+                std::process::id(),
+                scratch_name("run")
+            ))
+            .join("history");
+        let mut source = editor(live_names(&[]), Some(path.clone()));
+
+        source
+            .save(&path)
+            .expect("flushing an empty history is not an error");
+        assert!(
+            !path.exists(),
+            "a session with nothing to write creates no history file"
+        );
+        assert!(
+            !path.parent().expect("the path has a directory").exists(),
+            "and no empty directory is left behind either"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_every_new_parent_directory_is_created_owner_traversable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp/repl-editor");
+        let base = root.join(format!(
+            "nested-{}-{}",
+            std::process::id(),
+            scratch_name("run")
+        ));
+        let path = base.join("one").join("two").join("history");
+        let mut source = editor(live_names(&[]), Some(path.clone()));
+        source.record("set nested to 1");
+        // Without a restrictive umask the directory naturally gets 0o755 and
+        // the assertion below holds even if per-component owner access is not
+        // ensured. Run under 0o177 so the check actually pins the fix.
+        let previous_umask = unsafe { libc::umask(0o177) };
+        let result = source.save(&path);
+        unsafe {
+            libc::umask(previous_umask);
+        }
+        result.expect("a nested history path should be created");
+
+        for directory in [base.clone(), base.join("one"), base.join("one").join("two")] {
+            let mode = fs::metadata(&directory)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "each parent directory should exist: {}: {error}",
+                        directory.display()
+                    )
+                })
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_ne!(
+                mode & 0o100,
+                0,
+                "{} should be owner-traversable, got mode {:o}",
+                directory.display(),
+                mode
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
